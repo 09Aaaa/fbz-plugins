@@ -1,0 +1,10 @@
+dist/
+node_modules/
+.env*
+*.key
+*.pem
+*keypair*.json
+*.key.json
+*.sig.json
+.DS_Store
+coverage/
