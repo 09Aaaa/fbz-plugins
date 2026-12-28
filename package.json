@@ -1,0 +1,15 @@
+{
+  "name": "fbz-plugins",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tools/tests/*.test.mjs",
+    "validate": "node tools/fbz-plugin.mjs validate-all",
+    "pack:all": "node tools/fbz-plugin.mjs pack-all",
+    "plugin:init": "node tools/fbz-plugin.mjs init",
+    "plugin:keygen": "node tools/fbz-plugin.mjs keygen"
+  }
+}

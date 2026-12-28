@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run tests
+        run: npm test
+
+      - name: Validate manifests
+        run: npm run validate
+
+      - name: Smoke pack starter template and plugins
+        run: |
+          rm -rf /tmp/ci-dist
+          mkdir -p /tmp/ci-dist
+          node tools/fbz-plugin.mjs pack templates/http-node-starter --out-dir /tmp/ci-dist --force
+          for dir in plugins/*/; do
+            if [ -f "${dir}manifest.json" ]; then
+              node tools/fbz-plugin.mjs pack "${dir}" --out-dir /tmp/ci-dist --force
+            fi
+          done
+          ls -la /tmp/ci-dist

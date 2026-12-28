@@ -1,0 +1,80 @@
+{
+  "id": "dev.09a.starter",
+  "name": "FBZ Starter Plugin",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "runtime": "http",
+  "entrypoint": "http://127.0.0.1:19180/hook",
+  "exec": {
+    "kind": "node",
+    "fallback": {
+      "kind": "node",
+      "script": "server.mjs"
+    }
+  },
+  "permissions": [
+    {
+      "key": "admin.menu",
+      "reason": "注册插件总览与配置菜单"
+    }
+  ],
+  "hooks": [
+    {
+      "event": "library.scan.completed",
+      "handler": "onScanCompleted",
+      "mode": "async"
+    }
+  ],
+  "menu": [
+    {
+      "key": "dev.09a.starter.overview",
+      "title": "总览",
+      "path": "/admin/plugins/dev.09a.starter",
+      "requiredPermission": "admin.menu"
+    },
+    {
+      "key": "dev.09a.starter.settings",
+      "title": "配置",
+      "path": "/admin/plugins/dev.09a.starter/settings",
+      "parentKey": "dev.09a.starter.overview",
+      "requiredPermission": "admin.menu"
+    }
+  ],
+  "configSchema": [
+    {
+      "key": "enabled_notice",
+      "label": "启用扫描通知",
+      "type": "boolean",
+      "group": "基础设置",
+      "default": true
+    },
+    {
+      "key": "api_token",
+      "label": "API Token",
+      "type": "secret",
+      "group": "凭证设置",
+      "description": "可选的外部服务访问令牌"
+    }
+  ],
+  "uiBlocks": [
+    {
+      "id": "starter-status",
+      "type": "alert",
+      "title": "插件状态",
+      "props": {
+        "menuKey": "dev.09a.starter.overview",
+        "tone": "info",
+        "message": "FBZ Starter Plugin 已就绪，可在“配置”页调整参数。"
+      }
+    },
+    {
+      "id": "starter-settings-form",
+      "type": "form",
+      "title": "插件配置",
+      "props": {
+        "menuKey": "dev.09a.starter.settings",
+        "globalOnly": true
+      }
+    }
+  ]
+}
