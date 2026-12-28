@@ -31,7 +31,7 @@ export function crc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function normalizeAndValidateEntryName(name) {
+function normalizeAndValidateEntryName(name, { allowDirectory = false } = {}) {
   if (typeof name !== "string" || name.length === 0) {
     throw new Error("ZIP entry name must be a non-empty string");
   }
@@ -47,16 +47,21 @@ function normalizeAndValidateEntryName(name) {
   if (/^[A-Za-z]:/.test(name)) {
     throw new Error(`ZIP entry name must not contain a Windows drive prefix: ${name}`);
   }
-  if (name.endsWith("/")) {
+  const isDirectory = name.endsWith("/");
+  if (isDirectory && !allowDirectory) {
     throw new Error(`ZIP entry name must refer to a file (no trailing '/'): ${name}`);
   }
-  const segments = name.split("/");
+  const checkTarget = isDirectory ? name.slice(0, -1) : name;
+  if (!checkTarget) {
+    throw new Error(`ZIP entry name must not be empty: ${name}`);
+  }
+  const segments = checkTarget.split("/");
   for (const seg of segments) {
     if (!seg || seg === "." || seg === "..") {
       throw new Error(`ZIP entry name contains invalid path segment: ${name}`);
     }
   }
-  return name;
+  return { name, isDirectory };
 }
 
 /**
@@ -78,7 +83,7 @@ export function createDeterministicZip(entries) {
     if (!entry || typeof entry !== "object") {
       throw new Error("Each ZIP entry must be an object with name and data");
     }
-    const name = normalizeAndValidateEntryName(entry.name);
+    const { name } = normalizeAndValidateEntryName(entry.name, { allowDirectory: false });
     if (seen.has(name)) {
       throw new Error(`Duplicate ZIP entry name: ${name}`);
     }
@@ -197,6 +202,7 @@ export function readZipEntries(buffer) {
   }
 
   const result = new Map();
+  const seenNames = new Set();
   let cursor = centralDirOffset;
   let totalUncompressed = 0;
 
@@ -224,10 +230,11 @@ export function readZipEntries(buffer) {
     }
 
     const rawName = buffer.subarray(nameStart, nameEnd).toString("utf8");
-    const name = normalizeAndValidateEntryName(rawName);
-    if (result.has(name)) {
+    const { name, isDirectory } = normalizeAndValidateEntryName(rawName, { allowDirectory: true });
+    if (seenNames.has(name)) {
       throw new Error(`Invalid ZIP buffer: duplicate entry "${name}"`);
     }
+    seenNames.add(name);
     cursor = nameEnd + extraLen + commentLen;
 
     if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== SIG_LOCAL_HEADER) {
@@ -239,6 +246,24 @@ export function readZipEntries(buffer) {
     const dataEnd = dataStart + compressedSize;
     if (dataEnd > buffer.length) {
       throw new Error(`Invalid ZIP buffer: entry data out of bounds for "${name}"`);
+    }
+
+    if (isDirectory) {
+      if (uncompressedSize !== 0) {
+        throw new Error(`Invalid ZIP buffer: directory entry "${name}" must have zero uncompressed size`);
+      }
+      if (compressedSize !== 0) {
+        const compressedData = buffer.subarray(dataStart, dataEnd);
+        if (method === 8) {
+          const inflated = zlib.inflateRawSync(compressedData, { maxOutputLength: 0 });
+          if (inflated.length !== 0) {
+            throw new Error(`Invalid ZIP buffer: directory entry "${name}" must be empty`);
+          }
+        } else {
+          throw new Error(`Invalid ZIP buffer: directory entry "${name}" must have zero compressed size`);
+        }
+      }
+      continue;
     }
 
     totalUncompressed += uncompressedSize;

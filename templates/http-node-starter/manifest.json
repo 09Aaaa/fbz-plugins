@@ -28,15 +28,17 @@
   "menu": [
     {
       "key": "dev.09a.starter.overview",
-      "title": "总览",
+      "label": "总览",
       "path": "/admin/plugins/dev.09a.starter",
+      "weight": 10,
       "requiredPermission": "admin.menu"
     },
     {
       "key": "dev.09a.starter.settings",
-      "title": "配置",
+      "label": "配置",
       "path": "/admin/plugins/dev.09a.starter/settings",
       "parentKey": "dev.09a.starter.overview",
+      "weight": 20,
       "requiredPermission": "admin.menu"
     }
   ],
@@ -46,14 +48,17 @@
       "label": "启用扫描通知",
       "type": "boolean",
       "group": "基础设置",
-      "default": true
+      "required": false,
+      "default": true,
+      "helpText": "开启后在媒体库扫描完成时触发通知逻辑"
     },
     {
       "key": "api_token",
       "label": "API Token",
       "type": "secret",
       "group": "凭证设置",
-      "description": "可选的外部服务访问令牌"
+      "required": false,
+      "helpText": "可选的外部服务访问令牌"
     }
   ],
   "uiBlocks": [

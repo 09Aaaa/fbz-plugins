@@ -17,7 +17,7 @@ import {
   WASI_ONLY_HOOKS,
   validateManifest,
 } from "../lib/manifest-schema.mjs";
-import { readZipEntries } from "../lib/zip.mjs";
+import { crc32, readZipEntries } from "../lib/zip.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -73,10 +73,17 @@ test("validateManifest passes starter template and rejects required invalid case
   menuNoPerm.permissions = [];
   assert.equal(validateManifest(menuNoPerm).valid, false);
 
+  // menu missing label (using legacy "title")
+  const menuNoLabel = structuredClone(base);
+  menuNoLabel.menu = [
+    { key: "dev.09a.starter.overview", title: "总览", path: "/admin/plugins/dev.09a.starter" },
+  ];
+  assert.equal(validateManifest(menuNoLabel).valid, false);
+
   // /admin/plugins/<id>/config collision
   const configCollision = structuredClone(base);
   configCollision.menu = [
-    { key: "dev.09a.starter.cfg", title: "Cfg", path: "/admin/plugins/dev.09a.starter/config" },
+    { key: "dev.09a.starter.cfg", label: "Cfg", path: "/admin/plugins/dev.09a.starter/config" },
   ];
   configCollision.uiBlocks = [];
   assert.equal(validateManifest(configCollision).valid, false);
@@ -111,6 +118,12 @@ test("deterministic pack produces identical hashes, rewrites SDK import, and pre
 
     assert.equal(res1.checksumSha256, res2.checksumSha256);
     assert.equal(res1.manifestHashSha256, res2.manifestHashSha256);
+    assert.equal(res1.packagePath, "dev.09a.starter-0.1.0.zip");
+    assert.equal(res1.archivePath, res1.zipPath);
+    assert.equal(res1.installPayload.packagePath, "dev.09a.starter-0.1.0.zip");
+
+    const diskPayload = JSON.parse(fs.readFileSync(res1.payloadPath, "utf8"));
+    assert.equal(diskPayload.packagePath, "dev.09a.starter-0.1.0.zip");
 
     const zipBytes = fs.readFileSync(res1.zipPath);
     assert.equal(sha256Hex(zipBytes), res1.checksumSha256);
@@ -220,4 +233,64 @@ test("init creates a valid plugin directory that passes validate", () => {
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+function buildRawZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data = Buffer.alloc(0) } of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const checksum = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, data);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+    offset += local.length + nameBuf.length + data.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+test("readZipEntries skips valid zero-byte directory entries and rejects unsafe ones", () => {
+  const validZip = buildRawZip([
+    { name: "sub/" },
+    { name: "sub/hello.txt", data: Buffer.from("hello", "utf8") },
+  ]);
+  const parsed = readZipEntries(validZip);
+  assert.equal(parsed.has("sub/"), false);
+  assert.equal(parsed.get("sub/hello.txt").toString("utf8"), "hello");
+
+  const unsafeDirZip = buildRawZip([{ name: "../bad/" }]);
+  assert.throws(() => readZipEntries(unsafeDirZip), /invalid path segment/);
+
+  const nonEmptyDirZip = buildRawZip([{ name: "sub/", data: Buffer.from("nope", "utf8") }]);
+  assert.throws(() => readZipEntries(nonEmptyDirZip), /zero uncompressed size/);
 });

@@ -73,34 +73,33 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Validate and pack plugin
+      - name: Validate, pack, and sign plugin (when secret is configured)
+        id: pack_sign
         env:
           PLUGIN_DIR: ${{ steps.meta.outputs.plugin_dir }}
-        run: |
-          rm -rf dist
-          mkdir -p dist
-          node tools/fbz-plugin.mjs validate "$PLUGIN_DIR"
-          node tools/fbz-plugin.mjs pack "$PLUGIN_DIR" --out-dir dist --force
-
-      - name: Sign and verify archive (when secret is configured)
-        id: sign
-        env:
           PLUGIN_ID: ${{ steps.meta.outputs.plugin_id }}
           VERSION: ${{ steps.meta.outputs.version }}
           FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX: ${{ secrets.FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX }}
           FBZ_PLUGIN_SIGNING_KEY_ID: ${{ vars.FBZ_PLUGIN_SIGNING_KEY_ID }}
         run: |
+          rm -rf dist
+          mkdir -p dist
+          node tools/fbz-plugin.mjs validate "$PLUGIN_DIR"
+
+          PACK_ARGS=(pack "$PLUGIN_DIR" --out-dir dist --force)
+          if [ -n "$FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX" ]; then
+            PACK_ARGS+=(--sign-key-env FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX)
+            if [ -n "$FBZ_PLUGIN_SIGNING_KEY_ID" ]; then
+              PACK_ARGS+=(--key-id "$FBZ_PLUGIN_SIGNING_KEY_ID")
+            fi
+          fi
+          node tools/fbz-plugin.mjs "${PACK_ARGS[@]}"
+
           BASE="dist/${PLUGIN_ID}-${VERSION}"
           ZIP_PATH="${BASE}.zip"
           SIG_PATH="${BASE}.sig.json"
 
           if [ -n "$FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX" ]; then
-            SIGN_ARGS=(sign "$ZIP_PATH" --key-env FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX --out "$SIG_PATH")
-            if [ -n "$FBZ_PLUGIN_SIGNING_KEY_ID" ]; then
-              SIGN_ARGS+=(--key-id "$FBZ_PLUGIN_SIGNING_KEY_ID")
-            fi
-            node tools/fbz-plugin.mjs "${SIGN_ARGS[@]}"
-
             PUBLIC_KEY_HEX=$(node --input-type=module -e '
               import { derivePublicKey } from "./tools/lib/crypto.mjs";
               const key = (process.env.FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX || "").trim();
@@ -117,9 +116,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TARGET: ${{ github.sha }}
           PLUGIN_ID: ${{ steps.meta.outputs.plugin_id }}
           VERSION: ${{ steps.meta.outputs.version }}
-          SIGNED: ${{ steps.sign.outputs.signed }}
+          SIGNED: ${{ steps.pack_sign.outputs.signed }}
         run: |
           BASE="dist/${PLUGIN_ID}-${VERSION}"
           ASSETS=(
@@ -131,6 +131,7 @@ jobs:
             ASSETS+=("${BASE}.sig.json")
           fi
           gh release create "$TAG" "${ASSETS[@]}" \
+            --target "$RELEASE_TARGET" \
             --title "${PLUGIN_ID} v${VERSION}" \
             --notes "Release ${PLUGIN_ID} version ${VERSION}" \
             --generate-notes

@@ -81,6 +81,7 @@ export interface UiBlock {
   id: string;
   type: "alert" | "metrics" | "table" | "qr" | "action_button" | "form" | "request_queue";
   title: string;
+  description?: string;
   props: Record<string, unknown>;
 }
 

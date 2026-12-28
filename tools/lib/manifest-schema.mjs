@@ -566,7 +566,10 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           errors.push(`menu[${idx}] must be an object`);
           return;
         }
-        const { key, path: menuPath, parentKey, requiredPermission } = entry;
+        const { key, label, path: menuPath, parentKey, requiredPermission } = entry;
+        if (typeof label !== "string" || label.trim().length < 1 || label.length > 128) {
+          errors.push(`menu[${idx}].label must be a non-empty string with length 1-128`);
+        }
         if (typeof key !== "string" || key.length === 0) {
           errors.push(`menu[${idx}].key must be a non-empty string`);
         } else {

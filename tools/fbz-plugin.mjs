@@ -362,7 +362,7 @@ function packPlugin(pluginDirInput, options = {}) {
   fs.writeFileSync(shaPath, `${checksumSha256}  ${zipFilename}\n`, "utf8");
 
   const installPayload = {
-    packagePath: zipPath,
+    packagePath: zipFilename,
     checksumSha256,
     manifestHashSha256,
     manifest: manifestFromZip,
@@ -377,6 +377,8 @@ function packPlugin(pluginDirInput, options = {}) {
   return {
     pluginId: manifest.id,
     version: manifest.version,
+    packagePath: zipFilename,
+    archivePath: zipPath,
     zipPath,
     shaPath,
     payloadPath,

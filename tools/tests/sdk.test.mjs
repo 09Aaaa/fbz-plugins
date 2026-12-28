@@ -276,4 +276,30 @@ test("filter and uiBlocks builders produce expected shapes", () => {
     menuKey: "dev.09a.demo.settings",
     globalOnly: true,
   });
+
+  const metricsBlock = uiBlocks.metrics("m1", "Stats", [{ label: "Items", value: 42 }], "Summary text");
+  assert.deepEqual(metricsBlock, {
+    id: "m1",
+    type: "metrics",
+    title: "Stats",
+    description: "Summary text",
+    props: { items: [{ label: "Items", value: 42 }] },
+  });
+  assert.equal("description" in metricsBlock.props, false);
+
+  const metricsNoDesc = uiBlocks.metrics("m2", "Stats", []);
+  assert.equal("description" in metricsNoDesc, false);
+
+  const tableBlock = uiBlocks.table("t1", "Rows", ["A"], [["1"]], "Table note");
+  assert.deepEqual(tableBlock, {
+    id: "t1",
+    type: "table",
+    title: "Rows",
+    description: "Table note",
+    props: { columns: ["A"], rows: [["1"]] },
+  });
+  assert.equal("description" in tableBlock.props, false);
+
+  const tableNoDesc = uiBlocks.table("t2", "Rows", [], []);
+  assert.equal("description" in tableNoDesc, false);
 });

@@ -351,13 +351,15 @@ export const uiBlocks = Object.freeze({
     id,
     type: "metrics",
     title,
-    props: description === undefined ? { items } : { items, description },
+    ...(description === undefined ? {} : { description }),
+    props: { items },
   }),
   table: (id, title, columns, rows, description) => ({
     id,
     type: "table",
     title,
-    props: description === undefined ? { columns, rows } : { columns, rows, description },
+    ...(description === undefined ? {} : { description }),
+    props: { columns, rows },
   }),
   qr: (id, title, content, hint) => ({
     id,
