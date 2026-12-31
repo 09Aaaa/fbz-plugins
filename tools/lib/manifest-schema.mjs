@@ -122,9 +122,21 @@ export const WASI_ONLY_HOOKS = Object.freeze([
   "wash.evaluate",
 ]);
 
+export const OFFICIAL_NATIVE_TARGETS = Object.freeze([
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]);
+
 const PERMISSION_SET = new Set(OFFICIAL_PERMISSIONS);
 const HOOK_SET = new Set(OFFICIAL_HOOKS);
 const WASI_ONLY_HOOK_SET = new Set(WASI_ONLY_HOOKS);
+const NATIVE_TARGET_SET = new Set(OFFICIAL_NATIVE_TARGETS);
 
 const HOOK_MODES = new Set(["async", "sync", "filter"]);
 const SCHEDULE_KINDS = new Set(["interval", "cron"]);
@@ -455,6 +467,8 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
   }
 
   // hooks
+  let requestDispatchCount = 0;
+  let hasRequestDispatchHook = false;
   if (manifest.hooks !== undefined) {
     if (!Array.isArray(manifest.hooks)) {
       errors.push("hooks must be an array");
@@ -473,6 +487,13 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           errors.push(`hooks[${idx}].event "${String(event)}" is not an official hook`);
         } else if (WASI_ONLY_HOOK_SET.has(event) && runtime !== "wasi") {
           errors.push(`hooks[${idx}].event "${event}" is WASI-only and cannot be used with runtime "${String(runtime)}"`);
+        }
+        if (event === "hosting.request.dispatch") {
+          hasRequestDispatchHook = true;
+          requestDispatchCount += 1;
+          if (mode !== "sync") {
+            errors.push(`hooks[${idx}] for "hosting.request.dispatch" must explicitly set mode: "sync"`);
+          }
         }
         if (typeof handler !== "string" || handler.trim().length === 0) {
           errors.push(`hooks[${idx}].handler must be a non-empty string`);
@@ -502,6 +523,21 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           validateFilterClause(filter, `hooks[${idx}].filter`, { clauses: 0 }, 1, errors);
         }
       });
+
+      if (hasRequestDispatchHook) {
+        if (requestDispatchCount > 1) {
+          errors.push('hooks must declare at most one "hosting.request.dispatch" entry');
+        }
+        if (runtime !== "http") {
+          errors.push('hook "hosting.request.dispatch" requires runtime "http"');
+        }
+        if (!declaredPermissions.has("network.http")) {
+          errors.push('hook "hosting.request.dispatch" requires declaring permission "network.http"');
+        }
+        if (manifest.exec === undefined) {
+          errors.push('hook "hosting.request.dispatch" requires a valid manifest.exec declaration');
+        }
+      }
     }
   }
 
@@ -566,9 +602,12 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           errors.push(`menu[${idx}] must be an object`);
           return;
         }
-        const { key, label, path: menuPath, parentKey, requiredPermission } = entry;
+        const { key, label, path: menuPath, parentKey, requiredPermission, weight } = entry;
         if (typeof label !== "string" || label.trim().length < 1 || label.length > 128) {
           errors.push(`menu[${idx}].label must be a non-empty string with length 1-128`);
+        }
+        if (weight !== undefined && (typeof weight !== "number" || !Number.isInteger(weight))) {
+          errors.push(`menu[${idx}].weight must be a finite integer`);
         }
         if (typeof key !== "string" || key.length === 0) {
           errors.push(`menu[${idx}].key must be a non-empty string`);
@@ -630,12 +669,13 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
         errors.push("configSchema must contain at most 64 entries");
       }
       const seenConfigKeys = new Set();
+      const pendingShowWhen = [];
       manifest.configSchema.forEach((entry, idx) => {
         if (!isPlainObject(entry)) {
           errors.push(`configSchema[${idx}] must be an object`);
           return;
         }
-        const { key, type, options, allowCustom, showWhen } = entry;
+        const { key, type, group, helpText, options, allowCustom, showWhen } = entry;
         if (typeof key !== "string" || key.trim().length === 0) {
           errors.push(`configSchema[${idx}].key must be a non-empty string`);
         } else if (seenConfigKeys.has(key)) {
@@ -645,6 +685,16 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
         }
         if (typeof type !== "string" || !CONFIG_TYPES.has(type)) {
           errors.push(`configSchema[${idx}].type "${String(type)}" must be one of ${[...CONFIG_TYPES].join(", ")}`);
+        }
+        if (group !== undefined) {
+          if (typeof group !== "string" || group.trim().length === 0 || group.length > 128) {
+            errors.push(`configSchema[${idx}].group must be a non-empty string (<= 128 chars)`);
+          }
+        }
+        if (helpText !== undefined) {
+          if (typeof helpText !== "string" || helpText.length > 512) {
+            errors.push(`configSchema[${idx}].helpText must be a string (<= 512 chars)`);
+          }
         }
         if (type === "select") {
           if (!Array.isArray(options) || options.length === 0 || options.length > 64) {
@@ -661,6 +711,20 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
         } else if (options !== undefined && (!Array.isArray(options) || options.length > 64)) {
           errors.push(`configSchema[${idx}].options must be an array of at most 64 items`);
         }
+        if (Array.isArray(options)) {
+          options.forEach((opt, optIdx) => {
+            const isValidString = typeof opt === "string" && opt.trim().length > 0;
+            const isValidObj =
+              isPlainObject(opt) &&
+              typeof opt.value === "string" &&
+              opt.value.trim().length > 0 &&
+              typeof opt.label === "string" &&
+              opt.label.trim().length > 0;
+            if (!isValidString && !isValidObj) {
+              errors.push(`configSchema[${idx}].options[${optIdx}] must be a non-empty string or { value, label } with non-empty strings`);
+            }
+          });
+        }
         if (showWhen !== undefined) {
           if (
             !isPlainObject(showWhen) ||
@@ -669,9 +733,19 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
             !Object.prototype.hasOwnProperty.call(showWhen, "equals")
           ) {
             errors.push(`configSchema[${idx}].showWhen must be an object with { field: string, equals: any }`);
+          } else {
+            pendingShowWhen.push({ idx, key, field: showWhen.field });
           }
         }
       });
+
+      for (const ref of pendingShowWhen) {
+        if (typeof ref.key === "string" && ref.field === ref.key) {
+          errors.push(`configSchema[${ref.idx}].showWhen.field must not reference itself ("${ref.field}")`);
+        } else if (!seenConfigKeys.has(ref.field)) {
+          errors.push(`configSchema[${ref.idx}].showWhen.field "${ref.field}" does not exist in configSchema`);
+        }
+      }
     }
   }
 
@@ -683,12 +757,23 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
       if (manifest.uiBlocks.length > 24) {
         errors.push("uiBlocks must contain at most 24 entries");
       }
+      const seenBlockIds = new Set();
       manifest.uiBlocks.forEach((block, idx) => {
         if (!isPlainObject(block)) {
           errors.push(`uiBlocks[${idx}] must be an object`);
           return;
         }
-        const { type, props } = block;
+        const { id: blockId, title, type, props } = block;
+        if (typeof blockId !== "string" || blockId.trim().length === 0) {
+          errors.push(`uiBlocks[${idx}].id must be a non-empty string`);
+        } else if (seenBlockIds.has(blockId)) {
+          errors.push(`uiBlocks[${idx}].id "${blockId}" is duplicated`);
+        } else {
+          seenBlockIds.add(blockId);
+        }
+        if (typeof title !== "string" || title.trim().length === 0) {
+          errors.push(`uiBlocks[${idx}].title must be a non-empty string`);
+        }
         if (typeof type !== "string" || !UI_BLOCK_TYPES.has(type)) {
           errors.push(`uiBlocks[${idx}].type "${String(type)}" must be one of ${[...UI_BLOCK_TYPES].join(", ")}`);
         }
@@ -705,6 +790,23 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           const actionUrl = props?.actionUrl;
           if (typeof id !== "string" || !safePluginUrl(actionUrl, id)) {
             errors.push(`uiBlocks[${idx}].props.actionUrl "${String(actionUrl)}" is not a safe plugin URL`);
+          }
+        }
+        if (type === "form" && props?.globalOnly !== undefined && typeof props.globalOnly !== "boolean") {
+          errors.push(`uiBlocks[${idx}].props.globalOnly must be a boolean`);
+        }
+        if (type === "request_queue") {
+          if (props?.menuKey === undefined) {
+            errors.push(`uiBlocks[${idx}].props.menuKey is required for type "request_queue"`);
+          }
+          if (typeof props?.actionLabel !== "string" || props.actionLabel.trim().length === 0) {
+            errors.push(`uiBlocks[${idx}].props.actionLabel must be a non-empty string for type "request_queue"`);
+          }
+          if (props?.seasonSubscription !== undefined && typeof props.seasonSubscription !== "boolean") {
+            errors.push(`uiBlocks[${idx}].props.seasonSubscription must be a boolean`);
+          }
+          if (!hasRequestDispatchHook) {
+            errors.push(`uiBlocks[${idx}] of type "request_queue" requires declaring hook "hosting.request.dispatch"`);
           }
         }
       });
@@ -730,7 +832,11 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           if (binKeys.length < 1 || binKeys.length > 16) {
             errors.push("exec.binaries must contain between 1 and 16 entries");
           }
+          const binKeySet = new Set(binKeys);
           for (const key of binKeys) {
+            if (!NATIVE_TARGET_SET.has(key)) {
+              errors.push(`exec.binaries target "${key}" is not a supported target triple`);
+            }
             if (!isSafeRelativePath(binaries[key], 256)) {
               errors.push(`exec.binaries["${key}"] must be a safe relative path`);
             }
@@ -742,6 +848,11 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
               const digest = sha256[key];
               if (typeof digest !== "string" || !SHA256_HEX_RE.test(digest)) {
                 errors.push(`exec.sha256["${key}"] must be a 64-character hex SHA-256 digest`);
+              }
+            }
+            for (const key of Object.keys(sha256)) {
+              if (!binKeySet.has(key)) {
+                errors.push(`exec.sha256 contains orphan target "${key}" not declared in exec.binaries`);
               }
             }
           }

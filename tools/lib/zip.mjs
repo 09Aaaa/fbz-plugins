@@ -10,6 +10,10 @@ const SIG_CENTRAL_HEADER = 0x02014b50;
 const SIG_EOCD = 0x06054b50;
 const VERSION_NEEDED = 20;
 const VERSION_MADE_BY = 20;
+const VERSION_MADE_BY_UNIX = (3 << 8) | 20; // 0x0314 (Unix + ZIP 2.0)
+const POSIX_FILE_TYPE_MASK = 0o170000;
+const POSIX_REGULAR_FILE = 0o100000;
+const POSIX_EXEC_MODE = 0o100755;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -64,17 +68,61 @@ function normalizeAndValidateEntryName(name, { allowDirectory = false } = {}) {
   return { name, isDirectory };
 }
 
+function resolveEntryPosixAttributes(entry) {
+  let mode = null;
+  if (entry.mode !== undefined) {
+    if (
+      typeof entry.mode !== "number" ||
+      !Number.isInteger(entry.mode) ||
+      entry.mode < 0 ||
+      entry.mode > 0xffff ||
+      (entry.mode & POSIX_FILE_TYPE_MASK) !== POSIX_REGULAR_FILE
+    ) {
+      throw new Error(
+        `Invalid POSIX regular file mode for ZIP entry "${entry.name}": ${String(entry.mode)}`,
+      );
+    }
+    mode = entry.mode;
+  } else if (entry.executable !== undefined) {
+    if (typeof entry.executable !== "boolean") {
+      throw new Error(`ZIP entry "${entry.name}" executable flag must be a boolean`);
+    }
+    if (entry.executable) {
+      mode = POSIX_EXEC_MODE;
+    }
+  }
+
+  if (mode === null) {
+    return {
+      versionMadeBy: VERSION_MADE_BY,
+      externalFileAttributes: 0,
+    };
+  }
+  return {
+    versionMadeBy: VERSION_MADE_BY_UNIX,
+    externalFileAttributes: ((mode & 0xffff) << 16) >>> 0,
+  };
+}
+
 /**
- * Creates a deterministic ZIP archive from an array of { name, data } entries.
- * @param {Array<{ name: string, data: Buffer | Uint8Array }>} entries
+ * Creates a deterministic ZIP archive from an array of entries.
+ * @param {Array<{ name: string, data: Buffer | Uint8Array, mode?: number, executable?: boolean }>} entries
+ * @param {{ compressionLevel?: number }} [options]
  * @returns {Buffer}
  */
-export function createDeterministicZip(entries) {
+export function createDeterministicZip(entries, options = {}) {
   if (!Array.isArray(entries)) {
     throw new Error("createDeterministicZip expects an array of entries");
   }
   if (entries.length > MAX_ENTRIES) {
     throw new Error(`ZIP entry count ${entries.length} exceeds limit of ${MAX_ENTRIES}`);
+  }
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+    throw new Error("createDeterministicZip options must be an object");
+  }
+  const compressionLevel = options?.compressionLevel ?? 9;
+  if (!Number.isInteger(compressionLevel) || compressionLevel < 0 || compressionLevel > 9) {
+    throw new Error(`ZIP compressionLevel must be an integer between 0 and 9 (got ${String(compressionLevel)})`);
   }
 
   const seen = new Set();
@@ -88,6 +136,11 @@ export function createDeterministicZip(entries) {
       throw new Error(`Duplicate ZIP entry name: ${name}`);
     }
     seen.add(name);
+    const { versionMadeBy, externalFileAttributes } = resolveEntryPosixAttributes({
+      name,
+      mode: entry.mode,
+      executable: entry.executable,
+    });
     const data = Buffer.isBuffer(entry.data)
       ? entry.data
       : Buffer.from(entry.data);
@@ -95,7 +148,13 @@ export function createDeterministicZip(entries) {
     if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
       throw new Error(`ZIP uncompressed total exceeds limit of ${MAX_TOTAL_UNCOMPRESSED_BYTES} bytes`);
     }
-    return { name, nameBuf: Buffer.from(name, "utf8"), data };
+    return {
+      name,
+      nameBuf: Buffer.from(name, "utf8"),
+      data,
+      versionMadeBy,
+      externalFileAttributes,
+    };
   });
 
   normalized.sort((a, b) => Buffer.compare(a.nameBuf, b.nameBuf));
@@ -106,8 +165,10 @@ export function createDeterministicZip(entries) {
 
   for (const item of normalized) {
     const checksum = crc32(item.data);
-    const deflated = zlib.deflateRawSync(item.data, { level: 9 });
-    const useDeflate = deflated.length < item.data.length;
+    const deflated = compressionLevel > 0
+      ? zlib.deflateRawSync(item.data, { level: compressionLevel })
+      : item.data;
+    const useDeflate = compressionLevel > 0 && deflated.length < item.data.length;
     const method = useDeflate ? 8 : 0;
     const compressed = useDeflate ? deflated : item.data;
 
@@ -128,7 +189,7 @@ export function createDeterministicZip(entries) {
 
     const centralHeader = Buffer.alloc(46);
     centralHeader.writeUInt32LE(SIG_CENTRAL_HEADER, 0);
-    centralHeader.writeUInt16LE(VERSION_MADE_BY, 4);
+    centralHeader.writeUInt16LE(item.versionMadeBy, 4);
     centralHeader.writeUInt16LE(VERSION_NEEDED, 6);
     centralHeader.writeUInt16LE(FLAG_UTF8, 8);
     centralHeader.writeUInt16LE(method, 10);
@@ -142,7 +203,7 @@ export function createDeterministicZip(entries) {
     centralHeader.writeUInt16LE(0, 32); // comment length
     centralHeader.writeUInt16LE(0, 34); // disk number start
     centralHeader.writeUInt16LE(0, 36); // internal file attributes
-    centralHeader.writeUInt32LE(0, 38); // external file attributes
+    centralHeader.writeUInt32LE(item.externalFileAttributes, 38); // external file attributes
     centralHeader.writeUInt32LE(offset, 42);
 
     centralParts.push(centralHeader, item.nameBuf);
@@ -177,11 +238,11 @@ function findEocdOffset(buffer) {
 }
 
 /**
- * Reads and validates all entries from a ZIP buffer.
+ * Reads and validates all entries along with Central Directory metadata from a ZIP buffer.
  * @param {Buffer} buffer
- * @returns {Map<string, Buffer>}
+ * @returns {Map<string, { data: Buffer, versionMadeBy: number, externalAttributes: number, mode: number }>}
  */
-export function readZipEntries(buffer) {
+export function readZipEntryMetadata(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 22) {
     throw new Error("Invalid ZIP buffer");
   }
@@ -214,6 +275,7 @@ export function readZipEntries(buffer) {
       throw new Error("Invalid ZIP buffer: bad central directory header signature");
     }
 
+    const versionMadeBy = buffer.readUInt16LE(cursor + 4);
     const method = buffer.readUInt16LE(cursor + 10);
     const expectedCrc = buffer.readUInt32LE(cursor + 16);
     const compressedSize = buffer.readUInt32LE(cursor + 20);
@@ -221,6 +283,7 @@ export function readZipEntries(buffer) {
     const nameLen = buffer.readUInt16LE(cursor + 28);
     const extraLen = buffer.readUInt16LE(cursor + 30);
     const commentLen = buffer.readUInt16LE(cursor + 32);
+    const externalAttributes = buffer.readUInt32LE(cursor + 38);
     const localOffset = buffer.readUInt32LE(cursor + 42);
 
     const nameStart = cursor + 46;
@@ -290,8 +353,23 @@ export function readZipEntries(buffer) {
       throw new Error(`ZIP CRC32 mismatch for "${name}": expected ${expectedCrc.toString(16)}, got ${actualCrc.toString(16)}`);
     }
 
-    result.set(name, data);
+    const mode = (externalAttributes >>> 16) & 0xffff;
+    result.set(name, { data, versionMadeBy, externalAttributes, mode });
   }
 
+  return result;
+}
+
+/**
+ * Reads and validates all entries from a ZIP buffer.
+ * @param {Buffer} buffer
+ * @returns {Map<string, Buffer>}
+ */
+export function readZipEntries(buffer) {
+  const metadata = readZipEntryMetadata(buffer);
+  const result = new Map();
+  for (const [name, entry] of metadata.entries()) {
+    result.set(name, entry.data);
+  }
   return result;
 }

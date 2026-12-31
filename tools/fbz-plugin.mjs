@@ -10,7 +10,7 @@ import {
   verifyPackageSignature,
 } from "./lib/crypto.mjs";
 import { validateManifest } from "./lib/manifest-schema.mjs";
-import { createDeterministicZip, readZipEntries } from "./lib/zip.mjs";
+import { createDeterministicZip, readZipEntries, readZipEntryMetadata } from "./lib/zip.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,6 +40,9 @@ Commands:
 
   pack-all [--out-dir dist] [--force]
       Pack every plugin directory under plugins/.
+
+  sync-checksums <pluginDir>
+      Recompute exec.sha256 for a native plugin from its declared exec.binaries.
 
   sign <zipPath> [--key-env FBZ_PLUGIN_SIGNING_PRIVATE_KEY_HEX] [--key-file <path>] [--key-id <id>] [--out <path>]
       Sign a packaged ZIP using Ed25519 (fbz-plugin-package-v1).
@@ -158,9 +161,67 @@ function walkPluginFiles(rootDir) {
   return files;
 }
 
+const POSIX_FILE_MODE = 0o100644;
+const POSIX_EXEC_MODE = 0o100755;
+const NATIVE_OPTIONAL_ROOT_FILES = ["README.md", "LICENSE"];
+
 function isPathInside(parentDir, childDir) {
   const rel = path.relative(parentDir, childDir);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function assertSafeRelativeFilePath(pluginDir, relPath, label) {
+  if (typeof relPath !== "string" || relPath.length === 0 || relPath.includes("\0")) {
+    throw new Error(`${label} must be a non-empty relative path`);
+  }
+  if (relPath.startsWith("/") || relPath.startsWith("\\") || relPath.includes("\\") || /^[A-Za-z]:/.test(relPath) || relPath.endsWith("/")) {
+    throw new Error(`${label} "${relPath}" must be a safe POSIX relative path`);
+  }
+  if (relPath.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new Error(`${label} "${relPath}" contains invalid path segment`);
+  }
+  const fullPath = path.resolve(pluginDir, relPath);
+  if (!isPathInside(pluginDir, fullPath)) {
+    throw new Error(`${label} "${relPath}" escapes plugin directory "${pluginDir}"`);
+  }
+  return fullPath;
+}
+
+function readRegularFileNoSymlink(fullPath, label) {
+  let lstat;
+  try {
+    lstat = fs.lstatSync(fullPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      throw new Error(`${label} not found: ${fullPath}`);
+    }
+    throw err;
+  }
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for ${label}: ${fullPath}`);
+  }
+  if (!lstat.isFile()) {
+    throw new Error(`${label} is not a regular file: ${fullPath}`);
+  }
+  return fs.readFileSync(fullPath);
+}
+
+function readOptionalRootFileNoSymlink(pluginDir, filename) {
+  const fullPath = path.join(pluginDir, filename);
+  let lstat;
+  try {
+    lstat = fs.lstatSync(fullPath);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return null;
+    throw err;
+  }
+  if (lstat.isSymbolicLink()) {
+    throw new Error(`Refusing to pack symlink: ${fullPath}`);
+  }
+  if (!lstat.isFile()) {
+    return null;
+  }
+  return fs.readFileSync(fullPath);
 }
 
 function rewriteSdkImportsForEntry(source, entryDir, entryFullPath) {
@@ -243,70 +304,152 @@ function packPlugin(pluginDirInput, options = {}) {
   }
 
   const { manifest } = validated;
+  const isNative = manifest.exec?.kind === "native";
 
-  // Verify declared exec files exist in pluginDir.
-  if (manifest.exec?.kind === "native") {
+  let zipEntries;
+  let zipOptions;
+
+  if (isNative) {
+    const entryMap = new Map();
+    const binaryBufferCache = new Map();
+    const declaredBinaryPaths = new Set();
+    let sdkBundledNeeded = false;
+
+    const manifestPath = path.join(pluginDir, "manifest.json");
+    const manifestBytes = readRegularFileNoSymlink(manifestPath, "manifest.json");
+    entryMap.set("manifest.json", { data: manifestBytes, mode: POSIX_FILE_MODE });
+
     for (const [targetKey, relBinary] of Object.entries(manifest.exec.binaries)) {
-      const binPath = path.join(pluginDir, relBinary);
-      if (!fs.existsSync(binPath)) {
-        throw new Error(`Declared native binary "${relBinary}" (${targetKey}) not found in ${pluginDir}`);
+      const binPath = assertSafeRelativeFilePath(pluginDir, relBinary, `native binary (${targetKey})`);
+      let binBuf = binaryBufferCache.get(relBinary);
+      if (!binBuf) {
+        binBuf = readRegularFileNoSymlink(binPath, `native binary "${relBinary}" (${targetKey})`);
+        binaryBufferCache.set(relBinary, binBuf);
       }
-      const actualDigest = sha256Hex(fs.readFileSync(binPath));
+      const actualDigest = sha256Hex(binBuf);
       const expectedDigest = manifest.exec.sha256[targetKey].toLowerCase();
       if (actualDigest !== expectedDigest) {
         throw new Error(`SHA-256 mismatch for native binary "${relBinary}" (${targetKey}): expected ${expectedDigest}, got ${actualDigest}`);
       }
+      declaredBinaryPaths.add(relBinary);
+      entryMap.set(relBinary, { data: binBuf, mode: POSIX_EXEC_MODE });
     }
-  }
-  if (manifest.exec?.fallback?.script) {
-    const fallbackPath = path.join(pluginDir, manifest.exec.fallback.script);
-    if (!fs.existsSync(fallbackPath)) {
-      throw new Error(`Declared fallback script "${manifest.exec.fallback.script}" not found in ${pluginDir}`);
+
+    if (manifest.exec.fallback?.script) {
+      const fallbackRel = manifest.exec.fallback.script;
+      if (fallbackRel === "manifest.json" || declaredBinaryPaths.has(fallbackRel)) {
+        throw new Error(`Fallback script "${fallbackRel}" conflicts with reserved or binary entry`);
+      }
+      const fallbackPath = assertSafeRelativeFilePath(pluginDir, fallbackRel, "fallback script");
+      let data = readRegularFileNoSymlink(fallbackPath, `fallback script "${fallbackRel}"`);
+      if (fallbackRel.endsWith(".mjs")) {
+        const entryDir = path.posix.dirname(fallbackRel);
+        const { output, rewritten } = rewriteSdkImportsForEntry(
+          data.toString("utf8"),
+          entryDir === "." ? "" : entryDir,
+          fallbackPath,
+        );
+        if (rewritten) {
+          sdkBundledNeeded = true;
+          data = Buffer.from(output, "utf8");
+        }
+      }
+      entryMap.set(fallbackRel, { data, mode: POSIX_FILE_MODE });
     }
-  }
 
-  const walked = walkPluginFiles(pluginDir);
-  const entryMap = new Map();
-  let sdkBundledNeeded = false;
+    if (sdkBundledNeeded && !entryMap.has("sdk.mjs")) {
+      if (!fs.existsSync(SDK_ENTRY)) {
+        throw new Error(`Repository SDK not found at ${SDK_ENTRY}`);
+      }
+      entryMap.set("sdk.mjs", { data: fs.readFileSync(SDK_ENTRY), mode: POSIX_FILE_MODE });
+    }
 
-  for (const file of walked) {
-    let data = fs.readFileSync(file.fullPath);
-    if (file.relPosix.endsWith(".mjs")) {
-      const entryDir = path.posix.dirname(file.relPosix);
-      const { output, rewritten } = rewriteSdkImportsForEntry(
-        data.toString("utf8"),
-        entryDir === "." ? "" : entryDir,
-        file.fullPath,
-      );
-      if (rewritten) {
-        sdkBundledNeeded = true;
-        data = Buffer.from(output, "utf8");
+    for (const rootFile of NATIVE_OPTIONAL_ROOT_FILES) {
+      if (entryMap.has(rootFile)) continue;
+      const rootBuf = readOptionalRootFileNoSymlink(pluginDir, rootFile);
+      if (rootBuf !== null) {
+        entryMap.set(rootFile, { data: rootBuf, mode: POSIX_FILE_MODE });
       }
     }
-    entryMap.set(file.relPosix, data);
-  }
 
-  if (sdkBundledNeeded && !entryMap.has("sdk.mjs")) {
-    if (!fs.existsSync(SDK_ENTRY)) {
-      throw new Error(`Repository SDK not found at ${SDK_ENTRY}`);
+    zipEntries = Array.from(entryMap.entries()).map(([name, item]) => ({
+      name,
+      data: item.data,
+      mode: item.mode,
+    }));
+    zipOptions = { compressionLevel: 6 };
+  } else {
+    if (manifest.exec?.fallback?.script) {
+      const fallbackPath = path.join(pluginDir, manifest.exec.fallback.script);
+      if (!fs.existsSync(fallbackPath)) {
+        throw new Error(`Declared fallback script "${manifest.exec.fallback.script}" not found in ${pluginDir}`);
+      }
     }
-    entryMap.set("sdk.mjs", fs.readFileSync(SDK_ENTRY));
+
+    const walked = walkPluginFiles(pluginDir);
+    const entryMap = new Map();
+    let sdkBundledNeeded = false;
+
+    for (const file of walked) {
+      let data = fs.readFileSync(file.fullPath);
+      if (file.relPosix.endsWith(".mjs")) {
+        const entryDir = path.posix.dirname(file.relPosix);
+        const { output, rewritten } = rewriteSdkImportsForEntry(
+          data.toString("utf8"),
+          entryDir === "." ? "" : entryDir,
+          file.fullPath,
+        );
+        if (rewritten) {
+          sdkBundledNeeded = true;
+          data = Buffer.from(output, "utf8");
+        }
+      }
+      entryMap.set(file.relPosix, data);
+    }
+
+    if (sdkBundledNeeded && !entryMap.has("sdk.mjs")) {
+      if (!fs.existsSync(SDK_ENTRY)) {
+        throw new Error(`Repository SDK not found at ${SDK_ENTRY}`);
+      }
+      entryMap.set("sdk.mjs", fs.readFileSync(SDK_ENTRY));
+    }
+
+    zipEntries = Array.from(entryMap.entries()).map(([name, data]) => ({ name, data }));
+    zipOptions = undefined;
   }
 
-  const zipEntries = Array.from(entryMap.entries()).map(([name, data]) => ({ name, data }));
-  const zipBuffer = createDeterministicZip(zipEntries);
+  const zipBuffer = createDeterministicZip(zipEntries, zipOptions);
 
   // Re-read and verify archive integrity.
-  const roundTrip = readZipEntries(zipBuffer);
-  if (!roundTrip.has("manifest.json")) {
+  const roundTripMeta = readZipEntryMetadata(zipBuffer);
+  if (!roundTripMeta.has("manifest.json")) {
     throw new Error("Pack verification failed: manifest.json missing from ZIP root");
   }
-  if (manifest.exec?.fallback?.script && !roundTrip.has(manifest.exec.fallback.script)) {
+  if (manifest.exec?.fallback?.script && !roundTripMeta.has(manifest.exec.fallback.script)) {
     throw new Error(`Pack verification failed: fallback script "${manifest.exec.fallback.script}" missing from ZIP`);
   }
-  for (const [entryName, buf] of roundTrip.entries()) {
+  if (isNative) {
+    for (const [targetKey, relBinary] of Object.entries(manifest.exec.binaries)) {
+      const meta = roundTripMeta.get(relBinary);
+      if (!meta) {
+        throw new Error(`Pack verification failed: native binary "${relBinary}" (${targetKey}) missing from ZIP`);
+      }
+      const actualDigest = sha256Hex(meta.data);
+      const expectedDigest = manifest.exec.sha256[targetKey].toLowerCase();
+      if (actualDigest !== expectedDigest) {
+        throw new Error(`Pack verification failed: SHA-256 mismatch for "${relBinary}" (${targetKey}) in ZIP: expected ${expectedDigest}, got ${actualDigest}`);
+      }
+      if ((meta.versionMadeBy >> 8) !== 3) {
+        throw new Error(`Pack verification failed: "${relBinary}" (${targetKey}) missing Unix versionMadeBy header`);
+      }
+      if (meta.mode !== POSIX_EXEC_MODE) {
+        throw new Error(`Pack verification failed: "${relBinary}" (${targetKey}) expected mode 0o100755, got 0o${meta.mode.toString(8)}`);
+      }
+    }
+  }
+  for (const [entryName, meta] of roundTripMeta.entries()) {
     if (entryName.endsWith(".mjs")) {
-      const content = buf.toString("utf8");
+      const content = meta.data.toString("utf8");
       if (RELATIVE_SDK_SPEC_RE.test(content)) {
         RELATIVE_SDK_SPEC_RE.lastIndex = 0;
         throw new Error(`Pack verification failed: "${entryName}" still contains relative sdk/index.mjs import`);
@@ -316,7 +459,7 @@ function packPlugin(pluginDirInput, options = {}) {
   }
 
   const checksumSha256 = sha256Hex(zipBuffer);
-  const manifestRawFromZip = roundTrip.get("manifest.json");
+  const manifestRawFromZip = roundTripMeta.get("manifest.json").data;
   const manifestHashSha256 = sha256Hex(manifestRawFromZip);
   const manifestFromZip = JSON.parse(manifestRawFromZip.toString("utf8"));
 
@@ -385,7 +528,7 @@ function packPlugin(pluginDirInput, options = {}) {
     sigPath: signedInfo ? sigPath : null,
     checksumSha256,
     manifestHashSha256,
-    entryCount: roundTrip.size,
+    entryCount: roundTripMeta.size,
     installPayload,
   };
 }
@@ -527,6 +670,48 @@ function cmdPackAll(flags) {
     }));
   }
   console.log(JSON.stringify(results, null, 2));
+}
+
+function cmdSyncChecksums(positionals) {
+  const target = positionals[0];
+  if (!target) fail("sync-checksums requires <pluginDir>");
+  const info = readManifestFile(target);
+  const manifestStat = fs.lstatSync(info.manifestPath);
+  if (manifestStat.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for manifest.json: ${info.manifestPath}`);
+  }
+  const { manifest, pluginDir, manifestPath } = info;
+  if (manifest.exec?.kind !== "native") {
+    throw new Error(`sync-checksums requires exec.kind === "native" in ${manifestPath}`);
+  }
+  const binaries = manifest.exec.binaries;
+  if (!binaries || typeof binaries !== "object" || Array.isArray(binaries) || Object.keys(binaries).length === 0) {
+    throw new Error(`sync-checksums requires a non-empty exec.binaries object in ${manifestPath}`);
+  }
+
+  const digestCache = new Map();
+  const nextSha256 = {};
+  for (const [targetKey, relBinary] of Object.entries(binaries)) {
+    const binPath = assertSafeRelativeFilePath(pluginDir, relBinary, `native binary (${targetKey})`);
+    let digest = digestCache.get(relBinary);
+    if (!digest) {
+      const binBuf = readRegularFileNoSymlink(binPath, `native binary "${relBinary}" (${targetKey})`);
+      digest = sha256Hex(binBuf).toLowerCase();
+      digestCache.set(relBinary, digest);
+    }
+    nextSha256[targetKey] = digest;
+  }
+
+  manifest.exec.sha256 = nextSha256;
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+
+  console.log(JSON.stringify({
+    ok: true,
+    pluginId: manifest.id,
+    version: manifest.version,
+    manifestPath,
+    sha256: nextSha256,
+  }, null, 2));
 }
 
 function cmdSign(positionals, flags) {
@@ -694,6 +879,9 @@ function main() {
       break;
     case "pack-all":
       cmdPackAll(flags);
+      break;
+    case "sync-checksums":
+      cmdSyncChecksums(positionals);
       break;
     case "sign":
       cmdSign(positionals, flags);

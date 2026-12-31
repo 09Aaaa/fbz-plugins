@@ -13,11 +13,17 @@ import {
 } from "../lib/crypto.mjs";
 import {
   OFFICIAL_HOOKS,
+  OFFICIAL_NATIVE_TARGETS,
   OFFICIAL_PERMISSIONS,
   WASI_ONLY_HOOKS,
   validateManifest,
 } from "../lib/manifest-schema.mjs";
-import { crc32, readZipEntries } from "../lib/zip.mjs";
+import {
+  crc32,
+  createDeterministicZip,
+  readZipEntries,
+  readZipEntryMetadata,
+} from "../lib/zip.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -293,4 +299,454 @@ test("readZipEntries skips valid zero-byte directory entries and rejects unsafe 
 
   const nonEmptyDirZip = buildRawZip([{ name: "sub/", data: Buffer.from("nope", "utf8") }]);
   assert.throws(() => readZipEntries(nonEmptyDirZip), /zero uncompressed size/);
+});
+
+function buildValidNativeManifest(overrides = {}) {
+  const digestA = "a".repeat(64);
+  const digestB = "b".repeat(64);
+  return {
+    id: "dev.09a.native-demo",
+    name: "Native Demo Plugin",
+    version: "1.0.0",
+    apiVersion: "1",
+    runtime: "http",
+    entrypoint: "http://127.0.0.1:19280/hook",
+    exec: {
+      kind: "native",
+      binaries: {
+        "x86_64-unknown-linux-gnu": "bin/demo-linux-amd64",
+        "aarch64-unknown-linux-gnu": "bin/demo-linux-arm64",
+      },
+      sha256: {
+        "x86_64-unknown-linux-gnu": digestA,
+        "aarch64-unknown-linux-gnu": digestB,
+      },
+    },
+    permissions: [
+      { key: "admin.menu" },
+      { key: "network.http" },
+    ],
+    hooks: [
+      { event: "hosting.request.dispatch", handler: "dispatchRequest", mode: "sync" },
+    ],
+    menu: [
+      {
+        key: "dev.09a.native-demo.requests",
+        label: "求片队列",
+        path: "/admin/plugins/dev.09a.native-demo/requests",
+        weight: 10,
+        requiredPermission: "admin.menu",
+      },
+    ],
+    configSchema: [],
+    uiBlocks: [],
+    ...overrides,
+  };
+}
+
+test("validateManifest validates exec.kind native targets, sha256 matching, and wasi incompatibility", () => {
+  assert.equal(OFFICIAL_NATIVE_TARGETS.length, 8);
+
+  // All 8 whitelisted targets accepted
+  const allTargets = buildValidNativeManifest({
+    exec: {
+      kind: "native",
+      binaries: Object.fromEntries(OFFICIAL_NATIVE_TARGETS.map((t, i) => [t, `bin/p-${i}`])),
+      sha256: Object.fromEntries(OFFICIAL_NATIVE_TARGETS.map((t) => [t, "0".repeat(64)])),
+    },
+  });
+  assert.equal(validateManifest(allTargets).valid, true);
+
+  // Invalid target triple
+  const badTarget = buildValidNativeManifest();
+  badTarget.exec.binaries["riscv64-unknown-linux-gnu"] = "bin/demo-riscv64";
+  badTarget.exec.sha256["riscv64-unknown-linux-gnu"] = "c".repeat(64);
+  assert.equal(validateManifest(badTarget).valid, false);
+
+  // Orphan sha256 key not present in binaries
+  const orphanSha = buildValidNativeManifest();
+  orphanSha.exec.sha256["x86_64-apple-darwin"] = "d".repeat(64);
+  const orphanRes = validateManifest(orphanSha);
+  assert.equal(orphanRes.valid, false);
+  assert.ok(orphanRes.errors.some((e) => e.includes("orphan")));
+
+  // Invalid sha256 length
+  const shortSha = buildValidNativeManifest();
+  shortSha.exec.sha256["x86_64-unknown-linux-gnu"] = "deadbeef";
+  assert.equal(validateManifest(shortSha).valid, false);
+
+  // Missing sha256 entry
+  const missingSha = buildValidNativeManifest();
+  delete missingSha.exec.sha256["aarch64-unknown-linux-gnu"];
+  assert.equal(validateManifest(missingSha).valid, false);
+
+  // wasi runtime paired with exec
+  const wasiWithExec = buildValidNativeManifest({
+    runtime: "wasi",
+    entrypoint: "plugin.wasm",
+    hooks: [],
+  });
+  assert.equal(validateManifest(wasiWithExec).valid, false);
+});
+
+test("validateManifest enforces hosting.request.dispatch constraints", () => {
+  assert.equal(validateManifest(buildValidNativeManifest()).valid, true);
+
+  // 1. Non-http runtime
+  const badRuntime = buildValidNativeManifest({ runtime: "wasi", entrypoint: "plugin.wasm" });
+  delete badRuntime.exec;
+  assert.equal(validateManifest(badRuntime).valid, false);
+
+  // 2. Missing exec
+  const noExec = buildValidNativeManifest();
+  delete noExec.exec;
+  const noExecRes = validateManifest(noExec);
+  assert.equal(noExecRes.valid, false);
+  assert.ok(noExecRes.errors.some((e) => e.includes("manifest.exec")));
+
+  // 3. Missing network.http permission
+  const noNetPerm = buildValidNativeManifest({ permissions: [{ key: "admin.menu" }] });
+  const noNetRes = validateManifest(noNetPerm);
+  assert.equal(noNetRes.valid, false);
+  assert.ok(noNetRes.errors.some((e) => e.includes("network.http")));
+
+  // 4. Missing or non-sync mode
+  const omittedMode = buildValidNativeManifest({
+    hooks: [{ event: "hosting.request.dispatch", handler: "dispatchRequest" }],
+  });
+  assert.equal(validateManifest(omittedMode).valid, false);
+
+  const asyncMode = buildValidNativeManifest({
+    hooks: [{ event: "hosting.request.dispatch", handler: "dispatchRequest", mode: "async" }],
+  });
+  assert.equal(validateManifest(asyncMode).valid, false);
+
+  // 5. Multiple hosting.request.dispatch hooks
+  const dupDispatch = buildValidNativeManifest({
+    hooks: [
+      { event: "hosting.request.dispatch", handler: "dispatchA", mode: "sync" },
+      { event: "hosting.request.dispatch", handler: "dispatchB", mode: "sync" },
+    ],
+  });
+  assert.equal(validateManifest(dupDispatch).valid, false);
+});
+
+test("validateManifest checks menu.weight, configSchema types/metadata/showWhen, and uiBlocks rules", () => {
+  // menu.weight
+  for (const okWeight of [0, 10, -5]) {
+    const m = buildValidNativeManifest();
+    m.menu[0].weight = okWeight;
+    assert.equal(validateManifest(m).valid, true);
+  }
+  for (const badWeight of [1.5, Number.NaN, Number.POSITIVE_INFINITY, "10"]) {
+    const m = buildValidNativeManifest();
+    m.menu[0].weight = badWeight;
+    assert.equal(validateManifest(m).valid, false);
+  }
+
+  // All 8 configSchema types + group/helpText/options shapes/valid showWhen
+  const allConfig = buildValidNativeManifest({
+    configSchema: [
+      { key: "k_str", type: "string", group: "基础", helpText: "字符串说明" },
+      { key: "k_num", type: "number", group: "基础" },
+      { key: "k_bool", type: "boolean", group: "基础" },
+      { key: "k_url", type: "url", showWhen: { field: "k_bool", equals: true } },
+      { key: "k_sel", type: "select", options: ["fast", { value: "slow", label: "慢速" }] },
+      { key: "k_multi", type: "multiselect", options: ["a", { value: "b", label: "B" }] },
+      { key: "k_sec", type: "secret" },
+      { key: "k_pwd", type: "password", helpText: "" },
+    ],
+  });
+  assert.equal(validateManifest(allConfig).valid, true);
+
+  // Invalid group / helpText / options / showWhen
+  const badGroup = buildValidNativeManifest({ configSchema: [{ key: "a", type: "string", group: "   " }] });
+  assert.equal(validateManifest(badGroup).valid, false);
+  const longGroup = buildValidNativeManifest({ configSchema: [{ key: "a", type: "string", group: "g".repeat(129) }] });
+  assert.equal(validateManifest(longGroup).valid, false);
+  const longHelp = buildValidNativeManifest({ configSchema: [{ key: "a", type: "string", helpText: "h".repeat(513) }] });
+  assert.equal(validateManifest(longHelp).valid, false);
+  const badHelpType = buildValidNativeManifest({ configSchema: [{ key: "a", type: "string", helpText: 123 }] });
+  assert.equal(validateManifest(badHelpType).valid, false);
+
+  for (const badOpt of ["", "  ", { value: "v" }, { label: "L" }, { value: "", label: "L" }, { value: "v", label: "" }, 42]) {
+    const m = buildValidNativeManifest({ configSchema: [{ key: "s", type: "select", options: [badOpt] }] });
+    assert.equal(validateManifest(m).valid, false);
+  }
+
+  const missingShowWhenRef = buildValidNativeManifest({
+    configSchema: [{ key: "a", type: "string", showWhen: { field: "nonexistent", equals: true } }],
+  });
+  assert.equal(validateManifest(missingShowWhenRef).valid, false);
+
+  const selfShowWhenRef = buildValidNativeManifest({
+    configSchema: [{ key: "a", type: "string", showWhen: { field: "a", equals: "x" } }],
+  });
+  assert.equal(validateManifest(selfShowWhenRef).valid, false);
+
+  // All 7 uiBlocks types
+  const allBlocks = buildValidNativeManifest({
+    uiBlocks: [
+      { id: "b1", type: "metrics", title: "指标", props: { items: [] } },
+      { id: "b2", type: "table", title: "表格", props: { columns: ["A"], rows: [] } },
+      { id: "b3", type: "alert", title: "提示", props: { tone: "info", message: "ok" } },
+      { id: "b4", type: "qr", title: "二维码", props: { value: "https://example.com" } },
+      { id: "b5", type: "action_button", title: "操作", props: { label: "运行", actionUrl: "/admin/plugins/dev.09a.native-demo/run" } },
+      { id: "b6", type: "form", title: "配置", props: { globalOnly: true } },
+      {
+        id: "b7",
+        type: "request_queue",
+        title: "求片队列",
+        props: {
+          menuKey: "dev.09a.native-demo.requests",
+          actionLabel: "立即求片",
+          seasonSubscription: true,
+        },
+      },
+    ],
+  });
+  assert.equal(validateManifest(allBlocks).valid, true);
+
+  // Missing / duplicate block.id and missing title
+  const missingId = buildValidNativeManifest({ uiBlocks: [{ type: "alert", title: "T" }] });
+  assert.equal(validateManifest(missingId).valid, false);
+  const dupId = buildValidNativeManifest({
+    uiBlocks: [
+      { id: "dup", type: "alert", title: "A" },
+      { id: "dup", type: "alert", title: "B" },
+    ],
+  });
+  assert.equal(validateManifest(dupId).valid, false);
+  const missingTitle = buildValidNativeManifest({ uiBlocks: [{ id: "a", type: "alert", title: "  " }] });
+  assert.equal(validateManifest(missingTitle).valid, false);
+
+  // form.globalOnly must be boolean
+  const badGlobalOnly = buildValidNativeManifest({
+    uiBlocks: [{ id: "f1", type: "form", title: "Form", props: { globalOnly: "yes" } }],
+  });
+  assert.equal(validateManifest(badGlobalOnly).valid, false);
+
+  // request_queue invalid cases
+  const rqNoProps = buildValidNativeManifest({
+    uiBlocks: [{ id: "q1", type: "request_queue", title: "Queue" }],
+  });
+  assert.equal(validateManifest(rqNoProps).valid, false);
+
+  const rqBadMenu = buildValidNativeManifest({
+    uiBlocks: [{ id: "q1", type: "request_queue", title: "Queue", props: { menuKey: "missing.key", actionLabel: "Go" } }],
+  });
+  assert.equal(validateManifest(rqBadMenu).valid, false);
+
+  const rqEmptyLabel = buildValidNativeManifest({
+    uiBlocks: [{ id: "q1", type: "request_queue", title: "Queue", props: { menuKey: "dev.09a.native-demo.requests", actionLabel: "  " } }],
+  });
+  assert.equal(validateManifest(rqEmptyLabel).valid, false);
+
+  const rqBadSeasonSub = buildValidNativeManifest({
+    uiBlocks: [{
+      id: "q1",
+      type: "request_queue",
+      title: "Queue",
+      props: { menuKey: "dev.09a.native-demo.requests", actionLabel: "Go", seasonSubscription: "true" },
+    }],
+  });
+  assert.equal(validateManifest(rqBadSeasonSub).valid, false);
+
+  const rqNoDispatch = buildValidNativeManifest({
+    hooks: [],
+    uiBlocks: [{
+      id: "q1",
+      type: "request_queue",
+      title: "Queue",
+      props: { menuKey: "dev.09a.native-demo.requests", actionLabel: "Go" },
+    }],
+  });
+  assert.equal(validateManifest(rqNoDispatch).valid, false);
+});
+
+test("createDeterministicZip supports POSIX mode, executable flag, compressionLevel, and readZipEntryMetadata", () => {
+  const entries = [
+    { name: "bin/plugin", data: Buffer.from("fake-elf-binary-payload-".repeat(20)), mode: 0o100755 },
+    { name: "bin/helper", data: Buffer.from("helper-script"), executable: true },
+    { name: "manifest.json", data: Buffer.from('{"id":"demo"}\n'), mode: 0o100644 },
+    { name: "plain.txt", data: Buffer.from("compat") },
+  ];
+
+  const zipA = createDeterministicZip(entries, { compressionLevel: 6 });
+  const zipB = createDeterministicZip([...entries].reverse(), { compressionLevel: 6 });
+  assert.equal(Buffer.compare(zipA, zipB), 0);
+
+  const meta = readZipEntryMetadata(zipA);
+  assert.equal(meta.size, 4);
+
+  const binMeta = meta.get("bin/plugin");
+  assert.equal(binMeta.versionMadeBy, 0x0314);
+  assert.equal(binMeta.externalAttributes, (0o100755 << 16) >>> 0);
+  assert.equal(binMeta.mode, 0o100755);
+
+  const helperMeta = meta.get("bin/helper");
+  assert.equal(helperMeta.versionMadeBy, 0x0314);
+  assert.equal(helperMeta.externalAttributes, (0o100755 << 16) >>> 0);
+  assert.equal(helperMeta.mode, 0o100755);
+
+  const manifestMeta = meta.get("manifest.json");
+  assert.equal(manifestMeta.versionMadeBy, 0x0314);
+  assert.equal(manifestMeta.externalAttributes, (0o100644 << 16) >>> 0);
+  assert.equal(manifestMeta.mode, 0o100644);
+
+  const plainMeta = meta.get("plain.txt");
+  assert.equal(plainMeta.versionMadeBy, 20);
+  assert.equal(plainMeta.externalAttributes, 0);
+  assert.equal(plainMeta.mode, 0);
+
+  // readZipEntries preserves Map<string, Buffer> contract
+  const simple = readZipEntries(zipA);
+  assert.equal(Buffer.isBuffer(simple.get("bin/plugin")), true);
+  assert.equal(simple.get("plain.txt").toString("utf8"), "compat");
+
+  // compressionLevel 0 (store)
+  const storedZip = createDeterministicZip([{ name: "a.txt", data: Buffer.from("aaaa".repeat(50)) }], { compressionLevel: 0 });
+  assert.equal(readZipEntries(storedZip).get("a.txt").length, 200);
+
+  // Invalid modes and compressionLevel rejected
+  assert.throws(() => createDeterministicZip([{ name: "x", data: Buffer.from("x"), mode: 0o755 }]), /Invalid POSIX/);
+  assert.throws(() => createDeterministicZip([{ name: "x", data: Buffer.from("x"), mode: 0o040755 }]), /Invalid POSIX/);
+  assert.throws(() => createDeterministicZip([{ name: "x", data: Buffer.from("x"), mode: 0o120777 }]), /Invalid POSIX/);
+  assert.throws(() => createDeterministicZip([{ name: "x", data: Buffer.from("x") }], { compressionLevel: 12 }), /compressionLevel/);
+});
+
+test("native Go plugin end-to-end: sync-checksums, whitelist pack, fallback sdk bundling, sign/verify, and error guards", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fbz-native-e2e-"));
+  const pluginDir = path.join(tmpRoot, "demo-native");
+  const distDir = path.join(tmpRoot, "dist");
+  const distDir2 = path.join(tmpRoot, "dist2");
+  const keyFile = path.join(tmpRoot, "keypair.json");
+
+  try {
+    fs.mkdirSync(path.join(pluginDir, "bin"), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, "cmd", "demo"), { recursive: true });
+    fs.mkdirSync(path.join(pluginDir, "internal"), { recursive: true });
+
+    const amd64Bin = Buffer.from("#!/bin/sh\necho amd64-binary-payload\n", "utf8");
+    const arm64Bin = Buffer.from("#!/bin/sh\necho arm64-binary-payload\n", "utf8");
+    fs.writeFileSync(path.join(pluginDir, "bin", "demo-linux-amd64"), amd64Bin);
+    fs.writeFileSync(path.join(pluginDir, "bin", "demo-linux-arm64"), arm64Bin);
+    fs.writeFileSync(path.join(pluginDir, "cmd", "demo", "main.go"), "package main\nfunc main() {}\n");
+    fs.writeFileSync(path.join(pluginDir, "go.mod"), "module example.com/demo\n\ngo 1.24\n");
+    fs.writeFileSync(path.join(pluginDir, "internal", "logic_test.go"), "package internal\n");
+    fs.writeFileSync(path.join(pluginDir, "build.sh"), "#!/bin/sh\n");
+    fs.writeFileSync(path.join(pluginDir, "README.md"), "# Demo Native Plugin\n");
+    fs.writeFileSync(path.join(pluginDir, "LICENSE"), "MIT\n");
+
+    // Start with stale sha256 + orphan key
+    const manifest = buildValidNativeManifest();
+    manifest.exec.sha256["x86_64-apple-darwin"] = "f".repeat(64);
+    fs.writeFileSync(path.join(pluginDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+
+    const syncOut = JSON.parse(runCli(["sync-checksums", pluginDir]));
+    assert.equal(syncOut.ok, true);
+    assert.equal(syncOut.sha256["x86_64-unknown-linux-gnu"], sha256Hex(amd64Bin));
+    assert.equal(syncOut.sha256["aarch64-unknown-linux-gnu"], sha256Hex(arm64Bin));
+    assert.equal("x86_64-apple-darwin" in syncOut.sha256, false);
+
+    const syncedManifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "manifest.json"), "utf8"));
+    assert.deepEqual(Object.keys(syncedManifest.exec.sha256), [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+    ]);
+
+    // Deterministic whitelist pack
+    const pack1 = JSON.parse(runCli(["pack", pluginDir, "--out-dir", distDir]));
+    const pack2 = JSON.parse(runCli(["pack", pluginDir, "--out-dir", distDir2]));
+    assert.equal(pack1.checksumSha256, pack2.checksumSha256);
+
+    const meta = readZipEntryMetadata(fs.readFileSync(pack1.zipPath));
+    assert.deepEqual(
+      [...meta.keys()].sort(),
+      [
+        "LICENSE",
+        "README.md",
+        "bin/demo-linux-amd64",
+        "bin/demo-linux-arm64",
+        "manifest.json",
+      ],
+    );
+    assert.equal(meta.has("sdk.mjs"), false);
+    assert.equal(meta.has("go.mod"), false);
+    assert.equal(meta.has("cmd/demo/main.go"), false);
+    assert.equal(meta.has("internal/logic_test.go"), false);
+    assert.equal(meta.has("build.sh"), false);
+
+    for (const binRel of ["bin/demo-linux-amd64", "bin/demo-linux-arm64"]) {
+      const m = meta.get(binRel);
+      assert.equal((m.versionMadeBy >> 8), 3);
+      assert.equal(m.mode, 0o100755);
+    }
+    for (const docRel of ["manifest.json", "README.md", "LICENSE"]) {
+      assert.equal(meta.get(docRel).mode, 0o100644);
+    }
+
+    // Ed25519 sign + verify + tamper detection
+    const keyInfo = JSON.parse(runCli(["keygen", "--out", keyFile]));
+    const sigOut = JSON.parse(runCli(["sign", pack1.zipPath, "--key-file", keyFile]));
+    const verifyOut = JSON.parse(runCli([
+      "verify",
+      pack1.zipPath,
+      "--signature",
+      sigOut.savedTo,
+      "--public-key",
+      keyInfo.publicKeyHex,
+    ]));
+    assert.equal(verifyOut.valid, true);
+
+    const tamperedZip = path.join(tmpRoot, "tampered.zip");
+    const tamperedBytes = Buffer.from(fs.readFileSync(pack1.zipPath));
+    tamperedBytes[tamperedBytes.length - 1] ^= 0xff;
+    fs.writeFileSync(tamperedZip, tamperedBytes);
+    assert.throws(() => runCli([
+      "verify",
+      tamperedZip,
+      "--signature",
+      sigOut.savedTo,
+      "--public-key",
+      keyInfo.publicKeyHex,
+    ]));
+
+    // Optional exec.fallback.script (.mjs) bundles sdk.mjs
+    const fallbackManifest = structuredClone(syncedManifest);
+    fallbackManifest.exec.fallback = { kind: "node", script: "fallback.mjs" };
+    fs.writeFileSync(path.join(pluginDir, "manifest.json"), `${JSON.stringify(fallbackManifest, null, 2)}\n`);
+    fs.writeFileSync(
+      path.join(pluginDir, "fallback.mjs"),
+      'import { createPluginServer } from "../../sdk/index.mjs";\nexport { createPluginServer };\n',
+    );
+    const packFallback = JSON.parse(runCli(["pack", pluginDir, "--out-dir", distDir, "--force"]));
+    const fallbackMeta = readZipEntryMetadata(fs.readFileSync(packFallback.zipPath));
+    assert.equal(fallbackMeta.has("fallback.mjs"), true);
+    assert.equal(fallbackMeta.has("sdk.mjs"), true);
+    assert.equal(fallbackMeta.get("fallback.mjs").mode, 0o100644);
+    assert.equal(fallbackMeta.get("sdk.mjs").mode, 0o100644);
+    assert.match(fallbackMeta.get("fallback.mjs").data.toString("utf8"), /from "\.\/sdk\.mjs"/);
+
+    // SHA-256 mismatch fails pack
+    const badShaManifest = structuredClone(syncedManifest);
+    badShaManifest.exec.sha256["x86_64-unknown-linux-gnu"] = "0".repeat(64);
+    fs.writeFileSync(path.join(pluginDir, "manifest.json"), `${JSON.stringify(badShaManifest, null, 2)}\n`);
+    assert.throws(() => runCli(["pack", pluginDir, "--out-dir", distDir, "--force"]));
+
+    // Missing binary fails pack
+    fs.writeFileSync(path.join(pluginDir, "manifest.json"), `${JSON.stringify(syncedManifest, null, 2)}\n`);
+    fs.rmSync(path.join(pluginDir, "bin", "demo-linux-arm64"));
+    assert.throws(() => runCli(["pack", pluginDir, "--out-dir", distDir, "--force"]));
+
+    // Symlink binary refused by both sync-checksums and pack
+    fs.symlinkSync(
+      path.join(pluginDir, "bin", "demo-linux-amd64"),
+      path.join(pluginDir, "bin", "demo-linux-arm64"),
+    );
+    assert.throws(() => runCli(["sync-checksums", pluginDir]));
+    assert.throws(() => runCli(["pack", pluginDir, "--out-dir", distDir, "--force"]));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
