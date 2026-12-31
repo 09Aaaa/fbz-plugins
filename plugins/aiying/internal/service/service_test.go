@@ -440,7 +440,8 @@ func TestInventorySkipsMismatchedLibrariesAndStreamsLargeLibrary(t *testing.T) {
 			if page+1 < totalPages {
 				next = fmt.Sprintf("p%d", page+1)
 			}
-			// Put matching Episode on page 5 and Series item on page 110 (tests >20k streaming + earlier-page episode rescan!)
+			// Put matching Episode on page 5, and on page 110 put an Episode BEFORE its parent Series
+			// (tests >20k streaming + same-page Episode-before-Series + earlier-page episode rescan!)
 			var items []map[string]any
 			if page == 5 {
 				items = append(items, map[string]any{
@@ -449,9 +450,15 @@ func TestInventorySkipsMismatchedLibrariesAndStreamsLargeLibrary(t *testing.T) {
 				})
 			}
 			if page == 110 {
-				items = append(items, map[string]any{
-					"id": "series-big", "type": "Series", "tmdbId": 5555,
-				})
+				items = append(items,
+					map[string]any{
+						"id": "ep-same-page-before-series", "type": "Episode", "seriesId": "series-big",
+						"seasonNumber": 1, "episodeNumber": 10,
+					},
+					map[string]any{
+						"id": "series-big", "type": "Series", "tmdbId": 5555,
+					},
+				)
 			}
 			// Pad page with unrelated items (200 items/page total)
 			for len(items) < 200 {
@@ -481,13 +488,51 @@ func TestInventorySkipsMismatchedLibrariesAndStreamsLargeLibrary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("large library streaming scan failed: %v", err)
 	}
-	if !inv.present[1][9] {
-		t.Fatalf("expected S01E09 to be found across >20,000 items, got %+v", inv)
+	if !inv.present[1][9] || !inv.present[1][10] {
+		t.Fatalf("expected S01E09 (earlier page) and S01E10 (same page before Series) to be found, got %+v", inv)
 	}
 	if !slices.Contains(scannedLibs, "lib-custom") {
 		t.Fatalf("expected unknown/custom library type to be retained, scanned=%v", scannedLibs)
 	}
 	if pagesServed.Load() < totalPages {
 		t.Fatalf("expected at least %d pages streamed, got %d", totalPages, pagesServed.Load())
+	}
+}
+
+func TestInventoryEpisodeBeforeSeriesOnSinglePage(t *testing.T) {
+	var pageCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/plugin/libraries":
+			fmt.Fprint(w, `{"items":[{"id":"lib-single","type":"tvshows"}]}`)
+		case "/api/plugin/libraries/lib-single/items":
+			pageCalls.Add(1)
+			// Page 0 (single-page library): Episodes precede their parent Series item.
+			fmt.Fprint(w, `{"items":[
+				{"id":"ep3","type":"Episode","seriesId":"series-p0","seasonNumber":1,"episodeNumber":3},
+				{"id":"ep4","type":"Episode","seriesId":"series-p0","seasonNumber":1,"episodeNumber":4},
+				{"id":"series-p0","type":"Series","tmdbId":6666}
+			]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	host, err := fbz.NewHostAPI(server.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &inventoryReader{host: host}
+	inv, err := reader.scan(context.Background(), 6666, "tv", "", "")
+	if err != nil {
+		t.Fatalf("single-page scan failed: %v", err)
+	}
+	if !inv.any || !inv.present[1][3] || !inv.present[1][4] {
+		t.Fatalf("expected S01E03 and S01E04 to be found on page 0 before Series, got %+v", inv)
+	}
+	if pageCalls.Load() != 1 {
+		t.Fatalf("expected single page fetch with no Pass 2 rescan, got %d", pageCalls.Load())
 	}
 }

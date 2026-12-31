@@ -12,8 +12,8 @@
       "aarch64-unknown-linux-gnu": "bin/fbz-aiying-linux-arm64"
     },
     "sha256": {
-      "x86_64-unknown-linux-gnu": "3442343c0c7c46dae8b1c878480dd9e384efef9a6d5b5b4bd173f4d1cd39172b",
-      "aarch64-unknown-linux-gnu": "a04e7f661bf78754762ec9aec0a09611cacf8837f3de72c13460dcb705699c40"
+      "x86_64-unknown-linux-gnu": "6c05c0cdb976172d24a9548f1f0a5497d71175527254fdbeb9fac641ad3a1c54",
+      "aarch64-unknown-linux-gnu": "ce8d3f36f9d1c07d97de1dfe5a231e614b69f33ade4af2c801c7695c0e9dfc5a"
     }
   },
   "permissions": [

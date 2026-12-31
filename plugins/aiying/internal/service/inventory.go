@@ -139,28 +139,29 @@ func (r *inventoryReader) scan(ctx context.Context, tmdb int, media, series, lib
 		lastNewSeriesPage := -1
 		err := r.streamLibrary(ctx, id, maxInventoryPages, func(page int, rows []fbz.Item) bool {
 			for _, item := range rows {
-				if !item.Present() {
+				if !item.Present() || tmdb <= 0 || item.TMDB() != tmdb {
 					continue
 				}
-				kind := item.Kind()
-				if tmdb > 0 && item.TMDB() == tmdb {
-					switch kind {
-					case "movie", "film":
-						if media == "movie" {
-							result.movie = true
-							return true
-						}
-					case "tv", "series", "show":
-						if item.ID != "" && !seriesIDs[item.ID] {
-							seriesIDs[item.ID] = true
-							if page > lastNewSeriesPage {
-								lastNewSeriesPage = page
-							}
+				switch item.Kind() {
+				case "movie", "film":
+					if media == "movie" {
+						result.movie = true
+						return true
+					}
+				case "tv", "series", "show":
+					if item.ID != "" && !seriesIDs[item.ID] {
+						seriesIDs[item.ID] = true
+						if page > lastNewSeriesPage {
+							lastNewSeriesPage = page
 						}
 					}
 				}
-				if media == "tv" && isEpisodeKind(kind) && seriesIDs[item.SeriesID] {
-					recordEpisode(&result, item)
+			}
+			if media == "tv" && len(seriesIDs) > 0 {
+				for _, item := range rows {
+					if item.Present() && isEpisodeKind(item.Kind()) && seriesIDs[item.SeriesID] {
+						recordEpisode(&result, item)
+					}
 				}
 			}
 			return false
