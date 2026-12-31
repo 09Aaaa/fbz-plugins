@@ -35,6 +35,10 @@ func makePlan(cfg config, q resources.Query, remaining []int, candidate aiying.C
 				return plan, false
 			}
 		}
+	} else if q.MediaType == "tv" {
+		if len(candidate.Episodes) != 0 || candidate.Kind != "115" {
+			return plan, false
+		}
 	}
 	switch candidate.Kind {
 	case "115":

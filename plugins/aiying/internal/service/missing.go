@@ -130,7 +130,7 @@ func (s *Service) onMissing(ctx context.Context, in fbz.Invocation, cfg config) 
 	if err != nil {
 		return map[string]any{"ok": true, "outcome": "scope"}, nil
 	}
-	reader := &inventoryReader{host: in.Host}
+	reader := &inventoryReader{host: in.Host, logger: s.logger}
 	tasks, err := s.enqueue(ctx, reader, rows)
 	if err != nil {
 		return nil, err
@@ -167,7 +167,7 @@ func (s *Service) onTick(ctx context.Context, in fbz.Invocation, cfg config) (an
 	if err := s.db.RecoverDispatches(ctx, s.now()); err != nil {
 		return nil, err
 	}
-	reader := &inventoryReader{host: in.Host}
+	reader := &inventoryReader{host: in.Host, logger: s.logger}
 	if err := s.reconcile(ctx, reader); err != nil {
 		return nil, err
 	}

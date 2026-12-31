@@ -88,7 +88,7 @@ func TestAtomicReservationsAndFailClosed(t *testing.T) {
 		t.Fatal(status, err)
 	}
 	scope := Scope{TMDBID: 42, MediaType: "tv", Seasons: map[int][]int{1: {2}}}
-	if _, blocked, err := s.BeginDispatch(ctx, "request", scope, now); err != nil || !blocked {
+	if _, blocked, err := s.BeginDispatch(ctx, "request", "idem-1", scope, now); err != nil || !blocked {
 		t.Fatal(blocked, err)
 	}
 }
@@ -115,7 +115,7 @@ func TestRecoveryAndQuotaPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := Scope{TMDBID: 42, MediaType: "tv", Seasons: map[int][]int{1: {3}}}
-	if state, blocked, err := s.BeginDispatch(ctx, "A", scope, now); err != nil || blocked || state.Status != "" {
+	if state, blocked, err := s.BeginDispatch(ctx, "A", "idem-a", scope, now); err != nil || blocked || state.Status != "" {
 		t.Fatal(state, blocked, err)
 	}
 	if err := s.Close(); err != nil {
@@ -129,14 +129,14 @@ func TestRecoveryAndQuotaPersistence(t *testing.T) {
 	if err := s.RecoverDispatches(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	if state, blocked, err := s.BeginDispatch(ctx, "A", scope, now); err != nil || blocked || state.Status != "unconfirmed" {
+	if state, blocked, err := s.BeginDispatch(ctx, "A", "idem-a2", scope, now); err != nil || blocked || state.Status != "unconfirmed" {
 		t.Fatal(state, blocked, err)
 	}
-	if _, blocked, err := s.BeginDispatch(ctx, "B", scope, now); err != nil || !blocked {
+	if _, blocked, err := s.BeginDispatch(ctx, "B", "idem-b", scope, now); err != nil || !blocked {
 		t.Fatal(blocked, err)
 	}
 	disjoint := Scope{TMDBID: 42, MediaType: "tv", Seasons: map[int][]int{1: {4}}}
-	if _, blocked, err := s.BeginDispatch(ctx, "C", disjoint, now); err != nil || blocked {
+	if _, blocked, err := s.BeginDispatch(ctx, "C", "idem-c", disjoint, now); err != nil || blocked {
 		t.Fatal(blocked, err)
 	}
 	got, last, err := s.LoadQuota(ctx)
@@ -148,5 +148,43 @@ func TestRecoveryAndQuotaPersistence(t *testing.T) {
 		if first, err := s.ClaimNotice(ctx, string(got.BackoffReason), until, now); err != nil || first != (i == 0) {
 			t.Fatal(first, err)
 		}
+	}
+}
+
+func TestPartialDispatchExpiresAfterCooldown(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	scope := Scope{TMDBID: 99, MediaType: "tv", Seasons: map[int][]int{1: {1, 2}}}
+
+	if state, blocked, err := s.BeginDispatch(ctx, "req-partial", "idem-1", scope, now); err != nil || blocked || state.Status != "" {
+		t.Fatal(state, blocked, err)
+	}
+	cooldown := now.Add(6 * time.Hour)
+	if err := s.FinishDispatch(ctx, "req-partial", "partial", map[string]string{"outcome": "partial"}, cooldown, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within cooldown: returns cached partial even with a new idempotency key.
+	if state, blocked, err := s.BeginDispatch(ctx, "req-partial", "idem-2", scope, now.Add(time.Hour)); err != nil || blocked || state.Status != "partial" {
+		t.Fatalf("expected cached partial within cooldown, got %+v blocked=%v err=%v", state, blocked, err)
+	}
+
+	// After cooldown expires: same idempotency key still replays cached partial.
+	if state, blocked, err := s.BeginDispatch(ctx, "req-partial", "idem-1", scope, cooldown.Add(time.Second)); err != nil || blocked || state.Status != "partial" {
+		t.Fatalf("expected cached partial for identical idempotency key, got %+v blocked=%v err=%v", state, blocked, err)
+	}
+
+	// After cooldown expires with new idempotency key: re-enters processing to fill remaining episodes.
+	if state, blocked, err := s.BeginDispatch(ctx, "req-partial", "idem-3", scope, cooldown.Add(time.Second)); err != nil || blocked || state.Status != "" {
+		t.Fatalf("expected expired partial to allow re-entry, got %+v blocked=%v err=%v", state, blocked, err)
+	}
+
+	// Complete as accepted: accepted stays permanently idempotent even after cooldown.
+	if err := s.FinishDispatch(ctx, "req-partial", "accepted", map[string]string{"outcome": "accepted"}, cooldown.Add(6*time.Hour), cooldown.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if state, blocked, err := s.BeginDispatch(ctx, "req-partial", "idem-4", scope, cooldown.Add(48*time.Hour)); err != nil || blocked || state.Status != "accepted" {
+		t.Fatalf("expected accepted to stay permanently idempotent, got %+v blocked=%v err=%v", state, blocked, err)
 	}
 }

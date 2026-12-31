@@ -12,8 +12,8 @@
       "aarch64-unknown-linux-gnu": "bin/fbz-aiying-linux-arm64"
     },
     "sha256": {
-      "x86_64-unknown-linux-gnu": "807629f83829f3756c4d64171dab1592d7604a5ae4f29bc23be027438ee2db1c",
-      "aarch64-unknown-linux-gnu": "f6fee5d4a20ea6a2d6e386cece1235a0b4e71231c37724774011728c3f4bf5f5"
+      "x86_64-unknown-linux-gnu": "3442343c0c7c46dae8b1c878480dd9e384efef9a6d5b5b4bd173f4d1cd39172b",
+      "aarch64-unknown-linux-gnu": "a04e7f661bf78754762ec9aec0a09611cacf8837f3de72c13460dcb705699c40"
     }
   },
   "permissions": [
@@ -325,28 +325,36 @@
       "label": "待入库冷却（小时）",
       "type": "number",
       "group": "求片与补缺策略",
-      "default": 6
+      "default": 6,
+      "min": 1,
+      "max": 8760
     },
     {
       "key": "airing_backoff_hours",
       "label": "连载缺集冷却（小时）",
       "type": "number",
       "group": "求片与补缺策略",
-      "default": 12
+      "default": 12,
+      "min": 1,
+      "max": 8760
     },
     {
       "key": "ended_backoff_hours",
       "label": "完结缺集冷却（小时）",
       "type": "number",
       "group": "求片与补缺策略",
-      "default": 72
+      "default": 72,
+      "min": 1,
+      "max": 8760
     },
     {
       "key": "max_retries",
       "label": "缺集搜索重试上限",
       "type": "number",
       "group": "求片与补缺策略",
-      "default": 2
+      "default": 2,
+      "min": 0,
+      "max": 100
     },
     {
       "key": "notify_channel",

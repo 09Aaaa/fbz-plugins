@@ -68,6 +68,16 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	pluginSecret := strings.TrimSpace(os.Getenv("FBZ_PLUGIN_SECRET"))
+	sigSecret := strings.TrimSpace(os.Getenv("PLUGIN_SECRET_KEY"))
+	if sigSecret == "" {
+		sigSecret = pluginSecret
+	}
+	allowInsecure := strings.EqualFold(strings.TrimSpace(os.Getenv("FBZ_ALLOW_INSECURE_LOCAL_NO_AUTH")), "true")
+	if pluginSecret == "" && sigSecret == "" && !allowInsecure {
+		return errors.New("请配置 FBZ_PLUGIN_SECRET 或 PLUGIN_SECRET_KEY（本机无鉴权调试需显式设置 FBZ_ALLOW_INSECURE_LOCAL_NO_AUTH=true）")
+	}
+
 	dir := os.Getenv("FBZ_PLUGIN_DATA_DIR")
 	if dir == "" {
 		base, err := os.UserConfigDir()
@@ -94,12 +104,13 @@ func serve(ctx context.Context) error {
 	}
 	defer svc.Close()
 
-	secret := os.Getenv("FBZ_PLUGIN_SECRET")
-	if secret == "" {
-		secret = os.Getenv("PLUGIN_SECRET_KEY")
-	}
 	server := &http.Server{
-		Handler:           fbz.NewServer(secret, os.Getenv("FBZ_HOST_BASE_URL"), svc.Handle),
+		Handler: fbz.NewServer(fbz.ServerOptions{
+			PluginSecret:        pluginSecret,
+			SigSecret:           sigSecret,
+			HostBaseURL:         os.Getenv("FBZ_HOST_BASE_URL"),
+			AllowInsecureNoAuth: allowInsecure,
+		}, svc.Handle),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 30 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}

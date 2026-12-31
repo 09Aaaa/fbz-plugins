@@ -205,6 +205,13 @@ func (c *HTTPClient) DryRun() bool {
 	return c != nil && c.dryRun
 }
 
+// CloseIdleConnections releases any idle HTTP keep-alive connections held by this client.
+func (c *HTTPClient) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 func (c *HTTPClient) AcquireBatchSlot(ctx context.Context) error {
 	if c == nil || c.throttle == nil {
 		return nil

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"regexp"
@@ -20,6 +21,13 @@ import (
 
 const PluginID = "dev.09a.aiying"
 const maxHookBody = 2 << 20
+
+type ServerOptions struct {
+	PluginSecret        string
+	SigSecret           string
+	HostBaseURL         string
+	AllowInsecureNoAuth bool
+}
 
 type Invocation struct {
 	Handler        string
@@ -57,12 +65,36 @@ var eventHandlers = map[string]string{
 	"scheduler.tick":                  "scheduler.onTick",
 }
 
-func NewServer(secret, hostBase string, dispatch Handler) http.Handler {
+func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
+	pluginSecret := strings.TrimSpace(opts.PluginSecret)
+	sigSecret := strings.TrimSpace(opts.SigSecret)
+	if sigSecret == "" {
+		sigSecret = pluginSecret
+	}
+	hostBase := strings.TrimSpace(opts.HostBaseURL)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		if pluginSecret == "" && sigSecret == "" {
+			if !opts.AllowInsecureNoAuth {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if r.Header.Get("Origin") != "" || strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeError(w, http.StatusForbidden, "cross_origin_forbidden")
+				return
+			}
+		}
+
+		mediaType, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaErr != nil || !strings.EqualFold(mediaType, "application/json") {
+			writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type")
+			return
+		}
+
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHookBody))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
@@ -73,10 +105,34 @@ func NewServer(secret, hostBase string, dispatch Handler) http.Handler {
 			}
 			return
 		}
-		if secret != "" && !equalSecret(secret, r.Header.Get("X-FBZ-Plugin-Secret")) &&
-			!verifyDispatchSignature(secret, raw, r.Header, time.Now()) {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
-			return
+
+		hasSigHeader := r.Header.Get("X-FBZ-Plugin-Signature") != "" ||
+			r.Header.Get("X-FBZ-Plugin-Signature-Version") != "" ||
+			r.Header.Get("X-FBZ-Plugin-Signature-Timestamp") != "" ||
+			r.Header.Get("X-FBZ-Plugin-Body-SHA256") != ""
+		hasSecretHeader := r.Header.Get("X-FBZ-Plugin-Secret") != ""
+
+		if pluginSecret == "" && sigSecret == "" {
+			if hasSigHeader {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+		} else {
+			if hasSigHeader {
+				if sigSecret == "" || !verifyDispatchSignature(sigSecret, raw, r.Header, time.Now()) {
+					writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+			} else if pluginSecret == "" {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if pluginSecret != "" && (!hasSigHeader || hasSecretHeader) {
+				if !equalSecret(pluginSecret, r.Header.Get("X-FBZ-Plugin-Secret")) {
+					writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+			}
 		}
 
 		var e Envelope
@@ -84,8 +140,11 @@ func NewServer(secret, hostBase string, dispatch Handler) http.Handler {
 			writeError(w, http.StatusBadRequest, "invalid_json")
 			return
 		}
-		id := choose(e.PluginID, r.Header.Get("X-FBZ-Plugin-Id"))
-		if id != "" && id != PluginID {
+		if e.PluginID != "" && e.PluginID != PluginID {
+			writeError(w, http.StatusBadRequest, "invalid_plugin")
+			return
+		}
+		if headerID := r.Header.Get("X-FBZ-Plugin-Id"); headerID != "" && headerID != PluginID {
 			writeError(w, http.StatusBadRequest, "invalid_plugin")
 			return
 		}
@@ -116,7 +175,11 @@ func NewServer(secret, hostBase string, dispatch Handler) http.Handler {
 			}
 		}
 		if token := choose(r.Header.Get("X-FBZ-Plugin-Token"), e.HostToken); token != "" {
-			call.Host, err = NewHostAPI(choose(hostBase, e.HostBaseURL, r.Header.Get("X-FBZ-Host-Base-Url")), token)
+			if hostBase != "" {
+				call.Host, err = NewConfiguredHostAPI(hostBase, token)
+			} else {
+				call.Host, err = NewHostAPI(choose(e.HostBaseURL, r.Header.Get("X-FBZ-Host-Base-Url")), token)
+			}
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "invalid_host_api")
 				return
@@ -176,6 +239,9 @@ func verifyDispatchSignature(secret string, raw []byte, headers http.Header, now
 	if headers.Get("X-FBZ-Plugin-Signature-Version") != "v1" {
 		return false
 	}
+	if headers.Get("X-FBZ-Plugin-Id") != PluginID {
+		return false
+	}
 	ts := headers.Get("X-FBZ-Plugin-Signature-Timestamp")
 	unix, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil || !timestampPattern.MatchString(ts) || unix < now.Unix()-300 || unix > now.Unix()+300 {
@@ -194,7 +260,7 @@ func verifyDispatchSignature(secret string, raw []byte, headers http.Header, now
 	if err != nil {
 		return false
 	}
-	msg := strings.Join([]string{"v1", ts, headers.Get("X-FBZ-Plugin-Id"), headers.Get("X-FBZ-Plugin-Idempotency-Key"), hex.EncodeToString(digest[:])}, "\n")
+	msg := strings.Join([]string{"v1", ts, PluginID, headers.Get("X-FBZ-Plugin-Idempotency-Key"), hex.EncodeToString(digest[:])}, "\n")
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = io.WriteString(mac, msg)
 	return hmac.Equal(mac.Sum(nil), auth)

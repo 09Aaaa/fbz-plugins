@@ -18,6 +18,7 @@ import (
 	"dev.09a.aiying/internal/aiying"
 	"dev.09a.aiying/internal/cloud115"
 	"dev.09a.aiying/internal/fbz"
+	"dev.09a.aiying/internal/logx"
 	"dev.09a.aiying/internal/resources"
 	"dev.09a.aiying/internal/store"
 )
@@ -90,6 +91,7 @@ func callHTTP(t *testing.T, h http.Handler, fields map[string]any) map[string]an
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(raw))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-FBZ-Plugin-Secret", "hook-fixture")
 	if _, ok := fields["hostBaseUrl"]; ok {
 		r.Header.Set("X-FBZ-Plugin-Token", "host-fixture")
@@ -135,7 +137,7 @@ func TestDispatchSevenOutcomesAndIdempotency(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.want, func(t *testing.T) {
 			s, db, tg, cloud := fixtures(t)
-			h := fbz.NewServer("hook-fixture", "", s.Handle)
+			h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
 			in := requestEnvelope("1", "movie", validConfig())
 			tc.setup(tg, cloud, in)
 			out := callHTTP(t, h, in)
@@ -163,7 +165,7 @@ func TestDispatchSevenOutcomesAndIdempotency(t *testing.T) {
 
 func TestReadOnlyAndDryRunKeepAllStateUntouched(t *testing.T) {
 	s, db, tg, cloud := fixtures(t)
-	h := fbz.NewServer("hook-fixture", "", s.Handle)
+	h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
 	tg.rows = []aiying.Candidate{{Kind: "115", URL: "https://115.com/s/movie"}}
 	req := requestEnvelope("1", "movie", validConfig())
 	req["dryRun"] = true
@@ -186,6 +188,12 @@ func TestReadOnlyAndDryRunKeepAllStateUntouched(t *testing.T) {
 			"request": map[string]any{"readOnly": true, "seriesId": "s", "seasonNumber": 1, "episodeNumber": 13}})
 		if out["readOnly"] != true {
 			t.Fatal(out)
+		}
+		// Async dryRun without inline config must exit before calling Host.Config.
+		outNoCfg := callHTTP(t, h, map[string]any{"handler": handler, "hostBaseUrl": server.URL, "dryRun": true,
+			"request": map[string]any{"seriesId": "s", "seasonNumber": 1, "episodeNumber": 13}})
+		if outNoCfg["dryRun"] != true || outNoCfg["ok"] != true {
+			t.Fatal(outNoCfg)
 		}
 	}
 	if got, err := db.Summary(context.Background()); err != nil || len(got) != 0 || hostWrites.Load() != 0 ||
@@ -249,7 +257,7 @@ func TestInventoryMissingAndSchedulerHooks(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	h := fbz.NewServer("hook-fixture", "", s.Handle)
+	h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
 	already := requestEnvelope("present", "tv", validConfig())
 	already["hostBaseUrl"] = server.URL
 	already["request"].(map[string]any)["episodeTargets"] = map[string][]int{"2": {12}}
@@ -305,7 +313,7 @@ func TestInventoryMissingAndSchedulerHooks(t *testing.T) {
 
 func TestTransferMarkPreventsCrossRequestDuplicates(t *testing.T) {
 	s, db, tg, cloud := fixtures(t)
-	h := fbz.NewServer("hook-fixture", "", s.Handle)
+	h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
 	tg.rows = []aiying.Candidate{{Kind: "115", URL: "https://115.com/s/key"}}
 	cloud.ok, cloud.err = false, errors.New("receipt unknown")
 	if out := callHTTP(t, h, requestEnvelope("1", "movie", validConfig())); out["outcome"] != "unconfirmed" {
@@ -324,7 +332,7 @@ func TestTransferMarkPreventsCrossRequestDuplicates(t *testing.T) {
 
 func TestRejectedTransferReleasesMarkForCorrectedRetry(t *testing.T) {
 	s, _, tg, cloud := fixtures(t)
-	h := fbz.NewServer("hook-fixture", "", s.Handle)
+	h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
 	tg.rows = []aiying.Candidate{{Kind: "115", URL: "https://115.com/s/retry"}}
 	cloud.ok, cloud.err = false, cloud115.ErrShareReceiveNotStarted
 	req := requestEnvelope("1", "movie", validConfig())
@@ -339,11 +347,147 @@ func TestRejectedTransferReleasesMarkForCorrectedRetry(t *testing.T) {
 
 func TestOfflineDryRunSkipsOfflineSubmissions(t *testing.T) {
 	s, _, tg, cloud := fixtures(t)
-	h := fbz.NewServer("hook-fixture", "", s.Handle)
+	h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
 	tg.rows = []aiying.Candidate{{Kind: "magnet", URL: "magnet:?xt=urn:btih:" + strings.Repeat("1", 40)}}
 	cfg := validConfig()
 	cfg["cloud115_offline_dry_run"] = true
 	if out := callHTTP(t, h, requestEnvelope("1", "movie", cfg)); out["outcome"] != "rejected" || len(cloud.submitted) != 0 {
 		t.Fatal(out)
+	}
+}
+
+func TestWholeSeasonSkipsSingleEpisodeAndPartialRetriesAfterCooldown(t *testing.T) {
+	s, _, tg, cloud := fixtures(t)
+	h := fbz.NewServer(fbz.ServerOptions{PluginSecret: "hook-fixture"}, s.Handle)
+
+	// Whole-season TV request: single-episode S01E08 listed before S01 pack must be skipped.
+	tg.rows = []aiying.Candidate{
+		{Kind: "115", URL: "https://115.com/s/single-e08", Season: 1, Episodes: []int{8}},
+		{Kind: "115", URL: "https://115.com/s/season1-full", Season: 1},
+	}
+	whole := requestEnvelope("whole-s1", "tv", validConfig())
+	whole["request"].(map[string]any)["seasonNumbers"] = []int{1}
+	if out := callHTTP(t, h, whole); out["outcome"] != "accepted" {
+		t.Fatalf("expected accepted for whole season, got %v", out)
+	}
+	if len(cloud.submitted) != 1 || cloud.submitted[0].ShareURL != "https://115.com/s/season1-full" {
+		t.Fatalf("expected season pack transfer only, got %+v", cloud.submitted)
+	}
+
+	// Partial request: cached during cooldown, allowed to complete missing episode after cooldown expires.
+	baseNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	currentNow := baseNow
+	s.now = func() time.Time { return currentNow }
+
+	part := requestEnvelope("partial-tv", "tv", validConfig())
+	part["idempotencyKey"] = "idem-p1"
+	part["request"].(map[string]any)["tmdbId"] = 777
+	part["request"].(map[string]any)["episodeTargets"] = map[string][]int{"1": {1, 2}}
+
+	tg.rows = []aiying.Candidate{{Kind: "115", URL: "https://115.com/s/pack-part1", Season: 1, Through: 2}}
+	cloud.only = []int{1}
+	if out := callHTTP(t, h, part); out["outcome"] != "partial" {
+		t.Fatalf("expected partial, got %v", out)
+	}
+	callsAfterFirst := len(tg.calls)
+
+	// Within 6h cooldown with a new idempotency key: still returns cached partial without re-searching.
+	currentNow = baseNow.Add(2 * time.Hour)
+	part["idempotencyKey"] = "idem-p2"
+	if out := callHTTP(t, h, part); out["outcome"] != "partial" || len(tg.calls) != callsAfterFirst {
+		t.Fatalf("expected cached partial during cooldown, got %v calls=%d", out, len(tg.calls))
+	}
+
+	// After 6h cooldown expires: re-runs search and transfers newly available pack covering ep 2.
+	currentNow = baseNow.Add(7 * time.Hour)
+	part["idempotencyKey"] = "idem-p3"
+	tg.rows = []aiying.Candidate{{Kind: "115", URL: "https://115.com/s/pack-part2", Season: 1, Through: 2}}
+	cloud.only = []int{1, 2}
+	if out := callHTTP(t, h, part); out["outcome"] != "accepted" || len(tg.calls) != callsAfterFirst+1 {
+		t.Fatalf("expected expired partial to complete and return accepted, got %v calls=%d", out, len(tg.calls))
+	}
+}
+
+func TestInventorySkipsMismatchedLibrariesAndStreamsLargeLibrary(t *testing.T) {
+	var scannedLibs []string
+	var pagesServed atomic.Int32
+	const totalPages = 115 // 115 * 200 = 23,000 items (> 20,000 old limit)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/plugin/libraries":
+			fmt.Fprint(w, `{"items":[
+				{"id":"lib-music","type":"music"},
+				{"id":"lib-photos","type":"photos"},
+				{"id":"lib-movies","type":"movies"},
+				{"id":"lib-tv","type":"tvshows"},
+				{"id":"lib-custom","type":"custom_mixed"}
+			]}`)
+		case "/api/plugin/libraries/lib-music/items",
+			"/api/plugin/libraries/lib-photos/items",
+			"/api/plugin/libraries/lib-movies/items":
+			scannedLibs = append(scannedLibs, r.URL.Path)
+			t.Errorf("should have skipped mismatched library %s for tv scan", r.URL.Path)
+			fmt.Fprint(w, `{"items":[]}`)
+		case "/api/plugin/libraries/lib-tv/items":
+			cursor := r.URL.Query().Get("cursor")
+			page := 0
+			if cursor != "" {
+				_, _ = fmt.Sscanf(cursor, "p%d", &page)
+			}
+			pagesServed.Add(1)
+			var next string
+			if page+1 < totalPages {
+				next = fmt.Sprintf("p%d", page+1)
+			}
+			// Put matching Episode on page 5 and Series item on page 110 (tests >20k streaming + earlier-page episode rescan!)
+			var items []map[string]any
+			if page == 5 {
+				items = append(items, map[string]any{
+					"id": "ep-target", "type": "Episode", "seriesId": "series-big",
+					"seasonNumber": 1, "episodeNumber": 9,
+				})
+			}
+			if page == 110 {
+				items = append(items, map[string]any{
+					"id": "series-big", "type": "Series", "tmdbId": 5555,
+				})
+			}
+			// Pad page with unrelated items (200 items/page total)
+			for len(items) < 200 {
+				items = append(items, map[string]any{
+					"id": fmt.Sprintf("other-%d-%d", page, len(items)), "type": "Episode",
+					"seriesId": "other-series", "seasonNumber": 1, "episodeNumber": 1,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "nextCursor": next})
+		case "/api/plugin/libraries/lib-custom/items":
+			scannedLibs = append(scannedLibs, "lib-custom")
+			fmt.Fprint(w, `{"items":[]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	host, err := fbz.NewHostAPI(server.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	reader := &inventoryReader{host: host, logger: logx.New(logx.Options{Writer: &logBuf})}
+	inv, err := reader.scan(context.Background(), 5555, "tv", "", "")
+	if err != nil {
+		t.Fatalf("large library streaming scan failed: %v", err)
+	}
+	if !inv.present[1][9] {
+		t.Fatalf("expected S01E09 to be found across >20,000 items, got %+v", inv)
+	}
+	if !slices.Contains(scannedLibs, "lib-custom") {
+		t.Fatalf("expected unknown/custom library type to be retained, scanned=%v", scannedLibs)
+	}
+	if pagesServed.Load() < totalPages {
+		t.Fatalf("expected at least %d pages streamed, got %d", totalPages, pagesServed.Load())
 	}
 }

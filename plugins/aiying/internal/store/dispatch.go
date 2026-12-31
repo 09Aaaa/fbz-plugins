@@ -46,14 +46,19 @@ func overlap(a, b Scope) bool {
 }
 
 type Dispatch struct {
-	Status   string
-	Response json.RawMessage
+	Status         string
+	Response       json.RawMessage
+	ActiveUntil    int64
+	IdempotencyKey string
 }
 
-func useful(status string) bool {
-	switch status {
-	case "accepted", "partial", "processing", "unconfirmed":
+func reusable(state Dispatch, idempotencyKey string, now time.Time) bool {
+	switch state.Status {
+	case "accepted", "processing", "unconfirmed":
 		return true
+	case "partial":
+		return state.ActiveUntil > now.Unix() ||
+			(idempotencyKey != "" && state.IdempotencyKey != "" && state.IdempotencyKey == idempotencyKey)
 	}
 	return false
 }
@@ -61,7 +66,8 @@ func useful(status string) bool {
 func findDispatch(ctx context.Context, tx *sql.Tx, id string) (Dispatch, error) {
 	var state Dispatch
 	var raw string
-	err := tx.QueryRowContext(ctx, `SELECT status,response FROM request_dispatches WHERE request_id=?`, id).Scan(&state.Status, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT status,response,active_until,idempotency_key FROM request_dispatches WHERE request_id=?`, id).
+		Scan(&state.Status, &raw, &state.ActiveUntil, &state.IdempotencyKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Dispatch{}, nil
 	}
@@ -102,14 +108,14 @@ func (s *Store) ActiveDispatch(ctx context.Context, scope Scope, now time.Time) 
 }
 
 // BeginDispatch checks and reserves a dispatch under the same SQLite write lock.
-func (s *Store) BeginDispatch(ctx context.Context, id string, scope Scope, now time.Time) (state Dispatch, blocked bool, err error) {
+func (s *Store) BeginDispatch(ctx context.Context, id, idempotencyKey string, scope Scope, now time.Time) (state Dispatch, blocked bool, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return state, false, err
 	}
 	defer tx.Rollback()
 	state, err = findDispatch(ctx, tx, id)
-	if err != nil || useful(state.Status) {
+	if err != nil || reusable(state, idempotencyKey, now) {
 		return state, false, err
 	}
 	blocked, err = hasActiveDispatch(ctx, tx, id, scope, now)
@@ -126,10 +132,10 @@ func (s *Store) BeginDispatch(ctx context.Context, id string, scope Scope, now t
 	if err != nil {
 		return state, false, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO request_dispatches(request_id,tmdb_id,media_type,scope,status,updated_at)
-		VALUES (?,?,?,?,'processing',?) ON CONFLICT(request_id) DO UPDATE SET tmdb_id=excluded.tmdb_id,
-		media_type=excluded.media_type,scope=excluded.scope,status='processing',response='',active_until=0,updated_at=excluded.updated_at`,
-		id, scope.TMDBID, scope.MediaType, string(data), now.Unix())
+	_, err = tx.ExecContext(ctx, `INSERT INTO request_dispatches(request_id,idempotency_key,tmdb_id,media_type,scope,status,updated_at)
+		VALUES (?,?,?,?,?,'processing',?) ON CONFLICT(request_id) DO UPDATE SET idempotency_key=excluded.idempotency_key,
+		tmdb_id=excluded.tmdb_id,media_type=excluded.media_type,scope=excluded.scope,status='processing',response='',active_until=0,updated_at=excluded.updated_at`,
+		id, idempotencyKey, scope.TMDBID, scope.MediaType, string(data), now.Unix())
 	if err != nil {
 		return state, false, err
 	}

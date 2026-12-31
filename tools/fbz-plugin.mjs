@@ -187,7 +187,33 @@ function assertSafeRelativeFilePath(pluginDir, relPath, label) {
   return fullPath;
 }
 
-function readRegularFileNoSymlink(fullPath, label) {
+function readRegularFileNoSymlink(fullPath, label, pluginDir) {
+  const rootDir = pluginDir ? path.resolve(pluginDir) : null;
+  if (rootDir) {
+    if (!isPathInside(rootDir, fullPath)) {
+      throw new Error(`${label} escapes plugin directory "${rootDir}"`);
+    }
+    const rel = path.relative(rootDir, fullPath);
+    if (rel !== "") {
+      let current = rootDir;
+      for (const seg of rel.split(path.sep)) {
+        current = path.join(current, seg);
+        let segStat;
+        try {
+          segStat = fs.lstatSync(current);
+        } catch (err) {
+          if (err && err.code === "ENOENT") {
+            throw new Error(`${label} not found: ${fullPath}`);
+          }
+          throw err;
+        }
+        if (segStat.isSymbolicLink()) {
+          throw new Error(`Refusing symlink for ${label}: ${current}`);
+        }
+      }
+    }
+  }
+
   let lstat;
   try {
     lstat = fs.lstatSync(fullPath);
@@ -202,6 +228,13 @@ function readRegularFileNoSymlink(fullPath, label) {
   }
   if (!lstat.isFile()) {
     throw new Error(`${label} is not a regular file: ${fullPath}`);
+  }
+  if (rootDir) {
+    const realRoot = fs.realpathSync(rootDir);
+    const realFile = fs.realpathSync(fullPath);
+    if (!isPathInside(realRoot, realFile)) {
+      throw new Error(`${label} resolves outside plugin directory "${realRoot}": ${realFile}`);
+    }
   }
   return fs.readFileSync(fullPath);
 }
@@ -316,14 +349,14 @@ function packPlugin(pluginDirInput, options = {}) {
     let sdkBundledNeeded = false;
 
     const manifestPath = path.join(pluginDir, "manifest.json");
-    const manifestBytes = readRegularFileNoSymlink(manifestPath, "manifest.json");
+    const manifestBytes = readRegularFileNoSymlink(manifestPath, "manifest.json", pluginDir);
     entryMap.set("manifest.json", { data: manifestBytes, mode: POSIX_FILE_MODE });
 
     for (const [targetKey, relBinary] of Object.entries(manifest.exec.binaries)) {
       const binPath = assertSafeRelativeFilePath(pluginDir, relBinary, `native binary (${targetKey})`);
       let binBuf = binaryBufferCache.get(relBinary);
       if (!binBuf) {
-        binBuf = readRegularFileNoSymlink(binPath, `native binary "${relBinary}" (${targetKey})`);
+        binBuf = readRegularFileNoSymlink(binPath, `native binary "${relBinary}" (${targetKey})`, pluginDir);
         binaryBufferCache.set(relBinary, binBuf);
       }
       const actualDigest = sha256Hex(binBuf);
@@ -341,7 +374,7 @@ function packPlugin(pluginDirInput, options = {}) {
         throw new Error(`Fallback script "${fallbackRel}" conflicts with reserved or binary entry`);
       }
       const fallbackPath = assertSafeRelativeFilePath(pluginDir, fallbackRel, "fallback script");
-      let data = readRegularFileNoSymlink(fallbackPath, `fallback script "${fallbackRel}"`);
+      let data = readRegularFileNoSymlink(fallbackPath, `fallback script "${fallbackRel}"`, pluginDir);
       if (fallbackRel.endsWith(".mjs")) {
         const entryDir = path.posix.dirname(fallbackRel);
         const { output, rewritten } = rewriteSdkImportsForEntry(
@@ -695,7 +728,7 @@ function cmdSyncChecksums(positionals) {
     const binPath = assertSafeRelativeFilePath(pluginDir, relBinary, `native binary (${targetKey})`);
     let digest = digestCache.get(relBinary);
     if (!digest) {
-      const binBuf = readRegularFileNoSymlink(binPath, `native binary "${relBinary}" (${targetKey})`);
+      const binBuf = readRegularFileNoSymlink(binPath, `native binary "${relBinary}" (${targetKey})`, pluginDir);
       digest = sha256Hex(binBuf).toLowerCase();
       digestCache.set(relBinary, digest);
     }

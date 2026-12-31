@@ -32,5 +32,9 @@ fbz-aiying login
 - 「求片队列」可手动派发。开启 `auto_dispatch` 后由 FBZ 自动派发。
 - 缺集 Hook 和 30 分钟兜底巡检默认启用。115 选集、TMDB 锚点目录和待入库冷却可以在配置页调整。离线目录留空沿用转存目录。可分别关闭电驴、磁力或启用离线预览。
 - 历史缺集拉取默认关闭。开启后填写 FBZ 的 API 基地址和管理员 API Token。
-- FBZ 注入 `FBZ_PLUGIN_BIND`、`FBZ_PLUGIN_DATA_DIR` 和 `FBZ_PLUGIN_SECRET`。本地手动运行时默认绑定 `127.0.0.1:19210`，状态目录回退到系统用户配置目录下的 `dev.09a.aiying`。
+- FBZ 注入 `FBZ_PLUGIN_BIND`、`FBZ_PLUGIN_DATA_DIR`、`FBZ_PLUGIN_SECRET`（及可选 `PLUGIN_SECRET_KEY`）。本地手动运行时默认绑定 `127.0.0.1:19210`，状态目录回退到系统用户配置目录下的 `dev.09a.aiying`，并默认要求配置鉴权密钥：
+  ```sh
+  FBZ_PLUGIN_SECRET=replace-with-strong-secret fbz-aiying serve
+  ```
+  仅在本地受控调试时可通过 `FBZ_ALLOW_INSECURE_LOCAL_NO_AUTH=true` 关闭密钥校验（仍拒绝跨源 `Origin` / `Sec-Fetch-Site: cross-site` 与非 `application/json` 请求）。
 - 遇到 `unconfirmed` 回执，请核对 115 与媒体库。重启后会保留尚未确认的占位。

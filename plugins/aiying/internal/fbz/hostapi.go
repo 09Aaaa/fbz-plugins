@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -15,6 +17,95 @@ import (
 )
 
 const maxHostBody = 4 << 20
+
+var (
+	cgnatPrefix              = netip.MustParsePrefix("100.64.0.0/10")
+	broadcastIPv4            = netip.MustParseAddr("255.255.255.255")
+	lookupNetIP              = net.DefaultResolver.LookupNetIP
+	sharedLocalOnlyTransport = makeSafeTransport(false)
+	sharedSafeHTTPSTransport = makeSafeTransport(true)
+)
+
+func isForbiddenIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return !ip.IsValid() ||
+		ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip == broadcastIPv4 ||
+		cgnatPrefix.Contains(ip)
+}
+
+func validateAddr(ip netip.Addr, allowPublic bool) error {
+	ip = ip.Unmap()
+	if isForbiddenIP(ip) {
+		return errors.New("FBZ API target address is forbidden")
+	}
+	if !allowPublic && !(ip.IsLoopback() || ip.IsPrivate()) {
+		return errors.New("FBZ API target requires loopback/private address or HTTPS")
+	}
+	return nil
+}
+
+func validBasePath(u *url.URL) bool {
+	for _, s := range []string{u.Path, u.RawPath} {
+		if strings.ContainsRune(s, '\\') || strings.IndexFunc(s, func(r rune) bool { return r < 32 || r == 127 }) != -1 {
+			return false
+		}
+	}
+	if u.Path == "" {
+		return true
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func makeSafeTransport(allowPublic bool) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, errors.New("invalid FBZ API dial address")
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ip = ip.Unmap()
+			if err := validateAddr(ip, allowPublic); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := lookupNetIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, errors.New("FBZ API host resolution failed")
+		}
+		validated := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if err := validateAddr(ip, allowPublic); err != nil {
+				return nil, err
+			}
+			validated = append(validated, ip)
+		}
+		var lastErr error
+		for _, ip := range validated {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+	return tr
+}
 
 type ID string
 
@@ -39,15 +130,27 @@ type api struct {
 	client *http.Client
 }
 
-func newAPI(base, token, header string) (api, error) {
+func newAPI(base, token, header string, trusted bool) (api, error) {
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
-	u, err := url.Parse(base)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(base, "#") || strings.TrimSpace(token) == "" {
+	if base == "" || strings.IndexFunc(base, func(r rune) bool { return r < 32 || r == 127 }) != -1 {
 		return api{}, errors.New("invalid FBZ API configuration")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
+	u, err := url.Parse(base)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(base, "#") ||
+		!validBasePath(u) || strings.TrimSpace(token) == "" {
+		return api{}, errors.New("invalid FBZ API configuration")
+	}
+	allowPublic := trusted && u.Scheme == "https"
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if err := validateAddr(ip, allowPublic); err != nil {
+			return api{}, err
+		}
+	}
+	transport := sharedLocalOnlyTransport
+	if allowPublic {
+		transport = sharedSafeHTTPSTransport
+	}
 	return api{base: base, token: token, header: header, client: &http.Client{
 		Transport:     transport,
 		Timeout:       8 * time.Second,
@@ -97,7 +200,15 @@ func (a api) json(ctx context.Context, method, path string, body, out any) error
 type HostAPI struct{ api }
 
 func NewHostAPI(base, token string) (*HostAPI, error) {
-	a, err := newAPI(base, token, "X-FBZ-Plugin-Token")
+	a, err := newAPI(base, token, "X-FBZ-Plugin-Token", false)
+	if err != nil {
+		return nil, err
+	}
+	return &HostAPI{api: a}, nil
+}
+
+func NewConfiguredHostAPI(base, token string) (*HostAPI, error) {
+	a, err := newAPI(base, token, "X-FBZ-Plugin-Token", true)
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"dev.09a.aiying/internal/aiying"
@@ -33,6 +34,7 @@ type Service struct {
 	slot        chan struct{}
 	now         func() time.Time
 	cloud       func(config) (transferer, error)
+	closeCloud  func()
 	logger      *logx.Logger
 }
 
@@ -50,11 +52,14 @@ func New(ctx context.Context, db *store.Store, logger *logx.Logger) (*Service, e
 	engine.SetQuotaRecorder(db.SaveQuota)
 	engine.SetLogger(logger)
 	throttle := cloud115.NewBatchThrottle(cloud115.ThrottleConfig{})
+	var cloudMu sync.Mutex
+	var activeClient *cloud115.HTTPClient
 	var manager *cloud115.TransferService
 	var lastCookie, lastProxy string
 	s := &Service{db: db, search: engine, engine: engine, connections: connections, slot: make(chan struct{}, 1), now: time.Now, logger: logger}
 	s.cloud = func(c config) (transferer, error) {
-		// All production callers hold the service slot.
+		cloudMu.Lock()
+		defer cloudMu.Unlock()
 		if manager == nil || lastCookie != c.Cookie || lastProxy != c.CloudProxy {
 			client, err := cloud115.NewClientWithOptions(cloud115.Options{
 				Cookie: c.Cookie, ProxyURL: c.CloudProxy, Throttle: throttle, Logger: logger,
@@ -62,15 +67,31 @@ func New(ctx context.Context, db *store.Store, logger *logx.Logger) (*Service, e
 			if err != nil {
 				return nil, err
 			}
+			if activeClient != nil {
+				activeClient.CloseIdleConnections()
+			}
+			activeClient = client
 			manager = cloud115.NewTransferService(client)
 			lastCookie, lastProxy = c.Cookie, c.CloudProxy
 		}
 		return manager, nil
 	}
+	s.closeCloud = func() {
+		cloudMu.Lock()
+		defer cloudMu.Unlock()
+		if activeClient != nil {
+			activeClient.CloseIdleConnections()
+			activeClient = nil
+			manager = nil
+		}
+	}
 	return s, nil
 }
 
 func (s *Service) Close() {
+	if s.closeCloud != nil {
+		s.closeCloud()
+	}
 	if s.engine != nil {
 		s.engine.Close()
 	}
@@ -102,6 +123,10 @@ type Reply struct {
 }
 
 func (s *Service) Handle(ctx context.Context, in fbz.Invocation) (any, error) {
+	isRequest := in.Handler == "requests.dispatch"
+	if !isRequest && (in.DryRun || in.ReadOnly) {
+		return map[string]any{"ok": true, "dryRun": in.DryRun, "readOnly": in.ReadOnly}, nil
+	}
 	configValues := in.Config
 	if len(configValues) == 0 && in.Host != nil {
 		values, err := in.Host.Config(ctx)
@@ -111,7 +136,6 @@ func (s *Service) Handle(ctx context.Context, in fbz.Invocation) (any, error) {
 		configValues = values
 	}
 	cfg, err := readConfig(configValues)
-	isRequest := in.Handler == "requests.dispatch"
 	if err != nil {
 		if isRequest {
 			return Reply{Outcome: "configuration", Message: "爱影参数类型无效"}, nil
@@ -120,9 +144,6 @@ func (s *Service) Handle(ctx context.Context, in fbz.Invocation) (any, error) {
 	}
 	if isRequest {
 		return s.dispatch(ctx, in, cfg)
-	}
-	if in.DryRun || in.ReadOnly {
-		return map[string]any{"ok": true, "dryRun": in.DryRun, "readOnly": in.ReadOnly}, nil
 	}
 	switch in.Handler {
 	case "missing.onDetected":

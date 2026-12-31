@@ -21,7 +21,7 @@ type MissingEpisode struct {
 type FallbackAPI struct{ api }
 
 func NewFallbackAPI(base, token string) (*FallbackAPI, error) {
-	a, err := newAPI(base, token, "X-Emby-Token")
+	a, err := newAPI(base, token, "X-Emby-Token", true)
 	if err != nil {
 		return nil, err
 	}

@@ -94,7 +94,7 @@ func (s *Service) dispatch(ctx context.Context, in fbz.Invocation, cfg config) (
 	}
 	defer unlock()
 
-	state, blocked, err := s.db.BeginDispatch(ctx, string(req.ID), scope, s.now())
+	state, blocked, err := s.db.BeginDispatch(ctx, string(req.ID), in.IdempotencyKey, scope, s.now())
 	if err != nil {
 		return reply, err
 	}
@@ -168,7 +168,7 @@ func (p dispatchProgress) outcome(err error) (string, string) {
 
 func (s *Service) runRequest(ctx context.Context, host *fbz.HostAPI, cfg config, req request, scope store.Scope) (dispatchProgress, error, error) {
 	var progress dispatchProgress
-	reader := inventoryReader{host: host}
+	reader := inventoryReader{host: host, logger: s.logger}
 	inv, err := reader.scan(ctx, scope.TMDBID, scope.MediaType, "", "")
 	if err != nil {
 		return progress, nil, err

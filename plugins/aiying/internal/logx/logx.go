@@ -17,13 +17,14 @@ var (
 	reBearerToken        = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
 	reBasicAuth          = regexp.MustCompile(`(?i)\b(Basic\s+)[A-Za-z0-9+/=-]+`)
 	reSKSecret           = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
-	reJSONQuotedSecret   = regexp.MustCompile(`(?im)(["'](?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|access[_-]?key|session(?:[_-]?(?:id|string))?|authorization|access[_-]?code|receive[_-]?code|passcode|credential))["']\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*\\?)("|\r?\n|$)`)
-	reEscapedJSONSecret  = regexp.MustCompile(`(?im)(\\"(?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|access[_-]?key|session(?:[_-]?(?:id|string))?|authorization|access[_-]?code|receive[_-]?code|passcode|credential))\\"\s*:\s*\\")((?:\\\\[^\r\n]|[^\\"\r\n])*\\?)(\\"|\r?\n|$)`)
-	reSingleQuotedSecret = regexp.MustCompile(`(?im)(['"](?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|access[_-]?key|session(?:[_-]?(?:id|string))?|authorization|access[_-]?code|receive[_-]?code|passcode|credential))['"]\s*[:=]\s*')((?:\\[^\r\n]|[^'\\\r\n])*\\?)('|\r?\n|$)`)
-	reCookieHeader       = regexp.MustCompile(`(?im)\b((?:set-)?cookie\s*[:=]\s*)([^\r\n]+)`)
+	reGogramSession      = regexp.MustCompile(`\b1BvX[A-Za-z0-9_-]{32,}\b`)
+	reJSONQuotedSecret   = regexp.MustCompile(`(?im)(["'](?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|api[_-]?hash|access[_-]?key|session(?:[_-]?(?:id|string))?|authorization|access[_-]?code|receive[_-]?code|passcode|credential))["']\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*\\?)("|\r?\n|$)`)
+	reEscapedJSONSecret  = regexp.MustCompile(`(?im)(\\"(?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|api[_-]?hash|access[_-]?key|session(?:[_-]?(?:id|string))?|authorization|access[_-]?code|receive[_-]?code|passcode|credential))\\"\s*:\s*\\")((?:\\\\[^\r\n]|[^\\"\r\n])*\\?)(\\"|\r?\n|$)`)
+	reSingleQuotedSecret = regexp.MustCompile(`(?im)(['"](?:[a-z0-9_-]*(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|api[_-]?hash|access[_-]?key|session(?:[_-]?(?:id|string))?|authorization|access[_-]?code|receive[_-]?code|passcode|credential))['"]\s*[:=]\s*')((?:\\[^\r\n]|[^'\\\r\n])*\\?)('|\r?\n|$)`)
+	reCookieHeader       = regexp.MustCompile(`(?im)\b([a-z0-9_-]*(?:set-)?cookie\s*[:=]\s*)([^\r\n]+)`)
 	reAuthHeader         = regexp.MustCompile(`(?im)\b(authorization\s*[:=]\s*)([^\r\n,"'&;\]\)\}]+)`)
-	reKeyValueSecret     = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|api[_-]?key|password|passwd|pwd|secret|access[_-]?key|session(?:[_-]?(?:id|string))?|access[_-]?code|receive[_-]?code|passcode))(\s*[=:]\s*)([^\s&;,"'\]\)\}]+)`)
-	reURLBasicAuth       = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@`)
+	reKeyValueSecret     = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|api[_-]?key|api[_-]?hash|password|passwd|pwd|secret|access[_-]?key|session(?:[_-]?(?:id|string))?|access[_-]?code|receive[_-]?code|passcode))(\s*[=:]\s*)([^\s&;,"'\]\)\}]+)`)
+	reURLBasicAuth       = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^@/\s]+)@`)
 )
 
 // RedactInlineSecrets masks secret-like patterns embedded inside free-form strings or error messages
@@ -42,6 +43,7 @@ func RedactInlineSecrets(s string) string {
 	out = reBearerToken.ReplaceAllString(out, "${1}"+RedactedValue)
 	out = reBasicAuth.ReplaceAllString(out, "${1}"+RedactedValue)
 	out = reSKSecret.ReplaceAllString(out, RedactedValue)
+	out = reGogramSession.ReplaceAllString(out, RedactedValue)
 	out = reKeyValueSecret.ReplaceAllString(out, "${1}${2}"+RedactedValue)
 	return out
 }
@@ -164,6 +166,9 @@ func IsSensitiveKey(key string) bool {
 		"apikey",
 		"api_key",
 		"api-key",
+		"api_hash",
+		"apihash",
+		"api-hash",
 		"aeskey",
 		"aes_key",
 		"cookie",
@@ -177,6 +182,12 @@ func IsSensitiveKey(key string) bool {
 		"wecom_webhook",
 		"session_id",
 		"sessionid",
+		"session_string",
+		"session-string",
+		"sessionstring",
+		"session",
+		"proxy_url",
+		"proxyurl",
 		"access_key",
 		"accesskey",
 		"dsn",

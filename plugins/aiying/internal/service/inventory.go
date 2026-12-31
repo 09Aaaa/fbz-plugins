@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 
 	"dev.09a.aiying/internal/fbz"
+	"dev.09a.aiying/internal/logx"
 )
+
+const maxInventoryPages = 2000
 
 type inventory struct {
 	movie   bool
@@ -16,37 +20,84 @@ type inventory struct {
 
 type inventoryReader struct {
 	host      *fbz.HostAPI
+	logger    *logx.Logger
 	libraries []fbz.Library
-	items     map[string][]fbz.Item
 }
 
-func (r *inventoryReader) load(ctx context.Context, library string) ([]fbz.Item, error) {
-	if r.items == nil {
-		r.items = make(map[string][]fbz.Item)
+func (r *inventoryReader) warn(ctx context.Context, key, msg string, args ...any) {
+	if r.logger != nil {
+		r.logger.WarnRateLimited(ctx, key, msg, args...)
 	}
-	if items, ok := r.items[library]; ok {
-		return items, nil
+}
+
+func libraryMatchesMedia(libType, media string) bool {
+	t := strings.ToLower(strings.TrimSpace(libType))
+	switch t {
+	case "", "mixed", "all", "video", "videos":
+		return true
+	case "music", "audio", "audiobook", "audiobooks", "book", "books", "photo", "photos",
+		"image", "images", "podcast", "podcasts", "musicvideo", "musicvideos", "music_videos",
+		"homevideos", "home_videos", "boxsets", "playlists", "livetv":
+		return false
+	case "movie", "movies", "film", "films":
+		return media != "tv"
+	case "tv", "tvshow", "tvshows", "tv_show", "tv_shows", "tv-show", "tv-shows", "series", "show", "shows":
+		return media != "movie"
+	default:
+		return true
 	}
-	var items []fbz.Item
+}
+
+func (r *inventoryReader) streamLibrary(ctx context.Context, library string, maxPages int, visit func(page int, rows []fbz.Item) (stop bool)) error {
+	if maxPages <= 0 {
+		maxPages = maxInventoryPages
+	}
 	seen := make(map[string]bool)
 	cursor := ""
-	for page := 0; page < 100; page++ {
+	for page := 0; page < maxPages; page++ {
 		rows, next, err := r.host.Items(ctx, library, cursor)
 		if err != nil {
-			return nil, err
+			r.warn(ctx, "fbz_inventory_scan_failed:"+library, "FBZ 媒体库分页扫描失败", "library_id", library, "page", page, "err", err)
+			return err
 		}
-		items = append(items, rows...)
+		if visit(page, rows) {
+			return nil
+		}
 		if next == "" {
-			r.items[library] = items
-			return items, nil
+			return nil
 		}
 		if seen[next] {
-			return nil, errors.New("FBZ library cursor loop")
+			err := errors.New("FBZ library cursor loop")
+			r.warn(ctx, "fbz_inventory_cursor_loop:"+library, "FBZ 媒体库分页游标循环", "library_id", library, "page", page)
+			return err
 		}
 		seen[next] = true
 		cursor = next
 	}
-	return nil, errors.New("FBZ library scan exceeded page limit")
+	err := errors.New("FBZ library scan exceeded page limit")
+	r.warn(ctx, "fbz_inventory_scan_truncated:"+library, "FBZ 媒体库扫描超过最大页数上限", "library_id", library, "max_pages", maxPages)
+	return err
+}
+
+func recordEpisode(result *inventory, item fbz.Item) {
+	season, ep, ok := item.EpisodeKey()
+	if !ok {
+		return
+	}
+	if result.present[season] == nil {
+		result.present[season] = make(map[int]bool)
+	}
+	result.present[season][ep] = true
+	result.any = true
+}
+
+func isEpisodeKind(kind string) bool {
+	switch kind {
+	case "episode", "tv", "":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *inventoryReader) scan(ctx context.Context, tmdb int, media, series, library string) (inventory, error) {
@@ -57,6 +108,7 @@ func (r *inventoryReader) scan(ctx context.Context, tmdb int, media, series, lib
 	if library == "" && r.libraries == nil {
 		libs, err := r.host.Libraries(ctx)
 		if err != nil {
+			r.warn(ctx, "fbz_inventory_libraries_failed", "FBZ 媒体库列表拉取失败", "err", err)
 			return result, err
 		}
 		r.libraries = libs
@@ -66,6 +118,9 @@ func (r *inventoryReader) scan(ctx context.Context, tmdb int, media, series, lib
 		ids = []string{library}
 	} else {
 		for _, lib := range r.libraries {
+			if !libraryMatchesMedia(lib.Type, media) {
+				continue
+			}
 			id := lib.ID
 			if id == "" {
 				id = lib.LibraryID
@@ -77,54 +132,63 @@ func (r *inventoryReader) scan(ctx context.Context, tmdb int, media, series, lib
 		}
 	}
 	for _, id := range ids {
-		items, err := r.load(ctx, id)
-		if err != nil {
-			return result, err
-		}
 		seriesIDs := make(map[fbz.ID]bool)
 		if series != "" {
 			seriesIDs[fbz.ID(series)] = true
 		}
-		for _, item := range items {
-			if !item.Present() || item.TMDB() != tmdb || tmdb <= 0 {
-				continue
-			}
-			switch item.Kind() {
-			case "movie", "film":
-				if media == "movie" {
-					result.movie = true
-					return result, nil
+		lastNewSeriesPage := -1
+		err := r.streamLibrary(ctx, id, maxInventoryPages, func(page int, rows []fbz.Item) bool {
+			for _, item := range rows {
+				if !item.Present() {
+					continue
 				}
-			case "tv", "series", "show":
-				if item.ID != "" {
-					seriesIDs[item.ID] = true
+				kind := item.Kind()
+				if tmdb > 0 && item.TMDB() == tmdb {
+					switch kind {
+					case "movie", "film":
+						if media == "movie" {
+							result.movie = true
+							return true
+						}
+					case "tv", "series", "show":
+						if item.ID != "" && !seriesIDs[item.ID] {
+							seriesIDs[item.ID] = true
+							if page > lastNewSeriesPage {
+								lastNewSeriesPage = page
+							}
+						}
+					}
+				}
+				if media == "tv" && isEpisodeKind(kind) && seriesIDs[item.SeriesID] {
+					recordEpisode(&result, item)
 				}
 			}
+			return false
+		})
+		if err != nil {
+			return result, err
 		}
-		if media != "tv" {
-			continue
+		if result.movie {
+			return result, nil
 		}
-		for _, item := range items {
-			if !item.Present() {
-				continue
+		// If a matching Series appeared after page 0, rescan only the earlier pages
+		// in streaming mode so episodes ordered before their Series item are never missed
+		// while keeping memory O(matched episodes) instead of O(library size).
+		if media == "tv" && lastNewSeriesPage > 0 {
+			err := r.streamLibrary(ctx, id, lastNewSeriesPage, func(page int, rows []fbz.Item) bool {
+				for _, item := range rows {
+					if !item.Present() || !isEpisodeKind(item.Kind()) {
+						continue
+					}
+					if seriesIDs[item.SeriesID] {
+						recordEpisode(&result, item)
+					}
+				}
+				return page+1 >= lastNewSeriesPage
+			})
+			if err != nil {
+				return result, err
 			}
-			switch item.Kind() {
-			case "episode", "tv", "":
-			default:
-				continue
-			}
-			if !seriesIDs[item.SeriesID] {
-				continue
-			}
-			season, ep, ok := item.EpisodeKey()
-			if !ok {
-				continue
-			}
-			if result.present[season] == nil {
-				result.present[season] = make(map[int]bool)
-			}
-			result.present[season][ep] = true
-			result.any = true
 		}
 	}
 	return result, nil

@@ -27,10 +27,22 @@ jobs:
           shopt -s nullglob
           gomods=(plugins/*/go.mod)
           if [ "${#gomods[@]}" -gt 0 ]; then
-            GO_VER=$(awk '/^go [0-9]/{print $2; exit}' "${gomods[0]}")
+            GO_VER=$(node -e '
+              const fs = require("node:fs");
+              let best = null;
+              for (const file of process.argv.slice(1)) {
+                const m = fs.readFileSync(file, "utf8").match(/^go\s+(\d+)\.(\d+)/m);
+                if (!m) continue;
+                const maj = Number(m[1]), min = Number(m[2]);
+                if (!best || maj > best[0] || (maj === best[0] && min > best[1])) {
+                  best = [maj, min];
+                }
+              }
+              console.log(best ? `${best[0]}.${best[1]}.x` : "1.24.x");
+            ' "${gomods[@]}")
             echo "has_go=true" >> "$GITHUB_OUTPUT"
-            echo "go_version=${GO_VER:-1.24}" >> "$GITHUB_OUTPUT"
-            echo "Detected ${#gomods[@]} Go plugin(s): ${gomods[*]}"
+            echo "go_version=${GO_VER:-1.24.x}" >> "$GITHUB_OUTPUT"
+            echo "Detected ${#gomods[@]} Go plugin(s): ${gomods[*]} (Go ${GO_VER})"
           else
             echo "has_go=false" >> "$GITHUB_OUTPUT"
             echo "No Go plugins detected."
@@ -40,7 +52,7 @@ jobs:
         if: steps.detect_go.outputs.has_go == 'true'
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ steps.detect_go.outputs.go_version || '1.24' }}
+          go-version: ${{ steps.detect_go.outputs.go_version || '1.24.x' }}
 
       - name: Test, build, and sync checksums for native Go plugins
         if: steps.detect_go.outputs.has_go == 'true'
@@ -78,8 +90,13 @@ jobs:
                     console.log(`${pair[0]} ${pair[1]} ${out}`);
                   }
                 ' | while read -r goos goarch out; do
+                  BUILD_PKG="."
+                  cmd_dirs=(./cmd/*)
+                  if [ "${#cmd_dirs[@]}" -eq 1 ] && [ -d "${cmd_dirs[0]}" ]; then
+                    BUILD_PKG="${cmd_dirs[0]}"
+                  fi
                   mkdir -p "$(dirname "$out")"
-                  CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out" .
+                  CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out" "$BUILD_PKG"
                 done
               fi
             )

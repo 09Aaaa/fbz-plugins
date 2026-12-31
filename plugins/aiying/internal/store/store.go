@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -64,6 +65,11 @@ func Open(dir string) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
+	if _, err := db.Exec(`ALTER TABLE request_dispatches ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+		_ = s.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -82,6 +88,7 @@ CREATE TABLE IF NOT EXISTS aiying_quota (
 );
 CREATE TABLE IF NOT EXISTS request_dispatches (
   request_id TEXT PRIMARY KEY,
+  idempotency_key TEXT NOT NULL DEFAULT '',
   tmdb_id INTEGER NOT NULL,
   media_type TEXT NOT NULL,
   scope TEXT NOT NULL,

@@ -746,6 +746,16 @@ test("native Go plugin end-to-end: sync-checksums, whitelist pack, fallback sdk 
     );
     assert.throws(() => runCli(["sync-checksums", pluginDir]));
     assert.throws(() => runCli(["pack", pluginDir, "--out-dir", distDir, "--force"]));
+
+    // Intermediate directory symlink escaping pluginDir refused by both sync-checksums and pack
+    const outsideBinDir = path.join(tmpRoot, "outside-bin");
+    fs.mkdirSync(outsideBinDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideBinDir, "demo-linux-amd64"), amd64Bin);
+    fs.writeFileSync(path.join(outsideBinDir, "demo-linux-arm64"), arm64Bin);
+    fs.rmSync(path.join(pluginDir, "bin"), { recursive: true, force: true });
+    fs.symlinkSync(outsideBinDir, path.join(pluginDir, "bin"));
+    assert.throws(() => runCli(["sync-checksums", pluginDir]));
+    assert.throws(() => runCli(["pack", pluginDir, "--out-dir", distDir, "--force"]));
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

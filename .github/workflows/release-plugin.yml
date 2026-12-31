@@ -55,6 +55,11 @@ jobs:
             exit 1
           fi
 
+          if ! [[ "$SLUG" =~ ^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$ ]]; then
+            echo "Invalid plugin slug: ${SLUG}" >&2
+            exit 1
+          fi
+
           PLUGIN_DIR="plugins/${SLUG}"
           if [ ! -f "${PLUGIN_DIR}/manifest.json" ]; then
             echo "Plugin manifest not found: ${PLUGIN_DIR}/manifest.json" >&2
@@ -67,11 +72,19 @@ jobs:
             TAG="plugin/${SLUG}/v${VERSION}"
           fi
 
+          if [[ "$TAG" == "plugin/${SLUG}/v"* ]]; then
+            TAG_VERSION="${TAG#plugin/${SLUG}/v}"
+            if [ "$TAG_VERSION" != "$VERSION" ]; then
+              echo "Tag version (${TAG_VERSION}) does not match manifest.json version (${VERSION})." >&2
+              exit 1
+            fi
+          fi
+
           IS_NATIVE_GO="false"
           GO_VERSION=""
           if [ -f "${PLUGIN_DIR}/go.mod" ]; then
             IS_NATIVE_GO="true"
-            GO_VERSION=$(awk '/^go [0-9]/{print $2; exit}' "${PLUGIN_DIR}/go.mod")
+            GO_VERSION=$(awk '/^go [0-9]+\.[0-9]+/{split($2,a,"."); print a[1] "." a[2] ".x"; exit}' "${PLUGIN_DIR}/go.mod")
           fi
 
           echo "slug=${SLUG}" >> "$GITHUB_OUTPUT"
@@ -80,19 +93,20 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "is_native_go=${IS_NATIVE_GO}" >> "$GITHUB_OUTPUT"
-          echo "go_version=${GO_VERSION:-1.24}" >> "$GITHUB_OUTPUT"
+          echo "go_version=${GO_VERSION:-1.24.x}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         if: steps.meta.outputs.is_native_go == 'true'
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ steps.meta.outputs.go_version || '1.24' }}
+          go-version: ${{ steps.meta.outputs.go_version || '1.24.x' }}
 
       - name: Test, build, and sync checksums for native Go plugin
         if: steps.meta.outputs.is_native_go == 'true'
         env:
           PLUGIN_DIR: ${{ steps.meta.outputs.plugin_dir }}
         run: |
+          shopt -s nullglob
           (
             cd "$PLUGIN_DIR"
             go vet ./...
@@ -100,6 +114,11 @@ jobs:
             if [ -f "./build.sh" ]; then
               bash ./build.sh
             else
+              BUILD_PKG="."
+              cmd_dirs=(./cmd/*)
+              if [ "${#cmd_dirs[@]}" -eq 1 ] && [ -d "${cmd_dirs[0]}" ]; then
+                BUILD_PKG="${cmd_dirs[0]}"
+              fi
               node -e '
                 const fs = require("node:fs");
                 const m = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
@@ -123,7 +142,7 @@ jobs:
                 }
               ' | while read -r goos goarch out; do
                 mkdir -p "$(dirname "$out")"
-                CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out" .
+                CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out" "$BUILD_PKG"
               done
             fi
           )
