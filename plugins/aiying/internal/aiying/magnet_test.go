@@ -1224,12 +1224,21 @@ func TestMultiWorkPureSpecButtonsDroppedAndBareTMDBURLInlineValidation(t *testin
 	if got := Parse(bareTVInMovie, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
 		t.Fatalf("bare themoviedb.org/tv/<id> leaked into movie query: %+v", got)
 	}
-	// 3. Two plain links on the same line after bare conflicting TMDB URL: BOTH rejected!
-	bareTwoLinks := Message{
-		Text: "https://www.themoviedb.org/movie/99999 https://115cdn.com/s/swaaa111 https://115cdn.com/s/swbbb222",
+	// 3. Same-line multi-work with distinct TMDB URLs ("TMDB/111 linkA TMDB/222 linkB"):
+	//    each link uses ONLY its own exclusive segments without polluting the neighbor link!
+	sameLineTwoTMDBs := Message{
+		Text: "https://www.themoviedb.org/movie/111 https://115cdn.com/s/swaaa111 https://www.themoviedb.org/movie/222 https://115cdn.com/s/swbbb222",
 	}
-	if got := Parse(bareTwoLinks, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
-		t.Fatalf("second plain link on bare conflicting TMDB URL line leaked: %+v", got)
+	only111 := Parse(sameLineTwoTMDBs, resources.Query{MediaType: "movie", TMDBID: 111}, true, true)
+	if len(only111) != 1 || only111[0].URL != "https://115cdn.com/s/swaaa111" {
+		t.Fatalf("expected only swaaa111 for movie/111, got %+v", only111)
+	}
+	only222 := Parse(sameLineTwoTMDBs, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(only222) != 1 || only222[0].URL != "https://115cdn.com/s/swbbb222" {
+		t.Fatalf("expected only swbbb222 for movie/222 without TMDB:111 carryover, got %+v", only222)
+	}
+	if got := Parse(sameLineTwoTMDBs, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("expected 0 rows for movie/27205 on TMDB 111/222 line, got %+v", got)
 	}
 	// 4. Matching bare TMDB URL + plain link succeeds with zero URL leak in display fields.
 	bareMatching := Message{
@@ -1295,5 +1304,156 @@ func TestMagnetWithInnerParenthesesAndPasscodeFreeGapLeftSize(t *testing.T) {
 			strings.Contains(rows[1].RawText, "12") {
 			t.Fatalf("right link B polluted by left link size in %q: %+v", gapExpr.text, rows[1])
 		}
+	}
+}
+
+func TestUnicodeSpacePasscodesBalancedURLsFrameRateButtonsAndSameLineTMDBIsolation(t *testing.T) {
+	// 1. P1-①: Full-width space \u3000, NBSP \u00a0, and zero-width chars (\u200b, \u200c, \u200d, \ufeff)
+	//    around wrapped passcodes MUST be completely stripped from Title and RawText.
+	unicodeCases := []struct {
+		raw  string
+		want string
+		code string
+	}{
+		{"盗梦空间 pwd=[　ab12　] 4K", "盗梦空间 4K", "ab12"},
+		{"盗梦空间 提取码：【\u00a0xy89\u3000】 4K", "盗梦空间 4K", "xy89"},
+		{"盗梦空间 p\u200bwd=[\u3000zw\u200c34\u00a0] 1080P", "盗梦空间 1080P", "zw34"},
+		{"\ufeff盗梦空间\u3000receive_code:（\u3000rc_77\u200d\u00a0）", "盗梦空间", "rc_77"},
+	}
+	for _, tc := range unicodeCases {
+		if gotCode := extractPasscode(tc.raw); gotCode != tc.code {
+			t.Fatalf("extractPasscode(%q) = %q, want %q", tc.raw, gotCode, tc.code)
+		}
+		if gotClean := SanitizeDisplayText(tc.raw); gotClean != tc.want {
+			t.Fatalf("SanitizeDisplayText(%q) = %q, want %q", tc.raw, gotClean, tc.want)
+		}
+	}
+	if !isPasscodeOnlyLine("pwd=[　ab12　]") || !isPasscodeOnlyLine("提取码：【\u00a0xy89\u3000】") {
+		t.Fatal("Unicode-space wrapped passcode lines must be recognized as passcode-only")
+	}
+
+	// Verify anchored TextURL entity offset remapping when m.Text contains \u3000 and \u200b before entity!
+	entPrefix := "🎬\u3000盗梦空间\u200b\n提取码：【\u00a0xy89\u3000】\n🔗\u3000"
+	entLabel := "网盘\u3000链接"
+	unicodeEntMsg := Message{
+		Text: entPrefix + entLabel,
+		Entities: []Entity{
+			{Label: entLabel, URL: "https://115cdn.com/s/unicode_ent", Offset: len(entPrefix)},
+		},
+	}
+	uRows := Parse(unicodeEntMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(uRows) != 1 || uRows[0].Password != "xy89" || uRows[0].Title != "盗梦空间" {
+		t.Fatalf("Unicode space + anchored entity parse failed: %+v", uRows)
+	}
+	for _, bad := range []string{"xy89", "提取码", "\u3000", "\u00a0", "\u200b"} {
+		if strings.Contains(uRows[0].Title, bad) || strings.Contains(uRows[0].RawText, bad) {
+			t.Fatalf("Unicode space / passcode leaked %q into Title=%q RawText=%q", bad, uRows[0].Title, uRows[0].RawText)
+		}
+	}
+
+	// 2. P1-② & P2-②: Non-115 URLs with single quotes or full-width parentheses before ?pwd=ab12
+	//    MUST NOT break mid-URL or bind ab12 to a single 115 button; magnets with full-width （2024）
+	//    (both bare and outer-wrapped in （...）) MUST extract intact without truncating &xt=!
+	for _, non115URL := range []string{
+		"https://example.com/a'b?pwd=ab12",
+		"https://example.com/片（2024）?pwd=ab12",
+		"'https://example.com/a'b?pwd=ab12'",
+		"（https://example.com/片（2024）?pwd=ab12）",
+	} {
+		m := Message{
+			Text: "🎬 盗梦空间 (2010) TMDB:27205\n🔗 来源：" + non115URL + "\n",
+			Buttons: []Button{
+				{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/no_quote_paren_steal"},
+			},
+		}
+		got := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(got) != 1 || got[0].Password != "" ||
+			strings.Contains(got[0].Title, "ab12") || strings.Contains(got[0].RawText, "ab12") ||
+			strings.Contains(got[0].Title, "pwd") || strings.Contains(got[0].RawText, "pwd") {
+			t.Fatalf("non-115 URL %q leaked ?pwd=ab12 onto 115 button or display fields: %+v", non115URL, got)
+		}
+	}
+
+	const fwHash1 = "0123456789abcdef0123456789abcdef01234567"
+	const fwHash2 = "fedcba9876543210fedcba9876543210fedcba98"
+	const fwHash3 = "2222222222222222222222222222222222222222"
+	magFWBare := "magnet:?dn=影片（2024）&xt=urn:btih:" + fwHash1
+	magFWWrapped := "magnet:?dn=影片（2024）&xt=urn:btih:" + fwHash2
+	magFWEnd := "magnet:?xt=urn:btih:" + fwHash3 + "&dn=影片（2024）"
+	fwMagMsg := Message{
+		Text: "资源A " + magFWBare + "\n" +
+			"资源B （" + magFWWrapped + "）。\n" +
+			"资源C （" + magFWEnd + "），",
+	}
+	fwRows := Parse(fwMagMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(fwRows) != 3 ||
+		fwRows[0].URL != magFWBare || fwRows[0].Fingerprint() != "magnet:"+fwHash1 ||
+		fwRows[1].URL != magFWWrapped || fwRows[1].Fingerprint() != "magnet:"+fwHash2 ||
+		fwRows[2].URL != magFWEnd || fwRows[2].Fingerprint() != "magnet:"+fwHash3 {
+		t.Fatalf("full-width parentheses magnet links truncated or mis-trimmed: %+v", fwRows)
+	}
+
+	// 3. P1-③: Multi-work / conflicting messages with frame-rate, bit-depth, and CJK edition spec buttons
+	//    ("4K 60帧", "4K60帧", "1080P 杜比视界 10bit 中字", "2160P 120fps 菁彩HDR 国粤双语 特效字幕 无水印 未删减")
+	//    MUST all be dropped as ambiguous pure-spec buttons in pure TMDB ID queries!
+	multiFrameBtnMsg := Message{
+		Text: "1. 🎬 盗梦空间 (2010) TMDB:27205\n2. 🎬 星际穿越 (2014) TMDB:157336\n",
+		Buttons: []Button{
+			{Text: "4K 60帧", URL: "https://115cdn.com/s/btn_60fps_cn"},
+			{Text: "4K60帧", URL: "https://115cdn.com/s/btn_4k60_tight"},
+			{Text: "1080P 杜比视界 10bit 中字", URL: "https://115cdn.com/s/btn_10bit"},
+			{Text: "2160P 120fps 菁彩HDR 10位 国语配音 特效字幕 无水印 纯净版 未删减", URL: "https://115cdn.com/s/btn_full_vocab"},
+		},
+	}
+	if got := Parse(multiFrameBtnMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("expected frame-rate/bit-depth pure-spec buttons dropped in multi-work message, got %+v", got)
+	}
+
+	// 4. P1-④: Bare TMDB URL + plain link A + generic button B ("🔗 网盘链接"):
+	//    message-level raw validation (tv/999) MUST be passed to button B so BOTH A and B are rejected
+	//    when searching movie/27205, tv/12345, or movie/999!
+	bareTMDBWithBtn := Message{
+		Text: "https://www.themoviedb.org/tv/999 https://115cdn.com/s/swaaa111",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/swbbb222"},
+		},
+	}
+	for _, rejectQuery := range []resources.Query{
+		{MediaType: "movie", TMDBID: 27205},
+		{MediaType: "tv", TMDBID: 12345},
+		{MediaType: "movie", TMDBID: 999},
+	} {
+		if got := Parse(bareTMDBWithBtn, rejectQuery, true, true); len(got) != 0 {
+			t.Fatalf("bare tv/999 + plain link A + generic button B leaked on query %+v: %+v", rejectQuery, got)
+		}
+	}
+	if okBoth := Parse(bareTMDBWithBtn, resources.Query{MediaType: "tv", TMDBID: 999}, true, true); len(okBoth) != 2 {
+		t.Fatalf("expected both A and B accepted when querying matching tv/999, got %+v", okBoth)
+	}
+
+	// 5. P2-①: Same-line multi-work isolation also holds for TextURL entities and titles:
+	//    "盗梦空间 https://www.themoviedb.org/movie/111 明链A 星际穿越 https://www.themoviedb.org/movie/222 明链B"
+	titledSameLine := Message{
+		Text: "盗梦空间 https://www.themoviedb.org/movie/111 https://115cdn.com/s/swaaa111 星际穿越 https://www.themoviedb.org/movie/222 https://115cdn.com/s/swbbb222",
+	}
+	hit111 := Parse(titledSameLine, resources.Query{MediaType: "movie", TMDBID: 111}, true, true)
+	hit222 := Parse(titledSameLine, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(hit111) != 1 || hit111[0].URL != "https://115cdn.com/s/swaaa111" || hit111[0].Title != "盗梦空间" {
+		t.Fatalf("same-line movie/111 unexpected: %+v", hit111)
+	}
+	if len(hit222) != 1 || hit222[0].URL != "https://115cdn.com/s/swbbb222" || hit222[0].Title != "星际穿越" {
+		t.Fatalf("same-line movie/222 unexpected: %+v", hit222)
+	}
+
+	// 6. P2-③: Per-line / per-field negation scope in Parse never swallows subsequent line's positive specs!
+	fieldScopedCard := Message{
+		Text: "🎬 测试片 无4K\n🏷 规格：1080P 中字\n",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/field_neg_1080"},
+		},
+	}
+	fnRows := Parse(fieldScopedCard, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(fnRows) != 1 || !strings.EqualFold(fnRows[0].Quality, "1080P") {
+		t.Fatalf("expected Quality=1080P when card title ends with 无4K and next line has 1080P 中字, got %+v", fnRows)
 	}
 }

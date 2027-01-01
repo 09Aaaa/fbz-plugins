@@ -333,7 +333,7 @@ func buildSearchCacheKey(mediaType string, tmdbID int, botUsername string, enabl
 	}
 	effMaxPages := aiying.NormalizeMaxPages(maxPages)
 	effLimit := aiying.NormalizeSearchLimit(limit, aiying.MaxSearchLimit)
-	normTitle := strings.ToLower(strings.TrimSpace(title))
+	normTitle := strings.ToLower(strings.TrimSpace(aiying.NormalizeHorizontalSpace(title)))
 	titleDigest := "-"
 	if normTitle != "" {
 		sum := sha256.Sum256([]byte(normTitle))
@@ -368,6 +368,16 @@ func sanitizeSearchItems(items []SearchItem, tmdbID int) {
 			cleanedTitle = fmt.Sprintf("爱影资源 #%d", tmdbID)
 		}
 		items[i].Title = cleanedTitle
+		items[i].Size = aiying.SanitizeDisplayText(items[i].Size)
+		items[i].SizeText = aiying.SanitizeDisplayText(items[i].SizeText)
+		if items[i].ShareSize != nil {
+			cleanedShareSize := aiying.SanitizeDisplayText(*items[i].ShareSize)
+			if cleanedShareSize == "" {
+				items[i].ShareSize = nil
+			} else {
+				items[i].ShareSize = &cleanedShareSize
+			}
+		}
 		if items[i].Remark != nil {
 			cleanedRemark := aiying.SanitizeDisplayText(*items[i].Remark)
 			if cleanedRemark == "" {
@@ -537,15 +547,16 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		slug := makeSlug(mediaType, int(payload.TMDBID), c)
 		fullURL := buildFullURL(meta.PanType, c.URL, c.Password)
 		title := aiying.SanitizeDisplayText(c.Title)
-		cleanRawText := aiying.SanitizeDisplayText(c.RawText)
-		sizeText := strings.TrimSpace(c.Size)
+		cleanRawMultiline := aiying.SanitizeMultilineText(c.RawText)
+		cleanRawText := aiying.SanitizeDisplayText(cleanRawMultiline)
+		sizeText := strings.TrimSpace(aiying.SanitizeDisplayText(c.Size))
 		if sizeText == "" {
-			sizeText = extractSizeText(strings.TrimSpace(title + " " + cleanRawText))
+			sizeText = extractSizeText(strings.TrimSpace(title + "\n" + cleanRawMultiline))
 		}
 		cForTags := c
 		cForTags.Title = title
 		cForTags.Size = sizeText
-		cForTags.RawText = cleanRawText
+		cForTags.RawText = cleanRawMultiline
 		tags := extractTags(cForTags, mediaType)
 		score := scoreItem(meta.PanType, tags)
 		if title == "" {

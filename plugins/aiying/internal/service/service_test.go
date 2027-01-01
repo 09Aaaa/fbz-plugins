@@ -1717,6 +1717,35 @@ func TestTaggingAndScoringRejectNegatedTechSpecsAndSynopsis(t *testing.T) {
 	if !reflect.DeepEqual(wordLabels, []string{"1080P", "中字"}) || scoreItem("115", wordTurnTags) != 1025 {
 		t.Fatalf("expected [1080P 中字] (score 1025) for '无 4K HDR 但有 1080P 中字', got %+v score=%d", wordTurnTags, scoreItem("115", wordTurnTags))
 	}
+
+	// 4. P2-③: Per-field negation scope boundaries: Title="测试片 无4K" + RawText="1080P 中字"
+	//    MUST NOT tag 4K, MUST tag 1080P and 中字 (score 1025), and trailing bare "无" in Title
+	//    MUST NOT cross field boundary either, while "备注：无 4K HDR" still tags neither!
+	crossFieldTags := extractTags(aiying.Candidate{
+		Title:   "测试片 无4K",
+		Kind:    "115",
+		RawText: "1080P 中字",
+	}, "movie")
+	var crossLabels []string
+	for _, tg := range crossFieldTags {
+		crossLabels = append(crossLabels, tg.Label)
+	}
+	if !reflect.DeepEqual(crossLabels, []string{"1080P", "中字"}) || scoreItem("115", crossFieldTags) != 1025 {
+		t.Fatalf("Title='测试片 无4K' swallowed RawText='1080P 中字': got %+v score=%d", crossFieldTags, scoreItem("115", crossFieldTags))
+	}
+
+	bareNegEndTags := extractTags(aiying.Candidate{
+		Title:   "某剧 虚无",
+		Kind:    "115",
+		RawText: "1080P 中字",
+	}, "movie")
+	var bareLabels []string
+	for _, tg := range bareNegEndTags {
+		bareLabels = append(bareLabels, tg.Label)
+	}
+	if !reflect.DeepEqual(bareLabels, []string{"1080P", "中字"}) {
+		t.Fatalf("trailing '无' in Title crossed newline boundary into RawText: got %+v", bareNegEndTags)
+	}
 }
 
 func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKey(t *testing.T) {
@@ -1821,5 +1850,45 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 	}
 	if cnt, err := dupDB.CountSearchCache(ctx); err != nil || cnt != 0 {
 		t.Fatalf("duplicate page abort while next-page existed MUST NOT write search_cache: count=%d err=%v", cnt, err)
+	}
+
+	// 3. Round-3 P1-① + P2-③ E2E through Service: full-width/NBSP/zero-width wrapped passcodes
+	//    ("pwd=[　ab12　]", "提取码：【\u00a0xy89\u3000】") leave ZERO trace in response or search_cache.items_json,
+	//    and Title="测试片 无4K" + RawText="1080P 中字" scores 1025 with [1080P, 中字] in Service output!
+	uFS := &fakeSearcher{
+		results: []aiying.Candidate{{
+			Title:    "测试片 无4K pwd=[　ab12　] 提取码：【\u00a0xy89\u3000】",
+			URL:      "https://115cdn.com/s/unicode_sec",
+			Password: "ab12",
+			Kind:     "115",
+			Size:     "8.5GB",
+			RawText:  "1080P 中字 receive_code=[\u200brc99\u3000]",
+		}},
+	}
+	uSvc, _ := newTestService(t, uFS)
+	uSvc.now = func() time.Time { return now }
+	uRes := invokeJSON(t, uSvc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "测试片"},
+	}, false, false)
+	if uRes["ok"] != true {
+		t.Fatalf("unicode search failed: %+v", uRes)
+	}
+	uRespBytes, _ := json.Marshal(uRes)
+	uKey := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, "测试片")
+	uSC, uFound, uErr := uSvc.db.GetSearchCache(ctx, uKey, now)
+	if uErr != nil || !uFound {
+		t.Fatalf("expected cached entry: found=%v err=%v", uFound, uErr)
+	}
+	for _, secret := range []string{"ab12", "xy89", "rc99", "pwd", "提取码", "receive_code", "\u3000", "\u00a0", "\u200b"} {
+		if strings.Contains(string(uRespBytes), secret) || strings.Contains(uSC.ItemsJSON, secret) {
+			t.Fatalf("Unicode-space wrapped passcode %q leaked into response or items_json: resp=%s items_json=%s",
+				secret, uRespBytes, uSC.ItemsJSON)
+		}
+	}
+	uItem := uRes["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	if uItem["score"] != float64(1025) {
+		t.Fatalf("expected score 1025 (1000 + 1080P:20 + 中字:5, no 4K), got %v (item=%+v)", uItem["score"], uItem)
 	}
 }

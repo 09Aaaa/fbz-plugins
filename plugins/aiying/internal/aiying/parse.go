@@ -43,10 +43,10 @@ type Candidate struct {
 }
 
 var (
-	shareLink              = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:\?[^\s<>"'\x60，。；【】（）]*)?`)
-	ed2kLink               = regexp.MustCompile(`(?i)ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}(?:\|h=[a-z2-7]{32})?\|/[^\s<>\x60，。；【】（）]*`)
-	magnetLink             = regexp.MustCompile(`(?i)magnet:\?[^\s<>"'\x60，。；【】（）]+`)
-	resourceLinks          = regexp.MustCompile(shareLink.String() + "|" + ed2kLink.String() + "|" + magnetLink.String())
+	urlStartPattern        = regexp.MustCompile(`(?i)https?://|ed2k://|magnet:\?|tg://|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+`)
+	sharePrefixPattern     = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+/?`)
+	shareResourcePattern   = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:[/?#].*)?$`)
+	ed2kResourcePattern    = regexp.MustCompile(`(?i)^ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}(?:\|h=[a-z2-7]{32})?\|/$`)
 	passcodeOpenWrapChars  = `\[\(\{【「『（《"'“”‘’\x60`
 	passcodeCloseWrapChars = `\]\)\}】」』）》"'“”‘’\x60`
 	passcode               = regexp.MustCompile(`(?i)(?:(?:提取码|访问码|密码)\s*[:：=]?\s*|(?:password|pwd|receive_code)\s*[:：=]\s*|\b(?:password|pwd|receive_code)\s+)(?:[` + passcodeOpenWrapChars + `]\s*)*([a-z0-9_-]+)`)
@@ -73,15 +73,15 @@ var (
 	gapPrefixedSize        = regexp.MustCompile(`(?i)(?:文件大小|资源大小|总大小|大小|体积|容量|尺寸|\bsize)\s*[:：=]\s*[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)`)
 	leadingGapSizeCore     = `(?:(?:文件大小|资源大小|总大小|大小|体积|容量|尺寸|\bsize)\s*[:：=]\s*)?[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M)\b`
 	leadingGapSizeToken    = regexp.MustCompile(`(?i)^[\s,，;；|/-]*(?:\(\s*` + leadingGapSizeCore + `\s*\)|（\s*` + leadingGapSizeCore + `\s*）|\[\s*` + leadingGapSizeCore + `\s*\]|【\s*` + leadingGapSizeCore + `\s*】|` + leadingGapSizeCore + `)`)
-	gapMetadataCN          = regexp.MustCompile(`导演剪辑版|未删减版|无删减版|周年纪念版|蓝光原盘|杜比全景声|杜比视界|杜比音效|国粤双语|中英双语|国英双语|中英字幕|简繁中字|简繁字幕|特效字幕|中文字幕|加长版|修复版|重制版|收藏版|珍藏版|典藏版|公映版|剧场版|完整版|特别版|终极版|纪念版|高码版|臻彩版|原盘版|国语版|粤语版|双语版|译制版|高码率|高码|臻彩|蓝光|原盘|超清|高清|双语|多语|国语|粤语|英语|日语|韩语|简繁|简体|繁体|特效|中字|双字|内封|内嵌|外挂|无字|官译`)
-	gapMetadataASCII       = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)|[0-9]{3,4}x[0-9]{3,4}|(?:(?:UHD[\s._-]*)?BD[\s._-]*)?(?:4320p|2160p|1440p|1080p|1080i|720p|576p|480p|[248]K)|[0-9]{2,3}(?:\.[0-9]+)?\s*fps|(?:12|10|8)[ -]?bit|Dolby[\s._-]*Vision|Dolby[\s._-]*Atmos|DTS[-._\s]*HD[-._\s]*Master(?:\s*Audio)?|DTS[-._\s]*HD[-._\s]*MA|DTS[-._\s]*HD[-._\s]*HRA|DTS[-._\s]*HD|DTS[-:._\s]*X|DTS|DVDRip|DVDScr|DVD[59]|DVD|DoVi|DV|HDR10Plus|HDR10\+|HDR10|HDR|WEB-?DL|WEBRip|WEB|Blu-?Ray|BDRip|BDMV|BD|DD\+[ ._-]*[0-9]\.[0-9]|DD\+|DDP[ ._-]*[0-9]\.[0-9]|DDP|DD[ ._-]*[0-9]\.[0-9]|DD|AAC[ ._-]*[0-9]\.[0-9]|AAC|E-?AC-?3|AC-?3|H\.?26[45]|x26[45]|MPEG-?[24]|VC-?1|TrueHD|REMUX|Atmos|HEVC|HDTV|IMAX|ALAC|FLAC|LPCM|Opus|EDR|HLG|SDR|UHD|ISO|AVC|AV1|VP9|PCM|MP3|HQ|[257]\.[01]\.[24]|[257]\.[01]`)
-	ed2kSubItemCN          = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*[集话期]|全\s*[0-9]+\s*[集话期]|全集|全季|整季|完结`)
+	gapMetadataCN          = regexp.MustCompile(`中英双语字幕|简繁双语字幕|导演剪辑版|周年纪念版|国粤英多语|次世代音轨|杜比全景声|未删减版|无删减版|蓝光原盘|杜比视界|杜比音效|菁彩视界|菁彩HDR|臻彩视界|高帧率版|高码率版|无水印版|无损音轨|国粤双语|中英双语|国英双语|简繁双语|国语配音|粤语配音|英语配音|日语配音|韩语配音|台配国语|中英双字|中英字幕|简繁中字|简繁字幕|特效字幕|内封字幕|内嵌字幕|外挂字幕|中文字幕|双语字幕|官方字幕|加长版|修复版|重制版|收藏版|珍藏版|典藏版|公映版|剧场版|完整版|特别版|终极版|纪念版|高帧率|高帧版|高码率|高码版|臻彩版|原盘版|纯净版|未删减|无删减|无水印|无台标|无广告|国语版|粤语版|双语版|译制版|合集版|全景声|次世代|多音轨|双音轨|超高清|连载中|未完结|更新中|高帧|高码|菁彩|臻彩|蓝光|原盘|超清|高清|无损|音轨|国粤|粤国|国配|粤配|台配|中英|双语|多语|国语|粤语|英语|日语|韩语|原声|配音|简繁|繁简|简体|繁体|特效|中字|双字|内封|内嵌|外挂|无字|官译|字幕|完结|全集|全季|整季|连载|合集`)
+	specFrameBitToken      = regexp.MustCompile(`(?i)(?:(?:4320p|2160p|1440p|1080p|1080i|720p|576p|480p|[248]K)[\s._/-]*)?[0-9]{1,3}(?:\.[0-9]+)?\s*(?:fps|帧率|帧|hz|赫兹|bit|bits|位色深|位)`)
+	gapMetadataASCII       = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)|[0-9]{3,4}x[0-9]{3,4}|(?:(?:UHD[\s._-]*)?BD[\s._-]*)?(?:4320p|2160p|1440p|1080p|1080i|720p|576p|480p|[248]K)|[0-9]{1,3}(?:\.[0-9]+)?\s*(?:fps|hz)|(?:12|10|8)[ -]?bits?|Dolby[\s._-]*Vision|Dolby[\s._-]*Atmos|DTS[-._\s]*HD[-._\s]*Master(?:\s*Audio)?|DTS[-._\s]*HD[-._\s]*MA|DTS[-._\s]*HD[-._\s]*HRA|DTS[-._\s]*HD|DTS[-:._\s]*X|DTS|DVDRip|DVDScr|DVD[59]|DVD|DoVi|DV|HDR10Plus|HDR10\+|HDR10|HDR|WEB-?DL|WEBRip|WEB|Blu-?Ray|BDRip|BDMV|BD|DD\+[ ._-]*[0-9]\.[0-9]|DD\+|DDP[ ._-]*[0-9]\.[0-9]|DDP|DD[ ._-]*[0-9]\.[0-9]|DD|AAC[ ._-]*[0-9]\.[0-9]|AAC|E-?AC-?3|AC-?3|H\.?26[45]|x26[45]|MPEG-?[24]|VC-?1|TrueHD|REMUX|Atmos|HEVC|HDTV|IMAX|ALAC|FLAC|LPCM|Opus|EDR|HLG|SDR|UHD|ISO|AVC|AV1|VP9|PCM|MP3|HQ|[257]\.[01]\.[24]|[257]\.[01]`)
+	ed2kSubItemCN          = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*[集话期]|全\s*[0-9]+\s*[集话期]|全集|全季|整季|完结|连载`)
 	ed2kSubItemASCII       = regexp.MustCompile(`(?i)S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3}v[0-9]+|[0-9]{1,2}x[0-9]{1,3}|Season\s*[0-9]{1,2}|S[0-9]{1,2}|Episode\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?|EP[0-9]{1,3}v[0-9]+|E[0-9]{1,3}v[0-9]+|EP[0-9]{1,3}|E[0-9]{1,3}|(?:Volume|Vol|Part|Disc|Disk|CD)\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?`)
 	ed2kIndexTokenASCII    = regexp.MustCompile(`(?i)[0-9]{1,3}v[0-9]+|[0-9]{1,3}`)
-	anyURLPattern          = regexp.MustCompile(`(?i)(?:https?://|ed2k://|magnet:\?|tg://)[^\s<>"'\x60，。；【】（）]*`)
-	emptyBracketsStrip     = regexp.MustCompile(`\(\s*\)|（\s*）|\[\s*\]|【\s*】|\{\s*\}|「\s*」|『\s*』`)
-	openBracketSpaceStrip  = regexp.MustCompile(`([(\[{（【「『])\s+`)
-	closeBracketSpaceStrip = regexp.MustCompile(`\s+([)\]}）】」』])`)
+	emptyBracketsStrip     = regexp.MustCompile(`\(\s*\)|（\s*）|\[\s*\]|【\s*】|\{\s*\}|「\s*」|『\s*』|《\s*》|"\s*"|'\s*'|“\s*”|‘\s*’`)
+	openBracketSpaceStrip  = regexp.MustCompile(`([(\[{（【「『《])\s+`)
+	closeBracketSpaceStrip = regexp.MustCompile(`\s+([)\]}）】」』》])`)
 	genericAnchorExact     = regexp.MustCompile(`(?i)^(?:(?:115|阿里云?|夸克|百度|迅雷|天翼|移动|联通|UC)?\s*(?:网盘|云盘|资源|分享|下载|播放|观看)?\s*(?:链接|地址|资源|分享|下载|直链)|(?:115|ed2k|magnet|磁力|电驴)\s*(?:网盘|云盘|链接|地址|资源|分享|下载)?|(?:点击|点此|立即|马上|一键)?\s*(?:获取|查看|打开|下载|转存|保存|进入|前往|直达)(?:\s*(?:链接|地址|资源|网盘))?|(?:share|download|open|get|view|pan|cloud|resource|magnet|ed2k|115)?\s*link|click\s*here|download|open|view)$`)
 	genericButtonNoise     = regexp.MustCompile(`(?i)115\s*(?:网盘|云盘|链接|地址|资源|分享|下载)?|(?:阿里云?|夸克|百度|迅雷|天翼|移动|联通|UC)\s*(?:网盘|云盘)?|(?:ed2k|magnet|磁力|电驴)\s*(?:链接|地址|资源|下载)?|(?:网盘|云盘|资源|分享|下载|播放|观看|备用|主线)\s*(?:链接|地址|资源|分享|下载|直链|线路|入口|通道)[0-9一二三四五六七八九十]*|(?:点击|点此|立即|马上|一键)\s*(?:获取|查看|打开|下载|转存|保存|进入|前往|直达)|(?:线路|节点|地址|链接|入口|通道)\s*[0-9一二三四五六七八九十]+|\b(?:share|download|open|get|view|pan|cloud|resource|magnet|ed2k|link)\b`)
 	paginationSnippet      = regexp.MustCompile(`(?i)第\s*[0-9]+\s*(?:/\s*[0-9]+\s*)?页|共\s*[0-9]+\s*(?:页|条|个(?:结果|资源)?)|page\s*[0-9]+(?:\s*/\s*[0-9]+)?`)
@@ -99,13 +99,14 @@ var (
 	negTechTokenStartRe    = regexp.MustCompile(`(?i)^` + negTechTokenCore)
 	negTriggerCNRe         = regexp.MustCompile(`^(?:不支持|不含|未含|没有|不是|并非|无|非)`)
 	negTriggerENRe         = regexp.MustCompile(`(?i)^(?:no\s+|non-\s*|without\s+|not\s+|non)`)
-	negQualifierSkipRe     = regexp.MustCompile(`^[\s:：_-]*(?:(?:任何|真|原生|原版)\s*)?`)
+	negQualifierSkipRe     = regexp.MustCompile(`^[ \t:：_-]*(?:(?:任何|真|原生|原版)[ \t]*)?`)
 	posTurnCNRe            = regexp.MustCompile(`^(?:但是|但|不过|而是|改为|支持|包含|含有|含|带有|附带|带|仅有|只有|唯有|有|提供|保留)`)
 	posTurnENRe            = regexp.MustCompile(`(?i)^(?:but|however|instead|with|has|have|supports?|includes?|only)\b`)
 )
 
 func init() {
 	gapMetadataCN.Longest()
+	specFrameBitToken.Longest()
 	gapMetadataASCII.Longest()
 	ed2kSubItemCN.Longest()
 	ed2kSubItemASCII.Longest()
@@ -113,31 +114,168 @@ func init() {
 	negTechTokenStartRe.Longest()
 }
 
-// trimUnbalancedURLTail trims trailing sentence punctuation and any trailing closing
-// brackets (), [], {} that do not close a matching opening bracket inside raw.
-func trimUnbalancedURLTail(raw string) string {
+func isZeroWidthRune(r rune) bool {
+	switch r {
+	case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u180e':
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeHorizontalSpace converts all non-linebreak Unicode whitespace
+// (unicode.IsSpace(r) && r != '\n' && r != '\r', including \u3000, \u00a0, \t)
+// to ordinary ASCII space ' ' and strips zero-width characters (\u200b, \u200c,
+// \u200d, \u2060, \ufeff, \u180e).
+func NormalizeHorizontalSpace(s string) string {
+	return normalizeHorizontalSpace(s)
+}
+
+func normalizeHorizontalSpace(s string) string {
+	needsChange := false
+	for _, r := range s {
+		if isZeroWidthRune(r) || (unicode.IsSpace(r) && r != '\n' && r != '\r' && r != ' ') {
+			needsChange = true
+			break
+		}
+	}
+	if !needsChange {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if isZeroWidthRune(r) {
+			continue
+		}
+		if unicode.IsSpace(r) && r != '\n' && r != '\r' {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func normalizeHorizontalSpaceWithOffsets(s string) (string, []int) {
+	needsChange := false
+	for _, r := range s {
+		if isZeroWidthRune(r) || (unicode.IsSpace(r) && r != '\n' && r != '\r' && r != ' ') {
+			needsChange = true
+			break
+		}
+	}
+	if !needsChange {
+		return s, nil
+	}
+	offsetMap := make([]int, len(s)+1)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		outPos := b.Len()
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		for j := 0; j < sz; j++ {
+			offsetMap[i+j] = outPos
+		}
+		if isZeroWidthRune(r) {
+			// stripped
+		} else if unicode.IsSpace(r) && r != '\n' && r != '\r' {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		i += sz
+	}
+	offsetMap[len(s)] = b.Len()
+	return b.String(), offsetMap
+}
+
+func normalizeMessageInput(m Message) Message {
+	origText := m.Text
+	normText, offMap := normalizeHorizontalSpaceWithOffsets(origText)
+	m.Text = normText
+	if len(m.Entities) > 0 {
+		ents := make([]Entity, len(m.Entities))
+		for i, e := range m.Entities {
+			origStart := e.Offset
+			origEnd := origStart + len(e.Label)
+			wasAnchored := origStart >= 0 && origEnd >= origStart && origEnd <= len(origText) && origText[origStart:origEnd] == e.Label
+			e.Label = normalizeHorizontalSpace(e.Label)
+			e.URL = normalizeHorizontalSpace(e.URL)
+			if offMap != nil {
+				if wasAnchored || (origStart >= 0 && origStart <= len(origText)) {
+					e.Offset = offMap[origStart]
+				}
+			}
+			ents[i] = e
+		}
+		m.Entities = ents
+	}
+	if len(m.Buttons) > 0 {
+		btns := make([]Button, len(m.Buttons))
+		for i, btn := range m.Buttons {
+			btn.Text = normalizeHorizontalSpace(btn.Text)
+			btn.URL = normalizeHorizontalSpace(btn.URL)
+			btns[i] = btn
+		}
+		m.Buttons = btns
+	}
+	return m
+}
+
+var urlBracketPairs = [][2]rune{
+	{'(', ')'},
+	{'（', '）'},
+	{'[', ']'},
+	{'【', '】'},
+	{'{', '}'},
+	{'《', '》'},
+	{'「', '」'},
+	{'『', '』'},
+	{'“', '”'},
+	{'‘', '’'},
+}
+
+// trimBalancedURL trims trailing sentence punctuation and any trailing closing
+// brackets (), （）, [], 【】, {} (plus quote wrappers when opened immediately before
+// the URL) that do not close a matching opening symbol inside raw.
+func trimBalancedURL(raw string, precedingRune rune) string {
+	usedPrecedingSingleQuote := false
 	for len(raw) > 0 {
 		r, size := utf8.DecodeLastRuneInString(raw)
 		prefix := raw[:len(raw)-size]
+		matchedPair := false
+		for _, p := range urlBracketPairs {
+			if r == p[1] {
+				matchedPair = true
+				if strings.Count(prefix, string(p[1])) >= strings.Count(prefix, string(p[0])) {
+					raw = prefix
+				} else {
+					return raw
+				}
+				break
+			}
+		}
+		if matchedPair {
+			continue
+		}
 		switch r {
-		case ')':
-			if strings.Count(prefix, ")") >= strings.Count(prefix, "(") {
+		case '\'':
+			if (precedingRune == '\'' && !usedPrecedingSingleQuote) || strings.Count(prefix, "'") == 0 {
+				if precedingRune == '\'' {
+					usedPrecedingSingleQuote = true
+				}
 				raw = prefix
 				continue
 			}
-		case ']':
-			if strings.Count(prefix, "]") >= strings.Count(prefix, "[") {
-				raw = prefix
-				continue
-			}
-		case '}':
-			if strings.Count(prefix, "}") >= strings.Count(prefix, "{") {
-				raw = prefix
-				continue
-			}
-		case '.', ',', ';', '!', '、', '。', '，', '；', '！', '？', '”', '’', '》', '」', '』', '】', '）':
+		case ',', '.', ';', '!', '，', '。', '；', '！', '？', '、':
 			raw = prefix
 			continue
+		case '?':
+			if !strings.EqualFold(raw, "magnet:?") {
+				raw = prefix
+				continue
+			}
 		case ':', '：':
 			lower := strings.ToLower(raw)
 			if !strings.HasSuffix(lower, "http:") && !strings.HasSuffix(lower, "https:") &&
@@ -151,54 +289,121 @@ func trimUnbalancedURLTail(raw string) string {
 	return raw
 }
 
-func collectBalancedURLSpans(s string) [][2]int {
-	var spans [][2]int
-	for _, re := range []*regexp.Regexp{resourceLinks, anyURLPattern} {
-		for _, sp := range re.FindAllStringIndex(s, -1) {
-			trimmed := trimUnbalancedURLTail(s[sp[0]:sp[1]])
-			if trimmed == "" {
-				continue
+type urlSpan struct {
+	start int
+	end   int
+	url   string
+}
+
+func scanURLEnd(s string, start int) int {
+	if loc := sharePrefixPattern.FindStringIndex(s[start:]); loc != nil && loc[0] == 0 {
+		i := start + loc[1]
+		for i < len(s) {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if r >= 0x80 || unicode.IsSpace(r) || r == '<' || r == '>' || r == '"' || r == '\x60' {
+				break
 			}
-			spans = append(spans, [2]int{sp[0], sp[0] + len(trimmed)})
+			i += sz
 		}
+		return i
+	}
+	i := start
+	for i < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) || r == '<' || r == '>' || r == '"' || r == '\x60' || isZeroWidthRune(r) {
+			break
+		}
+		i += sz
+	}
+	return i
+}
+
+func isResourceURLToken(u string) bool {
+	lower := strings.ToLower(u)
+	switch {
+	case strings.HasPrefix(lower, "magnet:?"):
+		return len(u) > len("magnet:?")
+	case strings.HasPrefix(lower, "ed2k://"):
+		return ed2kResourcePattern.MatchString(u)
+	case strings.HasPrefix(lower, "tg://"):
+		return false
+	default:
+		return shareResourcePattern.MatchString(u)
+	}
+}
+
+func findURLSpans(s string, resourceOnly bool) []urlSpan {
+	var spans []urlSpan
+	pos := 0
+	for pos < len(s) {
+		loc := urlStartPattern.FindStringIndex(s[pos:])
+		if loc == nil {
+			break
+		}
+		start := pos + loc[0]
+		matchPrefix := s[start : pos+loc[1]]
+		if !strings.Contains(matchPrefix, ":") && start > 0 &&
+			strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(s[start-1])) {
+			pos = start + 1
+			continue
+		}
+		rawEnd := scanURLEnd(s, start)
+		var prevRune rune
+		if start > 0 {
+			prevRune, _ = utf8.DecodeLastRuneInString(s[:start])
+		}
+		trimmed := trimBalancedURL(s[start:rawEnd], prevRune)
+		if trimmed == "" {
+			pos = start + len(matchPrefix)
+			continue
+		}
+		end := start + len(trimmed)
+		if !resourceOnly || isResourceURLToken(trimmed) {
+			spans = append(spans, urlSpan{start: start, end: end, url: trimmed})
+		}
+		pos = end
 	}
 	return spans
 }
 
-func replaceBalancedRegexURLs(s string, re *regexp.Regexp) string {
-	spans := re.FindAllStringIndex(s, -1)
-	if len(spans) == 0 {
-		return s
+func hasAnyURL(s string) bool {
+	return len(findURLSpans(normalizeHorizontalSpace(s), false)) > 0
+}
+
+func collectBalancedURLSpans(s string) [][2]int {
+	found := findURLSpans(s, false)
+	if len(found) == 0 {
+		return nil
 	}
-	var b strings.Builder
-	copied := 0
-	for _, sp := range spans {
-		if sp[0] < copied {
-			continue
-		}
-		trimmed := trimUnbalancedURLTail(s[sp[0]:sp[1]])
-		if trimmed == "" {
-			continue
-		}
-		end := sp[0] + len(trimmed)
-		b.WriteString(s[copied:sp[0]])
-		b.WriteByte(' ')
-		copied = end
+	spans := make([][2]int, len(found))
+	for i, sp := range found {
+		spans[i] = [2]int{sp.start, sp.end}
 	}
-	if copied == 0 {
-		return s
-	}
-	b.WriteString(s[copied:])
-	return b.String()
+	return spans
 }
 
 func stripAllURLs(text string) string {
+	text = normalizeHorizontalSpace(text)
 	if text == "" {
 		return ""
 	}
-	s := replaceBalancedRegexURLs(text, resourceLinks)
-	s = replaceBalancedRegexURLs(s, anyURLPattern)
-	return s
+	spans := findURLSpans(text, false)
+	if len(spans) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	copied := 0
+	for _, sp := range spans {
+		if sp.start < copied {
+			continue
+		}
+		b.WriteString(text[copied:sp.start])
+		b.WriteByte(' ')
+		copied = sp.end
+	}
+	b.WriteString(text[copied:])
+	return b.String()
 }
 
 func matchingPasscodeWrapperClose(open rune) (rune, bool) {
@@ -295,6 +500,7 @@ func expandPasscodeMatchBounds(s string, loc []int, eatLeadingSeparators bool) (
 }
 
 func stripPasscodeSnippets(s string) string {
+	s = normalizeHorizontalSpace(s)
 	if s == "" {
 		return ""
 	}
@@ -342,11 +548,13 @@ func trimUnmatchedEdgeBrackets(s string) string {
 	return s
 }
 
-// SanitizeDisplayText uniformly strips any embedded HTTP/ED2K/magnet/tg URLs and
+// SanitizeDisplayText uniformly normalizes Unicode horizontal spaces and zero-width
+// characters, then strips any embedded HTTP/ED2K/magnet/tg URLs and
 // password/pwd/receive_code/提取码/访问码/密码 snippets (including bracket/quote-wrapped
-// passcodes like pwd=[ ab12 ]) from display fields before populating Title, Remark,
-// RawText, or persisting search_cache.items_json.
+// passcodes like pwd=[ ab12 ] or pwd=[　ab12　]) from display fields before populating
+// Title, Remark, RawText, or persisting search_cache.items_json.
 func SanitizeDisplayText(text string) string {
+	text = normalizeHorizontalSpace(text)
 	cleaned := stripAllURLs(text)
 	cleaned = stripPasscodeSnippets(cleaned)
 	for {
@@ -361,6 +569,23 @@ func SanitizeDisplayText(text string) string {
 	cleaned = openBracketSpaceStrip.ReplaceAllString(cleaned, "$1")
 	cleaned = closeBracketSpaceStrip.ReplaceAllString(cleaned, "$1")
 	return strings.Trim(cleaned, " -|/:：,，;；?&=")
+}
+
+// SanitizeMultilineText sanitizes each line via SanitizeDisplayText while preserving
+// newline boundaries between distinct lines/fields so clause-scoped negation never leaks across fields.
+func SanitizeMultilineText(text string) string {
+	text = normalizeHorizontalSpace(text)
+	if !strings.ContainsAny(text, "\r\n") {
+		return SanitizeDisplayText(text)
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if cleaned := SanitizeDisplayText(ln); cleaned != "" {
+			out = append(out, cleaned)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // CleanDisplayTitle is kept as an alias for SanitizeDisplayText.
@@ -389,12 +614,10 @@ func matchBoundedTechTokenAtStart(s string) int {
 	return end
 }
 
-// StripNegatedTechSpecs removes synopsis fields and clause-scoped negated technical
-// tokens (e.g. "备注：无 4K HDR", "不含 4K/HDR/杜比视界", "no 4K HDR", while preserving
-// positive clauses after commas or turn words like "无杜比视界，含4K HDR" / "无4K但有1080P").
-func StripNegatedTechSpecs(text string) string {
+func stripNegatedTechSpecsState(text string) (string, bool) {
+	text = normalizeHorizontalSpace(text)
 	if text == "" {
-		return ""
+		return "", false
 	}
 	src := inlineSynopsisTail.ReplaceAllString(text, " ")
 	var out strings.Builder
@@ -463,7 +686,32 @@ func StripNegatedTechSpecs(text string) string {
 		out.WriteRune(r)
 		i += rSz
 	}
-	return strings.Join(strings.Fields(out.String()), " ")
+
+	rawOut := out.String()
+	if !strings.ContainsAny(rawOut, "\r\n") {
+		return strings.Join(strings.Fields(rawOut), " "), inNegation
+	}
+	rawLines := strings.Split(strings.ReplaceAll(rawOut, "\r\n", "\n"), "\n")
+	cleanLines := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		if collapsed := strings.Join(strings.Fields(ln), " "); collapsed != "" {
+			cleanLines = append(cleanLines, collapsed)
+		}
+	}
+	return strings.Join(cleanLines, "\n"), inNegation
+}
+
+func endsInOpenNegation(text string) bool {
+	_, open := stripNegatedTechSpecsState(text)
+	return open
+}
+
+// StripNegatedTechSpecs removes synopsis fields and clause-scoped negated technical
+// tokens (e.g. "备注：无 4K HDR", "不含 4K/HDR/杜比视界", "no 4K HDR", while preserving
+// positive clauses after commas, newlines, or turn words like "无杜比视界，含4K HDR").
+func StripNegatedTechSpecs(text string) string {
+	cleaned, _ := stripNegatedTechSpecsState(text)
+	return cleaned
 }
 
 func isDecorativeEdgeRune(r rune) bool {
@@ -537,6 +785,7 @@ func countDistinctTMDBIDs(raw string) int {
 // themoviedb.org/tv/<id>, TMDB:<id>, TMDB：<id>) and explicit media-type markers
 // ([电影], [剧集], 类型：电影, 类型:电影, 类型：剧集, 分类：电影, 分类：剧集) BEFORE URL/display sanitization.
 func extractRawValidationTags(raw string) string {
+	raw = normalizeHorizontalSpace(raw)
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
@@ -562,6 +811,46 @@ func extractRawValidationTags(raw string) string {
 	return strings.Join(parts, " ")
 }
 
+func extractMediaOnlyTags(raw string) string {
+	raw = normalizeHorizontalSpace(raw)
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	var parts []string
+	if hasMovieMarker(raw) {
+		parts = append(parts, "[电影]")
+	}
+	if hasTVMarker(raw) {
+		parts = append(parts, "[剧集]")
+	}
+	return strings.Join(parts, " ")
+}
+
+func hasConflictingTMDBOrMedia(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if (hasMovieMarker(a) && hasTVMarker(b)) || (hasTVMarker(a) && hasMovieMarker(b)) {
+		return true
+	}
+	aMatches := tmdbLabel.FindAllStringSubmatch(a, -1)
+	bMatches := tmdbLabel.FindAllStringSubmatch(b, -1)
+	if len(aMatches) > 0 && len(bMatches) > 0 {
+		aSet := make(map[string]bool, len(aMatches))
+		for _, m := range aMatches {
+			if len(m) > 1 && m[1] != "" {
+				aSet[m[1]] = true
+			}
+		}
+		for _, m := range bMatches {
+			if len(m) > 1 && m[1] != "" && !aSet[m[1]] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cleanSpecSuffixForTitle(spec string) string {
 	s := trimDecorativeEdges(SanitizeDisplayText(spec))
 	if cardSizeKeyPrefix.MatchString(s) {
@@ -576,7 +865,32 @@ func cleanSpecSuffixForTitle(spec string) string {
 	return s
 }
 
+func stripSharedSpecTokens(stripped string, includeSubItems bool, includeButtonNoise bool) string {
+	stripped = normalizeHorizontalSpace(stripped)
+	if cardSpecKeyPrefix.MatchString(stripped) {
+		stripped = cardSpecKeyPrefix.ReplaceAllString(stripped, " ")
+	}
+	if cardSizeKeyPrefix.MatchString(stripped) {
+		stripped = cardSizeKeyPrefix.ReplaceAllString(stripped, " ")
+	}
+	stripped = stripPrefixedGapSizes(stripped)
+	stripped = gapPrefixedSize.ReplaceAllString(stripped, " ")
+	if includeSubItems {
+		stripped = ed2kSubItemCN.ReplaceAllString(stripped, " ")
+		stripped = stripMixedBounded(stripped, ed2kSubItemASCII)
+	}
+	stripped = gapMetadataCN.ReplaceAllString(stripped, " ")
+	stripped = stripMixedBounded(stripped, specFrameBitToken)
+	stripped = stripASCIIBounded(stripped, gapMetadataASCII)
+	if includeButtonNoise {
+		stripped = genericButtonNoise.ReplaceAllString(stripped, " ")
+		stripped = stripASCIIBounded(stripped, ed2kIndexTokenASCII)
+	}
+	return stripped
+}
+
 func hasSubstantiveButtonWorkTitle(raw string) bool {
+	raw = normalizeHorizontalSpace(raw)
 	cleaned := trimDecorativeEdges(SanitizeDisplayText(raw))
 	if cleaned == "" || isGenericAnchorText(cleaned) {
 		return false
@@ -590,19 +904,7 @@ func hasSubstantiveButtonWorkTitle(raw string) bool {
 	stripped = movieFieldLabel.ReplaceAllString(stripped, " ")
 	stripped = tvFieldLabel.ReplaceAllString(stripped, " ")
 	stripped = tmdbLabel.ReplaceAllString(stripped, " ")
-	if cardSpecKeyPrefix.MatchString(stripped) {
-		stripped = cardSpecKeyPrefix.ReplaceAllString(stripped, " ")
-	}
-	if cardSizeKeyPrefix.MatchString(stripped) {
-		stripped = cardSizeKeyPrefix.ReplaceAllString(stripped, " ")
-	}
-	stripped = stripPrefixedGapSizes(stripped)
-	stripped = ed2kSubItemCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, ed2kSubItemASCII)
-	stripped = gapMetadataCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, gapMetadataASCII)
-	stripped = genericButtonNoise.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, ed2kIndexTokenASCII)
+	stripped = stripSharedSpecTokens(stripped, true, true)
 	stripped = trimDecorativeEdges(SanitizeDisplayText(stripped))
 	if stripped == "" || isGenericAnchorText(stripped) {
 		return false
@@ -611,6 +913,7 @@ func hasSubstantiveButtonWorkTitle(raw string) bool {
 }
 
 func isCardSpecOrSubItem(s string) bool {
+	s = normalizeHorizontalSpace(s)
 	cleaned := trimDecorativeEdges(SanitizeDisplayText(s))
 	if cleaned == "" || isGenericAnchorText(cleaned) {
 		return false
@@ -619,23 +922,12 @@ func isCardSpecOrSubItem(s string) bool {
 		hasMovieMarker(cleaned) || hasTVMarker(cleaned) || tmdbLabel.MatchString(cleaned) {
 		return false
 	}
-	stripped := cleaned
-	if cardSpecKeyPrefix.MatchString(stripped) {
-		stripped = cardSpecKeyPrefix.ReplaceAllString(stripped, " ")
-	}
-	if cardSizeKeyPrefix.MatchString(stripped) {
-		stripped = cardSizeKeyPrefix.ReplaceAllString(stripped, " ")
-	}
-	stripped = stripASCIIBounded(stripped, gapPrefixedSize)
-	stripped = gapPrefixedSize.ReplaceAllString(stripped, " ")
-	stripped = ed2kSubItemCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, ed2kSubItemASCII)
-	stripped = gapMetadataCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, gapMetadataASCII)
+	stripped := stripSharedSpecTokens(cleaned, true, false)
 	return !hasAlphaNumRune(stripped)
 }
 
 func isCardContinuationLine(line string) bool {
+	line = normalizeHorizontalSpace(line)
 	rawTrimmed := strings.TrimSpace(line)
 	if rawTrimmed == "" {
 		return false
@@ -644,7 +936,7 @@ func isCardContinuationLine(line string) bool {
 	if cardSpecKeyPrefix.MatchString(rawDecorTrimmed) || cardSizeKeyPrefix.MatchString(rawDecorTrimmed) || cardMetaKeyPrefix.MatchString(rawDecorTrimmed) {
 		return true
 	}
-	if anyURLPattern.MatchString(rawDecorTrimmed) || hasResourceLink(rawDecorTrimmed) {
+	if hasAnyURL(rawDecorTrimmed) || hasResourceLink(rawDecorTrimmed) {
 		withoutURL := strings.TrimSpace(stripPasscodeSnippets(stripAllURLs(rawDecorTrimmed)))
 		if withoutURL == "" || keyOnlyLinePattern.MatchString(withoutURL) {
 			return true
@@ -653,7 +945,7 @@ func isCardContinuationLine(line string) bool {
 	cleaned := trimDecorativeEdges(SanitizeDisplayText(rawTrimmed))
 	if cleaned == "" {
 		// Pure URL/metadata continuation line such as "🔗 https://www.themoviedb.org/movie/99999".
-		return extractRawValidationTags(rawTrimmed) != "" || anyURLPattern.MatchString(rawTrimmed)
+		return extractRawValidationTags(rawTrimmed) != "" || hasAnyURL(rawTrimmed)
 	}
 	if cardSpecKeyPrefix.MatchString(cleaned) || cardSizeKeyPrefix.MatchString(cleaned) || cardMetaKeyPrefix.MatchString(cleaned) {
 		return true
@@ -686,7 +978,7 @@ func summarizeCardLines(cardLines []string) (displayTitle, rawContext, validatio
 		if cardSkipRawPrefix.MatchString(rawDecor) {
 			continue
 		}
-		if (anyURLPattern.MatchString(rawDecor) || hasResourceLink(rawDecor)) &&
+		if (hasAnyURL(rawDecor) || hasResourceLink(rawDecor)) &&
 			keyOnlyLinePattern.MatchString(strings.TrimSpace(stripPasscodeSnippets(stripAllURLs(rawDecor)))) {
 			continue
 		}
@@ -756,23 +1048,24 @@ func summarizeCardLines(cardLines []string) (displayTitle, rawContext, validatio
 	for _, part := range titleParts {
 		displayTitle = mergeED2KBlockHeading(displayTitle, part)
 	}
-	rawContext = buildContextText(rawParts...)
+	rawContext = buildMultilineContextText(rawParts...)
 	if displayTitle == "" && len(cardLines) == 1 {
 		rawDecor := trimDecorativeEdges(strings.TrimSpace(cardLines[0]))
 		cleaned := trimDecorativeEdges(SanitizeDisplayText(cardLines[0]))
 		if !cardSkipRawPrefix.MatchString(rawDecor) && !cardRemarkPrefix.MatchString(rawDecor) &&
 			!cardMetaKeyPrefix.MatchString(rawDecor) && !cardSkipRawPrefix.MatchString(cleaned) &&
 			!cardRemarkPrefix.MatchString(cleaned) && !cardMetaKeyPrefix.MatchString(cleaned) {
-			displayTitle = rawContext
+			displayTitle = strings.ReplaceAll(rawContext, "\n", " ")
 		}
 	}
 	return displayTitle, rawContext, validationTags
 }
 
 // extractPasscode strips all URLs first so query params inside non-115 URLs
-// (such as https://example.com/item?pwd=ab12) are never mistaken for 115 passcodes.
+// (such as https://example.com/a'b?pwd=ab12 or https://example.com/片（2024）?pwd=ab12)
+// are never mistaken for 115 passcodes.
 func extractPasscode(text string) string {
-	noURLs := stripAllURLs(text)
+	noURLs := stripAllURLs(normalizeHorizontalSpace(text))
 	for _, m := range passcode.FindAllStringSubmatch(noURLs, -1) {
 		if len(m) > 1 && publicSharePasscode.MatchString(m[1]) {
 			return m[1]
@@ -782,8 +1075,8 @@ func extractPasscode(text string) string {
 }
 
 func isPasscodeOnlyLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || hasResourceLink(trimmed) || anyURLPattern.MatchString(trimmed) || !passcode.MatchString(trimmed) {
+	trimmed := strings.TrimSpace(normalizeHorizontalSpace(line))
+	if trimmed == "" || hasResourceLink(trimmed) || hasAnyURL(trimmed) || !passcode.MatchString(trimmed) {
 		return false
 	}
 	rest := stripPasscodeSnippets(trimmed)
@@ -837,6 +1130,7 @@ func hasUnclosedOpenBracket(s string, open, close rune) bool {
 // consumeFirstPasscode extracts at most one valid non-URL passcode from gap and removes
 // that passcode segment (including balanced inner/outer brackets) from gap.
 func consumeFirstPasscode(gap string) (code string, before string, after string, ok bool) {
+	gap = normalizeHorizontalSpace(gap)
 	urlSpans := collectBalancedURLSpans(gap)
 	overlapsURL := func(s, e int) bool {
 		for _, sp := range urlSpans {
@@ -928,7 +1222,11 @@ func mergeED2KBlockHeading(standaloneHeading, inlinePrefix string) string {
 	if len(extra) == 0 {
 		return h1
 	}
-	return h1 + " " + strings.Join(extra, " ")
+	sep := " "
+	if endsInOpenNegation(h1) {
+		sep = " | "
+	}
+	return h1 + sep + strings.Join(extra, " ")
 }
 
 func hasAlphaNumRune(s string) bool {
@@ -985,8 +1283,52 @@ func stripASCIIBounded(s string, re *regexp.Regexp) string {
 	return b.String()
 }
 
+func stripMixedBounded(s string, re *regexp.Regexp) string {
+	var b strings.Builder
+	copied := 0
+	pos := 0
+	for pos < len(s) {
+		loc := re.FindStringIndex(s[pos:])
+		if loc == nil {
+			break
+		}
+		start := pos + loc[0]
+		end := pos + loc[1]
+		if end <= start {
+			pos = start + 1
+			continue
+		}
+		leftOK := !isASCIIAlphaNumByte(s[start]) || start == 0 || !isASCIIAlphaNumByte(s[start-1])
+		rightOK := !isASCIIAlphaNumByte(s[end-1]) || end == len(s) || !isASCIIAlphaNumByte(s[end])
+		if leftOK && !rightOK {
+			for end2 := end - 1; end2 > start; end2-- {
+				if !isASCIIAlphaNumByte(s[end2-1]) || !isASCIIAlphaNumByte(s[end2]) {
+					if sub := re.FindStringIndex(s[start:end2]); sub != nil && sub[0] == 0 && sub[1] == end2-start {
+						end = end2
+						rightOK = true
+						break
+					}
+				}
+			}
+		}
+		if leftOK && rightOK {
+			b.WriteString(s[copied:start])
+			b.WriteByte(' ')
+			copied = end
+			pos = end
+		} else {
+			pos = start + 1
+		}
+	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
+	return b.String()
+}
+
 func extractAllPasscodes(text string) []string {
-	noURLs := stripAllURLs(text)
+	noURLs := stripAllURLs(normalizeHorizontalSpace(text))
 	var codes []string
 	for _, m := range passcode.FindAllStringSubmatch(noURLs, -1) {
 		if len(m) > 1 && publicSharePasscode.MatchString(m[1]) {
@@ -1008,16 +1350,14 @@ func hasHanRune(s string) bool {
 // or pure quality/spec annotations (meaning the passcode segment belongs to link[i])
 // rather than a substantive new title heading for link[i+1].
 func isGapMetadataOnly(before string) bool {
-	trimmed := strings.TrimSpace(before)
+	trimmed := strings.TrimSpace(normalizeHorizontalSpace(before))
 	if trimmed == "" {
 		return true
 	}
 	if hasMovieMarker(trimmed) || hasTVMarker(trimmed) || tmdbLabel.MatchString(trimmed) {
 		return false
 	}
-	stripped := stripPrefixedGapSizes(trimmed)
-	stripped = gapMetadataCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, gapMetadataASCII)
+	stripped := stripSharedSpecTokens(trimmed, false, false)
 	return !hasAlphaNumRune(stripped)
 }
 
@@ -1058,25 +1398,22 @@ func stripPrefixedGapSizes(s string) string {
 // an active ED2K block introduces a new resource block heading (explicit title,
 // media-type tag like [电影]/[剧集]/类型：电影, or TMDB tag) rather than a sub-item/episode/spec continuation.
 func isNewED2KBlockHeading(inlineLabel string) bool {
-	trimmed := strings.TrimSpace(inlineLabel)
+	trimmed := strings.TrimSpace(normalizeHorizontalSpace(inlineLabel))
 	if trimmed == "" {
 		return false
 	}
 	if hasMovieMarker(trimmed) || hasTVMarker(trimmed) || tmdbLabel.MatchString(trimmed) {
 		return true
 	}
-	stripped := stripPrefixedGapSizes(trimmed)
-	stripped = ed2kSubItemCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, ed2kSubItemASCII)
-	stripped = gapMetadataCN.ReplaceAllString(stripped, " ")
-	stripped = stripASCIIBounded(stripped, gapMetadataASCII)
+	stripped := stripSharedSpecTokens(trimmed, true, false)
 	stripped = stripASCIIBounded(stripped, ed2kIndexTokenASCII)
 	return hasAlphaNumRune(stripped)
 }
 
 func is115Link(link string) bool {
-	lower := strings.ToLower(strings.TrimSpace(link))
-	return !strings.HasPrefix(lower, "ed2k://") && !strings.HasPrefix(lower, "magnet:") && shareLink.MatchString(link)
+	trimmed := trimBalancedURL(strings.TrimSpace(normalizeHorizontalSpace(link)), 0)
+	lower := strings.ToLower(trimmed)
+	return !strings.HasPrefix(lower, "ed2k://") && !strings.HasPrefix(lower, "magnet:") && shareResourcePattern.MatchString(trimmed)
 }
 
 func isFullTVQuery(q resources.Query) bool {
@@ -1090,7 +1427,7 @@ type parsedED2K struct {
 }
 
 func parseED2KLink(link string) (name string, size uint64, normalizedURL string, md4Hex string, ok bool) {
-	if ed2kLink.FindString(link) != link || !strings.HasSuffix(link, "|/") {
+	if !ed2kResourcePattern.MatchString(link) || !strings.HasSuffix(link, "|/") {
 		return "", 0, "", "", false
 	}
 	fields := strings.Split(link, "|")
@@ -1126,6 +1463,20 @@ func formatBytesSize(size uint64) string {
 	default:
 		return fmt.Sprintf("%.2f GB", float64(size)/(1<<30))
 	}
+}
+
+func buildMultilineContextText(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return strings.Join(out, "\n")
 }
 
 func buildContextText(parts ...string) string {
@@ -1168,6 +1519,8 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		candidate Candidate
 		offset    int
 	}
+	m = normalizeMessageInput(m)
+	q.Title = normalizeHorizontalSpace(q.Title)
 	fullTV := isFullTVQuery(q)
 	enableMagnet := len(magnet) > 0 && magnet[0]
 
@@ -1199,7 +1552,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		blockRaw = strings.TrimSpace(blockRaw)
 		label = strings.TrimSpace(label)
 		extra = strings.TrimSpace(extra)
-		link = trimUnbalancedURLTail(strings.TrimSpace(link))
+		link = trimBalancedURL(strings.TrimSpace(link), 0)
 		c := Candidate{}
 		var ed2kBytes uint64
 		var ed2kHash string
@@ -1208,7 +1561,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		lowerLink := strings.ToLower(link)
 
 		cleanBlockTitle := SanitizeDisplayText(blockTitle)
-		cleanBlockRaw := SanitizeDisplayText(blockRaw)
+		cleanBlockRaw := SanitizeMultilineText(blockRaw)
 		cleanLabel := trimDecorativeEdges(SanitizeDisplayText(label))
 		cleanExtra := SanitizeDisplayText(extra)
 		labelIsGeneric := cleanLabel == "" || isGenericAnchorText(cleanLabel)
@@ -1274,18 +1627,18 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		var contextText string
 		if !labelIsGeneric {
 			if cleanBlockRaw != "" {
-				contextText = buildContextText(cleanBlockRaw, cleanLabel, titleForContext, cleanED2KName, cleanDN, cleanExtra)
+				contextText = buildMultilineContextText(cleanBlockRaw, cleanLabel, titleForContext, cleanED2KName, cleanDN, cleanExtra)
 			} else {
-				contextText = buildContextText(cleanBlockTitle, cleanLabel, titleForContext, cleanED2KName, cleanDN, cleanExtra)
+				contextText = buildMultilineContextText(cleanBlockTitle, cleanLabel, titleForContext, cleanED2KName, cleanDN, cleanExtra)
 			}
 		} else {
 			if cleanBlockRaw != "" {
-				contextText = buildContextText(cleanBlockRaw, cleanED2KName, cleanDN, cleanExtra)
+				contextText = buildMultilineContextText(cleanBlockRaw, cleanED2KName, cleanDN, cleanExtra)
 			} else {
-				contextText = buildContextText(cleanBlockTitle, titleForContext, cleanED2KName, cleanDN, cleanExtra)
+				contextText = buildMultilineContextText(cleanBlockTitle, titleForContext, cleanED2KName, cleanDN, cleanExtra)
 			}
 			if contextText == "" {
-				contextText = buildContextText(cleanLabel)
+				contextText = buildMultilineContextText(cleanLabel)
 			}
 		}
 		c.RawText = contextText
@@ -1303,7 +1656,23 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		if !matchScope(&c, validationText, q, allowPack) || (!fullTV && c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
 			return Candidate{}, 0, "", false
 		}
-		techContext := StripNegatedTechSpecs(contextText)
+		var techFields []string
+		for _, rawField := range []string{blockRaw, blockTitle, func() string {
+			if !labelIsGeneric {
+				return cleanLabel
+			}
+			return ""
+		}(), cleanED2KName, cleanDN, cleanExtra} {
+			if strippedField := StripNegatedTechSpecs(rawField); strippedField != "" {
+				techFields = append(techFields, strippedField)
+			}
+		}
+		if len(techFields) == 0 {
+			if strippedTitle := StripNegatedTechSpecs(titleForContext); strippedTitle != "" {
+				techFields = append(techFields, strippedTitle)
+			}
+		}
+		techContext := strings.Join(techFields, "\n")
 		c.Quality = qualityLabel.FindString(techContext)
 		if c.Size == "" {
 			c.Size = sizeLabel.FindString(techContext)
@@ -1423,26 +1792,18 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		if coveredByMultiEntity[i] {
 			continue
 		}
-		for _, span := range resourceLinks.FindAllStringIndex(line, -1) {
-			if span[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(line[span[0]-1])) {
-				continue
-			}
-			trimmedURL := trimUnbalancedURLTail(line[span[0]:span[1]])
-			if trimmedURL == "" || !hasResourceLink(trimmedURL) {
-				continue
-			}
-			endIdx := span[0] + len(trimmedURL)
-			absStart := lineStarts[i] + span[0]
-			absEnd := lineStarts[i] + endIdx
+		for _, sp := range findURLSpans(line, true) {
+			absStart := lineStarts[i] + sp.start
+			absEnd := lineStarts[i] + sp.end
 			if overlapsAnchored(absStart, absEnd) {
 				continue
 			}
 			lineLinks[i] = append(lineLinks[i], lineLink{
-				lineStart: span[0],
-				lineEnd:   endIdx,
+				lineStart: sp.start,
+				lineEnd:   sp.end,
 				absOffset: absStart,
 				isEntity:  false,
-				url:       trimmedURL,
+				url:       sp.url,
 			})
 		}
 		if len(lineLinks[i]) > 1 {
@@ -1797,13 +2158,25 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				extra := linkExtras[k]
 				inlineValid := extractRawValidationTags(rawInline)
 				extraValid := extractRawValidationTags(rawExtra)
+				ownED2KValid := buildContextText(inlineValid, extraValid)
+				ownED2KHasTMDB := tmdbLabel.MatchString(ownED2KValid)
 				if !ed2kBlockActive {
 					// Merge tightly adjacent standalone card heading with the first ED2K link's
 					// inline prefix label BEFORE filtering so all subsequent bare ED2K lines inherit both.
 					ed2kBlockActive = true
-					ed2kBlockHeading = mergeED2KBlockHeading(cardTitle, inlineLabel)
-					ed2kBlockRaw = buildContextText(cardRaw, inlineLabel)
-					ed2kBlockTMDB = buildContextText(cardValidation, inlineValid)
+					if ownED2KHasTMDB && hasConflictingTMDBOrMedia(cardValidation, ownED2KValid) {
+						ed2kBlockHeading = SanitizeDisplayText(inlineLabel)
+						ed2kBlockRaw = ed2kBlockHeading
+						ed2kBlockTMDB = inlineValid
+					} else {
+						ed2kBlockHeading = mergeED2KBlockHeading(cardTitle, inlineLabel)
+						ed2kBlockRaw = buildContextText(cardRaw, inlineLabel)
+						if ownED2KHasTMDB {
+							ed2kBlockTMDB = buildContextText(extractMediaOnlyTags(cardValidation), inlineValid)
+						} else {
+							ed2kBlockTMDB = buildContextText(cardValidation, inlineValid)
+						}
+					}
 					if len(cardLines) > 0 {
 						lastCardLines = append([]string(nil), cardLines...)
 					} else if inlineLabel != "" {
@@ -1826,7 +2199,11 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				if effLabel == "" {
 					effLabel = ed2kBlockHeading
 				}
-				if c, sz, hash, ok := buildCandidate(ed2kBlockHeading, ed2kBlockRaw, effLabel, lk.url, extra, "", buildContextText(ed2kBlockTMDB, extraValid)); ok {
+				candValid := buildContextText(ed2kBlockTMDB, extraValid)
+				if tmdbLabel.MatchString(extraValid) && !tmdbLabel.MatchString(inlineValid) {
+					candValid = buildContextText(extractMediaOnlyTags(ed2kBlockTMDB), extraValid)
+				}
+				if c, sz, hash, ok := buildCandidate(ed2kBlockHeading, ed2kBlockRaw, effLabel, lk.url, extra, "", candValid); ok {
 					if len(ed2kGroup) == 0 {
 						ed2kHeading = ed2kBlockHeading
 						ed2kOffset = lk.absOffset
@@ -1844,10 +2221,26 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		reloadCardSummary := func() {
 			cardTitle, cardRaw, cardValidation = summarizeCardLines(cardLines)
 		}
+		resolveValidation := func(ownValid string, ownHasExplicitTMDB bool, ownHasExplicitMedia bool, sawEarlierExplicitTMDB bool) string {
+			if ownHasExplicitTMDB {
+				if !ownHasExplicitMedia && !sawEarlierExplicitTMDB && hasCardContext() && !hasConflictingTMDBOrMedia(cardValidation, ownValid) {
+					return buildContextText(extractMediaOnlyTags(cardValidation), ownValid)
+				}
+				return ownValid
+			}
+			if !sawEarlierExplicitTMDB && hasCardContext() {
+				if ownHasExplicitMedia && hasConflictingTMDBOrMedia(cardValidation, ownValid) {
+					return ownValid
+				}
+				return buildContextText(cardValidation, ownValid)
+			}
+			return ownValid
+		}
+
 		lineResetCardAfter := false
+		sawSameLineExplicitTMDB := false
 		sameLineHeading := ""
 		sameLineRaw := ""
-		sameLineValidation := ""
 		for k, lk := range links {
 			rawInline := rawLocalPrefixes[k]
 			inlineLabel := trimDecorativeEdges(localPrefixes[k])
@@ -1860,17 +2253,24 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			pass := linkPasses[k]
 
 			if lk.isMultiStart {
-				if inlineSubstantive && !inlineIsSpec {
-					if hasCardContext() && (cardConsumed || sawBlankInCard || cardHasWorkTitle) {
-						if !cardConsumed {
-							unlinkedBodyBlockCount++
-						}
-						resetCard()
-						reloadCardSummary()
+				ownStartHasTMDB := tmdbLabel.MatchString(inlineValid)
+				ownStartHasMedia := hasMovieMarker(inlineValid) || hasTVMarker(inlineValid)
+				if k > 0 && (ownStartHasTMDB || ownStartHasMedia || (inlineSubstantive && !inlineIsSpec)) {
+					sameLineHeading = ""
+					sameLineRaw = ""
+				}
+				if hasCardContext() && (((inlineSubstantive && !inlineIsSpec) && (cardConsumed || sawBlankInCard || cardHasWorkTitle)) ||
+					((ownStartHasTMDB || ownStartHasMedia) && (cardConsumed || sawSameLineExplicitTMDB || hasConflictingTMDBOrMedia(cardValidation, inlineValid)))) {
+					if !cardConsumed {
+						unlinkedBodyBlockCount++
 					}
+					resetCard()
+					reloadCardSummary()
+				}
+				startValid := resolveValidation(inlineValid, ownStartHasTMDB, ownStartHasMedia, sawSameLineExplicitTMDB)
+				if inlineSubstantive && !inlineIsSpec {
 					mergedTitle := mergeED2KBlockHeading(cardTitle, inlineLabel)
 					mergedRaw := buildContextText(cardRaw, inlineLabel)
-					mergedValid := buildContextText(cardValidation, inlineValid)
 					if hasCardContext() && !cardConsumed {
 						lastCardLines = append([]string(nil), cardLines...)
 					}
@@ -1879,9 +2279,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					multiEntityPrefix[lk.entityID] = multiEntityCtx{
 						title: mergedTitle,
 						raw:   mergedRaw,
-						tmdb:  mergedValid,
+						tmdb:  startValid,
 					}
-				} else if hasCardContext() {
+				} else if hasCardContext() && !sawSameLineExplicitTMDB {
 					mergedTitle := mergeED2KBlockHeading(cardTitle, func() string {
 						if inlineIsSpec {
 							return inlineLabel
@@ -1891,7 +2291,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					multiEntityPrefix[lk.entityID] = multiEntityCtx{
 						title: mergedTitle,
 						raw:   buildContextText(cardRaw, inlineLabel),
-						tmdb:  buildContextText(cardValidation, inlineValid),
+						tmdb:  startValid,
 					}
 					if !cardConsumed {
 						bodyBlockCount++
@@ -1903,14 +2303,17 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					multiEntityPrefix[lk.entityID] = multiEntityCtx{
 						title: inlineLabel,
 						raw:   inlineLabel,
-						tmdb:  buildContextText(sameLineValidation, inlineValid),
+						tmdb:  startValid,
 					}
-				} else if sameLineHeading != "" || sameLineValidation != "" {
+				} else if sameLineHeading != "" {
 					multiEntityPrefix[lk.entityID] = multiEntityCtx{
 						title: sameLineHeading,
 						raw:   sameLineRaw,
-						tmdb:  sameLineValidation,
+						tmdb:  startValid,
 					}
+				}
+				if ownStartHasTMDB {
+					sawSameLineExplicitTMDB = true
 				}
 				pendingHeadingPasscode = ""
 				continue
@@ -1922,11 +2325,27 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				entitySubstantive := cleanEntityLabel != "" && !isGenericAnchorText(cleanEntityLabel)
 				entityIsSpec := entitySubstantive && isCardSpecOrSubItem(lk.label) && entityValid == ""
 
-				var blockTitle, blockRaw, blockValid string
+				var blockTitle, blockRaw, finalValid string
 				if lk.isMultiEnd {
 					ctx := multiEntityPrefix[lk.entityID]
-					blockTitle, blockRaw, blockValid = ctx.title, ctx.raw, buildContextText(ctx.tmdb, inlineValid)
+					ownEndValid := buildContextText(ctx.tmdb, inlineValid, entityValid, extraValid)
+					if tmdbLabel.MatchString(buildContextText(inlineValid, entityValid, extraValid)) && tmdbLabel.MatchString(ctx.tmdb) &&
+						hasConflictingTMDBOrMedia(ctx.tmdb, buildContextText(inlineValid, entityValid, extraValid)) {
+						ownEndValid = buildContextText(inlineValid, entityValid, extraValid)
+					}
+					blockTitle, blockRaw, finalValid = ctx.title, ctx.raw, ownEndValid
+					if tmdbLabel.MatchString(ownEndValid) {
+						sawSameLineExplicitTMDB = true
+					}
 				} else {
+					ownEntityValid := buildContextText(inlineValid, entityValid, extraValid)
+					ownHasTMDB := tmdbLabel.MatchString(ownEntityValid)
+					ownHasMedia := hasMovieMarker(ownEntityValid) || hasTVMarker(ownEntityValid)
+					if k > 0 && (ownHasTMDB || ownHasMedia || (inlineSubstantive && !inlineIsSpec) || (entitySubstantive && !entityIsSpec)) {
+						sameLineHeading = ""
+						sameLineRaw = ""
+					}
+
 					startsNewWork := false
 					if inlineSubstantive && !inlineIsSpec {
 						if hasCardContext() && (cardConsumed || sawBlankInCard || cardHasWorkTitle) {
@@ -1937,6 +2356,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 							startsNewWork = true
 						}
 					}
+					if hasCardContext() && (ownHasTMDB || ownHasMedia) && (cardConsumed || sawSameLineExplicitTMDB || hasConflictingTMDBOrMedia(cardValidation, ownEntityValid)) {
+						startsNewWork = true
+					}
 					if startsNewWork {
 						if !cardConsumed {
 							unlinkedBodyBlockCount++
@@ -1945,7 +2367,8 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 						reloadCardSummary()
 					}
 
-					if hasCardContext() {
+					finalValid = resolveValidation(ownEntityValid, ownHasTMDB, ownHasMedia, sawSameLineExplicitTMDB)
+					if hasCardContext() && !sawSameLineExplicitTMDB {
 						blockTitle = cardTitle
 						if inlineIsSpec {
 							blockTitle = mergeED2KBlockHeading(cardTitle, cleanSpecSuffixForTitle(inlineLabel))
@@ -1958,7 +2381,6 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 							}
 							return ""
 						}())
-						blockValid = buildContextText(cardValidation, inlineValid)
 						if !cardConsumed {
 							bodyBlockCount++
 							lastCardLines = append([]string(nil), cardLines...)
@@ -1967,27 +2389,26 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					} else if inlineSubstantive && !inlineIsSpec {
 						blockTitle = inlineLabel
 						blockRaw = inlineLabel
-						blockValid = inlineValid
 						bodyBlockCount++
 						lineResetCardAfter = true
 					} else if inlineIsSpec && sameLineHeading != "" {
 						blockTitle = mergeED2KBlockHeading(sameLineHeading, inlineLabel)
 						blockRaw = buildContextText(sameLineRaw, inlineLabel)
-						blockValid = buildContextText(sameLineValidation, inlineValid)
-					} else if !inlineSubstantive && (!entitySubstantive || entityIsSpec) && (sameLineHeading != "" || sameLineValidation != "") {
+					} else if !inlineSubstantive && (!entitySubstantive || entityIsSpec) && sameLineHeading != "" {
 						blockTitle = sameLineHeading
 						blockRaw = sameLineRaw
-						blockValid = buildContextText(sameLineValidation, inlineValid)
 					} else {
 						if inlineSubstantive {
 							blockTitle = inlineLabel
 							blockRaw = inlineLabel
 						}
-						blockValid = inlineValid
 						if inlineSubstantive || entitySubstantive || inlineValid != "" || entityValid != "" {
 							bodyBlockCount++
 							lineResetCardAfter = true
 						}
+					}
+					if ownHasTMDB {
+						sawSameLineExplicitTMDB = true
 					}
 				}
 
@@ -1997,7 +2418,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				} else {
 					pendingHeadingPasscode = ""
 				}
-				if inlineSubstantive || entitySubstantive || inlineValid != "" || entityValid != "" {
+				if inlineSubstantive || entitySubstantive {
 					combined := mergeED2KBlockHeading(blockTitle, func() string {
 						if entitySubstantive {
 							return cleanEntityLabel
@@ -2009,14 +2430,22 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 						sameLineRaw = buildContextText(blockRaw, cleanEntityLabel)
 						singleBlockFallbackLines = append(singleBlockFallbackLines, combined)
 					}
-					sameLineValidation = buildContextText(blockValid, entityValid)
 				}
-				add(blockTitle, blockRaw, cleanEntityLabel, lk.url, extra, pass, buildContextText(blockValid, entityValid, extraValid), lk.absOffset)
+				add(blockTitle, blockRaw, cleanEntityLabel, lk.url, extra, pass, finalValid, lk.absOffset)
 				continue
 			}
 
-			// Plain resource link (115, magnet, or mixed-line ED2K).
-			startsNewWork := (inlineSubstantive && !inlineIsSpec) && hasCardContext() && (cardConsumed || sawBlankInCard || cardHasWorkTitle)
+			// Plain resource link (115, magnet, or mixed-line ED2K) with strict per-segment TMDB isolation.
+			ownPlainValid := buildContextText(inlineValid, extraValid)
+			ownHasTMDB := tmdbLabel.MatchString(ownPlainValid)
+			ownHasMedia := hasMovieMarker(ownPlainValid) || hasTVMarker(ownPlainValid)
+			if k > 0 && (ownHasTMDB || ownHasMedia || (inlineSubstantive && !inlineIsSpec)) {
+				sameLineHeading = ""
+				sameLineRaw = ""
+			}
+
+			startsNewWork := ((inlineSubstantive && !inlineIsSpec) && hasCardContext() && (cardConsumed || sawBlankInCard || cardHasWorkTitle)) ||
+				(hasCardContext() && (ownHasTMDB || ownHasMedia) && (cardConsumed || sawSameLineExplicitTMDB || hasConflictingTMDBOrMedia(cardValidation, ownPlainValid)))
 			if startsNewWork {
 				if !cardConsumed {
 					unlinkedBodyBlockCount++
@@ -2025,12 +2454,12 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				reloadCardSummary()
 			}
 
+			finalValid := resolveValidation(ownPlainValid, ownHasTMDB, ownHasMedia, sawSameLineExplicitTMDB)
 			label := ""
 			blockTitle := ""
 			blockRaw := ""
-			blockValid := inlineValid
 			if !inlineSubstantive || inlineIsSpec {
-				if hasCardContext() {
+				if hasCardContext() && !sawSameLineExplicitTMDB {
 					blockTitle = cardTitle
 					if inlineIsSpec {
 						label = mergeED2KBlockHeading(cardTitle, cleanSpecSuffixForTitle(inlineLabel))
@@ -2044,14 +2473,13 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 						}
 						return ""
 					}())
-					blockValid = buildContextText(cardValidation, inlineValid)
 					if !cardConsumed {
 						bodyBlockCount++
 						lastCardLines = append([]string(nil), cardLines...)
 						cardConsumed = true
 					}
-				} else if sameLineHeading != "" || sameLineValidation != "" {
-					if inlineIsSpec && sameLineHeading != "" {
+				} else if sameLineHeading != "" {
+					if inlineIsSpec {
 						label = mergeED2KBlockHeading(sameLineHeading, inlineLabel)
 					} else {
 						label = sameLineHeading
@@ -2063,21 +2491,15 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 						}
 						return ""
 					}())
-					blockValid = buildContextText(sameLineValidation, inlineValid)
 				} else if inlineIsSpec {
 					label = inlineLabel
 					blockTitle = inlineLabel
 					blockRaw = inlineLabel
-					blockValid = inlineValid
 					bodyBlockCount++
-				} else if inlineValid != "" {
-					blockValid = inlineValid
+				} else if inlineValid != "" || extraValid != "" {
 					bodyBlockCount++
 				}
-				if inlineValid != "" {
-					sameLineValidation = blockValid
-				}
-				if pass == "" && is115Link(lk.url) && pendingHeadingPasscode != "" {
+				if pass == "" && is115Link(lk.url) && pendingHeadingPasscode != "" && !sawSameLineExplicitTMDB {
 					pass = pendingHeadingPasscode
 					pendingHeadingPasscode = ""
 				} else {
@@ -2085,28 +2507,27 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				}
 			} else {
 				label = inlineLabel
-				blockValid = inlineValid
-				if hasCardContext() && !cardConsumed {
+				if hasCardContext() && !cardConsumed && !sawSameLineExplicitTMDB {
 					blockTitle = mergeED2KBlockHeading(cardTitle, label)
 					label = blockTitle
 					blockRaw = buildContextText(cardRaw, inlineLabel)
-					blockValid = buildContextText(cardValidation, inlineValid)
 					lastCardLines = append([]string(nil), cardLines...)
 					cardConsumed = true
-				} else if strings.HasPrefix(strings.ToLower(lk.url), "ed2k://") && cardTitle != "" {
+				} else if strings.HasPrefix(strings.ToLower(lk.url), "ed2k://") && cardTitle != "" && !sawSameLineExplicitTMDB {
 					blockTitle = mergeED2KBlockHeading(cardTitle, label)
 					blockRaw = buildContextText(cardRaw, label)
-					blockValid = buildContextText(cardValidation, inlineValid)
 				}
 				bodyBlockCount++
 				pendingHeadingPasscode = ""
 				sameLineHeading = label
 				sameLineRaw = buildContextText(blockRaw, label)
-				sameLineValidation = blockValid
 				singleBlockFallbackLines = append(singleBlockFallbackLines, label)
 				lineResetCardAfter = true
 			}
-			add(blockTitle, blockRaw, label, lk.url, extra, pass, buildContextText(blockValid, extraValid), lk.absOffset)
+			if ownHasTMDB {
+				sawSameLineExplicitTMDB = true
+			}
+			add(blockTitle, blockRaw, label, lk.url, extra, pass, finalValid, lk.absOffset)
 		}
 		if lineResetCardAfter {
 			resetCard()
@@ -2222,9 +2643,14 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			}
 		}
 
+		msgRawValidation := extractRawValidationTags(m.Text)
 		var btnCardTitle, btnCardRaw, btnCardValidation string
 		if isSingleCard {
 			btnCardTitle, btnCardRaw, btnCardValidation = summarizeCardLines(btnLines)
+			// Unconditionally attach message-level raw TMDB IDs and explicit media-type markers
+			// from uncleaned m.Text (e.g. bare "https://www.themoviedb.org/tv/999 https://115cdn.com/s/...")
+			// so buttons never escape raw message-level conflict validation.
+			btnCardValidation = buildContextText(btnCardValidation, msgRawValidation)
 		}
 
 		var singleCardPasscode string
@@ -2241,9 +2667,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			btnLacksWorkTitle := btnIsGeneric || !hasSubstantiveButtonWorkTitle(b.Text)
 			if btnLacksWorkTitle {
 				// Never pass through an ambiguous untitled/generic/pure-spec button (such as
-				// "🔗 网盘链接", "4K REMUX", "1080P 中字") when the message contains multiple
-				// independent body blocks or conflicting works, nor a contextless 115 button.
-				if isMultiBlockBody || (!isSingleCard && is115Link(b.URL)) {
+				// "🔗 网盘链接", "4K REMUX", "4K 60帧", "1080P 杜比视界 10bit 中字") when the message
+				// contains multiple independent body blocks or conflicting works, nor a contextless button.
+				if isMultiBlockBody || (!isSingleCard && (is115Link(b.URL) || strings.TrimSpace(m.Text) != "")) {
 					continue
 				}
 			}
@@ -2264,7 +2690,11 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					pass = singleCardPasscode
 				}
 			}
-			add(btnCardTitle, btnCardRaw, label, b.URL, "", pass, buildContextText(btnCardValidation, extractRawValidationTags(b.Text)), len(m.Text)+idx+1)
+			btnValid := buildContextText(btnCardValidation, extractRawValidationTags(b.Text))
+			if btnLacksWorkTitle {
+				btnValid = buildContextText(btnValid, msgRawValidation)
+			}
+			add(btnCardTitle, btnCardRaw, label, b.URL, "", pass, btnValid, len(m.Text)+idx+1)
 		}
 	}
 
@@ -2288,7 +2718,7 @@ func extractMagnetDN(raw string) string {
 }
 
 func hasResourceLink(text string) bool {
-	return resourceLinks.MatchString(text)
+	return len(findURLSpans(normalizeHorizontalSpace(text), true)) > 0
 }
 
 // Fingerprint identifies the same resource across deliveries and URL variants.

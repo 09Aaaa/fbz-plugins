@@ -96,8 +96,8 @@ var (
 	reEmbedSub    = regexp.MustCompile(`内封字幕|内封|封字`)
 	reBilingual   = regexp.MustCompile(`中英双语|双语字幕|中英|双语`)
 	reSimpTrad    = regexp.MustCompile(`简繁中字|简繁字幕|简繁|繁简`)
-	reChineseSub  = regexp.MustCompile(`中文字幕|国语中字|中字|简体|繁体`)
-	reNegPrefix   = regexp.MustCompile(`(?i)(?:无|非|不含|不是|不支持|没有|未含|并非|(?:^|[^a-z0-9])(?:no\s+|non-?\s*|without\s+|not\s+))[\s:：_-]*$`)
+	reChineseSub   = regexp.MustCompile(`中文字幕|国语中字|中字|简体|繁体`)
+	reNegPrefix    = regexp.MustCompile(`(?i)(?:无|非|不含|不是|不支持|没有|未含|并非|(?:^|[^a-z0-9\r\n])(?:no[ \t]+|non-?[ \t]*|without[ \t]+|not[ \t]+))[ \t:：_-]*$`)
 	reOngoingTag   = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集`)
 	reTotalTag     = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
 	reStandardSize = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|TB|GB|MB|T|G|M))(?:$|[^a-z0-9])`)
@@ -108,6 +108,7 @@ func isTagASCIIAlphaNum(b byte) bool {
 }
 
 func hasPositiveTagMatch(text string, re *regexp.Regexp) bool {
+	text = aiying.NormalizeHorizontalSpace(text)
 	pos := 0
 	for pos < len(text) {
 		loc := re.FindStringIndex(text[pos:])
@@ -150,8 +151,18 @@ func extractSizeText(text string) string {
 }
 
 func extractTags(c aiying.Candidate, mediaType string) []ResourceTag {
-	rawCombined := strings.TrimSpace(c.Title + " " + c.Size + " " + c.RawText + " " + c.Quality)
-	text := aiying.StripNegatedTechSpecs(rawCombined)
+	rawCombined := strings.Join([]string{
+		aiying.NormalizeHorizontalSpace(c.Title),
+		aiying.NormalizeHorizontalSpace(c.Size),
+		aiying.NormalizeHorizontalSpace(c.RawText),
+		aiying.NormalizeHorizontalSpace(c.Quality),
+	}, "\n")
+	text := strings.Join([]string{
+		aiying.StripNegatedTechSpecs(c.Title),
+		aiying.StripNegatedTechSpecs(c.Size),
+		aiying.StripNegatedTechSpecs(c.RawText),
+		aiying.StripNegatedTechSpecs(c.Quality),
+	}, "\n")
 	tags := make([]ResourceTag, 0, 8)
 	seen := map[string]bool{}
 	add := func(category, label, tone string) {
