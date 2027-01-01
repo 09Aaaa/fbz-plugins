@@ -668,6 +668,8 @@ func TestPreviewBoundsSeasonZeroAndChineseCrossSeason(t *testing.T) {
 		{"season > 99 object", `[{"season":100,"episode":1}]`},
 		{"range span > 24", `["S01E01-E25"]`},
 		{"range span > 24 NxM", `["1x01-25"]`},
+		{"explicit zero end episode SxxExx", `["S01E03-E00"]`},
+		{"explicit zero end episode NxM", `["1x03-0"]`},
 		{"too many items", string(tooManyJSON)},
 	}
 	for _, tc := range invalidCases {
@@ -678,13 +680,24 @@ func TestPreviewBoundsSeasonZeroAndChineseCrossSeason(t *testing.T) {
 		})
 	}
 
+	// Default season MUST be validated even when missingEpisodes is omitted or null.
+	for _, badSeasonVal := range []int{-1, 100} {
+		bs := flexInt(badSeasonVal)
+		if _, err := parseMissingEpisodes(nil, &bs); err == nil {
+			t.Fatalf("expected invalid default season %d to fail when missingEpisodes is omitted", badSeasonVal)
+		}
+		if _, err := parseMissingEpisodes(json.RawMessage(`null`), &bs); err == nil {
+			t.Fatalf("expected invalid default season %d to fail when missingEpisodes is null", badSeasonVal)
+		}
+	}
+
 	// Exact max range span 24 (E01-E24) succeeds.
 	okSpan, err := parseMissingEpisodes(json.RawMessage(`["S01E01-E24"]`), nil)
 	if err != nil || len(okSpan) != 24 || !okSpan["S01E01"] || !okSpan["S01E24"] {
 		t.Fatalf("expected 24-episode span to succeed, got len=%d err=%v", len(okSpan), err)
 	}
 
-	// 2. Explicit season: 0 vs omitted season, plus Chinese cross-season filenames (第2季第3集).
+	// 2. Explicit season: 0 vs omitted season, multi-season position pairing, and NxM up to season 99.
 	fromStr, err := parseMissingEpisodes(json.RawMessage(`["S00E03", "S02E03"]`), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -704,15 +717,29 @@ func TestPreviewBoundsSeasonZeroAndChineseCrossSeason(t *testing.T) {
 
 	raw := strings.Join([]string{
 		"ed2k://|file|剧名.第0季第3集.mkv|1000000|0123456789abcdef0123456789abcdef|/",
-		"ed2k://|file|剧名.第1季第3集.mkv|1000000|11111111111111111111111111111111|/",
+		"ed2k://|file|剧名.第1季第3集.第2季第4集.mkv|1000000|11111111111111111111111111111111|/",
 		"ed2k://|file|剧名.第2季第3集.mkv|1000000|22222222222222222222222222222222|/",
-		"ed2k://|file|Show.Season 2.EP05.mkv|1000000|33333333333333333333333333333333|/",
+		"ed2k://|file|Show.55x03.1080p.mkv|1000000|33333333333333333333333333333333|/",
+		"ed2k://|file|Show.Season 2.EP05.mkv|1000000|44444444444444444444444444444444|/",
 	}, "\n")
 	res := previewED2K("跨季测试", raw, fromObj, 1)
-	if !reflect.DeepEqual(res.AllDetectedEpisodes, []string{"S00E03", "S01E03", "S02E03", "S02E05"}) {
+	if !reflect.DeepEqual(res.AllDetectedEpisodes, []string{"S00E03", "S01E03", "S02E03", "S02E04", "S02E05", "S55E03"}) {
 		t.Fatalf("unexpected allDetectedEpisodes: %v", res.AllDetectedEpisodes)
 	}
-	// S00E03 and S02E03 must match; S01E03 and S02E05 must NOT match!
+	// Verify 第1季第3集.第2季第4集 paired S01E03 and S02E04 (NOT S01E04)
+	for _, f := range res.Files {
+		if strings.Contains(f.Name, "第1季第3集.第2季第4集") {
+			if !reflect.DeepEqual(f.Episodes, []string{"S01E03", "S02E04"}) {
+				t.Fatalf("multi-season Chinese filename mispaired: %v", f.Episodes)
+			}
+		}
+		if strings.Contains(f.Name, "55x03") {
+			if !reflect.DeepEqual(f.Episodes, []string{"S55E03"}) {
+				t.Fatalf("55x03 filename not recognized: %v", f.Episodes)
+			}
+		}
+	}
+	// S00E03 and S02E03 must match; S01E03, S02E04, S02E05, S55E03 must NOT match!
 	if !reflect.DeepEqual(res.MatchedMissingEpisodes, []string{"S00E03", "S02E03"}) || res.MatchedMissingCount != 2 {
 		t.Fatalf("unexpected matchedMissingEpisodes: %v", res.MatchedMissingEpisodes)
 	}

@@ -185,6 +185,15 @@ func buildContextText(parts ...string) string {
 	return strings.Join(out, " ")
 }
 
+type anchoredLink struct {
+	start, end int
+	isEntity   bool
+	url        string
+	label      string
+	startLine  int
+	endLine    int
+}
+
 func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candidate {
 	type located struct {
 		candidate Candidate
@@ -216,7 +225,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 	consumedPasscodeLines := make([]bool, len(lines))
 
 	var found []located
-	buildCandidate := func(blockPrefix, label, link, extra string) (Candidate, uint64, string, bool) {
+	buildCandidate := func(blockPrefix, label, link, extra, explicitPass string) (Candidate, uint64, string, bool) {
 		blockPrefix = strings.TrimSpace(blockPrefix)
 		label = strings.TrimSpace(label)
 		extra = strings.TrimSpace(extra)
@@ -260,6 +269,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if c.Password == "" {
 				c.Password = extractPasscode(label + " " + extra)
 			}
+			if c.Password == "" && explicitPass != "" && publicSharePasscode.MatchString(explicitPass) {
+				c.Password = explicitPass
+			}
 			c.Title = CleanDisplayTitle(label)
 			if c.Title == "" && extra != "" {
 				c.Title = CleanDisplayTitle(extra)
@@ -291,76 +303,167 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		return c, ed2kBytes, ed2kHash, true
 	}
 
-	add := func(blockPrefix, label, link, extra string, offset int) {
-		if c, _, _, ok := buildCandidate(blockPrefix, label, link, extra); ok {
+	add := func(blockPrefix, label, link, extra, explicitPass string, offset int) {
+		if c, _, _, ok := buildCandidate(blockPrefix, label, link, extra, explicitPass); ok {
 			found = append(found, located{c, offset})
 		}
 	}
 
-	// Precompute last entity end offset per END line (supports multi-line TextURL entities safely).
-	lastEntityEndOnLine := map[int]int{}
+	// Collect all anchored entities AND plain-text URLs so same-line gaps between any
+	// combination of hidden entities and plain URLs are sliced exclusively once.
+	var anchoredEntities []anchoredLink
+	var unanchoredEntities []Entity
 	entityEndsOnLine := map[int]bool{}
-	for _, e := range m.Entities {
-		if e.Label == "" || e.Label == e.URL {
-			continue
-		}
-		start := e.Offset
-		end := start + len(e.Label)
-		if start < 0 || end < start || end > len(m.Text) || m.Text[start:end] != e.Label {
-			continue
-		}
-		if endLine := lineIndexAt(end); endLine >= 0 {
-			entityEndsOnLine[endLine] = true
-			if end > lastEntityEndOnLine[endLine] {
-				lastEntityEndOnLine[endLine] = end
-			}
-		}
-	}
+	allLinksOnEndLine := map[int][]anchoredLink{}
+	allLinksOnStartLine := map[int][]anchoredLink{}
 
 	for _, e := range m.Entities {
 		if e.Label == "" || e.Label == e.URL {
 			continue
 		}
-		blockPrefix := ""
-		extra := ""
 		start := e.Offset
 		end := start + len(e.Label)
 		if start >= 0 && end >= start && end <= len(m.Text) && m.Text[start:end] == e.Label {
-			startLine := lineIndexAt(start)
-			endLine := lineIndexAt(end)
-			if startLine >= 0 && start >= lineStarts[startLine] && start <= lineEnds[startLine] {
-				sameLinePrefix := strings.TrimSpace(m.Text[lineStarts[startLine]:start])
-				if sameLinePrefix != "" && !hasResourceLink(sameLinePrefix) && !isPasscodeOnlyLine(sameLinePrefix) {
-					blockPrefix = sameLinePrefix
-				} else if sameLinePrefix == "" && startLine > 0 && !entityEndsOnLine[startLine-1] &&
-					!consumedPasscodeLines[startLine-1] && !isPasscodeOnlyLine(lines[startLine-1]) {
-					prev := strings.TrimSpace(lines[startLine-1])
-					if prev != "" && !hasResourceLink(prev) {
-						blockPrefix = prev
-					}
+			sl := lineIndexAt(start)
+			el := lineIndexAt(end)
+			if sl >= 0 && el >= 0 {
+				al := anchoredLink{start: start, end: end, isEntity: true, url: e.URL, label: e.Label, startLine: sl, endLine: el}
+				anchoredEntities = append(anchoredEntities, al)
+				entityEndsOnLine[el] = true
+				allLinksOnEndLine[el] = append(allLinksOnEndLine[el], al)
+				allLinksOnStartLine[sl] = append(allLinksOnStartLine[sl], al)
+				continue
+			}
+		}
+		unanchoredEntities = append(unanchoredEntities, e)
+	}
+
+	// Also register plain-text URL spans per line for unified same-line boundary slicing.
+	plainSpansByLine := make([][][]int, len(lines))
+	for i, line := range lines {
+		links := resourceLinks.FindAllStringIndex(line, -1)
+		for _, span := range links {
+			if span[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(line[span[0]-1])) {
+				continue
+			}
+			plainSpansByLine[i] = append(plainSpansByLine[i], span)
+			al := anchoredLink{
+				start: lineStarts[i] + span[0], end: lineStarts[i] + span[1],
+				isEntity: false, url: line[span[0]:span[1]], startLine: i, endLine: i,
+			}
+			allLinksOnEndLine[i] = append(allLinksOnEndLine[i], al)
+			allLinksOnStartLine[i] = append(allLinksOnStartLine[i], al)
+		}
+	}
+
+	for li := range allLinksOnEndLine {
+		slices.SortFunc(allLinksOnEndLine[li], func(a, b anchoredLink) int {
+			if a.start != b.start {
+				return a.start - b.start
+			}
+			return a.end - b.end
+		})
+	}
+	for li := range allLinksOnStartLine {
+		slices.SortFunc(allLinksOnStartLine[li], func(a, b anchoredLink) int {
+			if a.start != b.start {
+				return a.start - b.start
+			}
+			return a.end - b.end
+		})
+	}
+
+	// Track byte ranges of gaps consumed by anchored entities so subsequent plain URLs
+	// on the same line never re-consume an entity's passcode.
+	consumedEntityEndOffset := map[int]int{} // plainLinkAbsStart -> adjustedLabelStartAbsOffset
+
+	slices.SortStableFunc(anchoredEntities, func(a, b anchoredLink) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		return a.end - b.end
+	})
+
+	for _, ae := range anchoredEntities {
+		blockPrefix := ""
+		extra := ""
+
+		// Determine prefix exclusively from the previous link on startLine (or start of startLine).
+		prefixStart := lineStarts[ae.startLine]
+		for _, other := range allLinksOnEndLine[ae.startLine] {
+			if other.end <= ae.start && other.end > prefixStart {
+				prefixStart = other.end
+			}
+		}
+		if prefixStart < ae.start && prefixStart >= lineStarts[ae.startLine] && ae.start <= lineEnds[ae.startLine] {
+			rawPrefix := m.Text[prefixStart:ae.start]
+			// If a previous link on the same line ended right before this gap, strip any leading passcode belonging to it.
+			if prefixStart > lineStarts[ae.startLine] {
+				if _, rest, ok := splitLeadingPasscode(rawPrefix); ok {
+					rawPrefix = rest
 				}
 			}
-			if endLine >= 0 && end >= lineStarts[endLine] && end <= lineEnds[endLine] {
-				tail := m.Text[end:lineEnds[endLine]]
-				if !hasResourceLink(tail) {
-					extra = strings.TrimSpace(tail)
+			sameLinePrefix := strings.TrimSpace(rawPrefix)
+			if sameLinePrefix != "" && !hasResourceLink(sameLinePrefix) && !isPasscodeOnlyLine(sameLinePrefix) {
+				blockPrefix = CleanDisplayTitle(sameLinePrefix)
+			}
+		} else if prefixStart == lineStarts[ae.startLine] && ae.startLine > 0 && !entityEndsOnLine[ae.startLine-1] &&
+			!consumedPasscodeLines[ae.startLine-1] && !isPasscodeOnlyLine(lines[ae.startLine-1]) {
+			prev := strings.TrimSpace(lines[ae.startLine-1])
+			if prev != "" && !hasResourceLink(prev) {
+				blockPrefix = CleanDisplayTitle(prev)
+			}
+		}
+
+		// Determine exclusive trailing region [ae.end, nextLinkStartOrLineEnd) on ae.endLine.
+		nextStart := lineEnds[ae.endLine]
+		hasNextOnLine := false
+		var nextLink anchoredLink
+		for _, other := range allLinksOnStartLine[ae.endLine] {
+			if other.start >= ae.end && other.start < nextStart {
+				nextStart = other.start
+				hasNextOnLine = true
+				nextLink = other
+			}
+		}
+		if ae.end >= lineStarts[ae.endLine] && ae.end <= nextStart && nextStart <= lineEnds[ae.endLine] {
+			gap := m.Text[ae.end:nextStart]
+			if hasNextOnLine {
+				if is115Link(ae.url) {
+					if consumed, _, ok := splitLeadingPasscode(gap); ok {
+						extra = consumed
+						if !nextLink.isEntity {
+							// Mark passcode portion consumed so the following plain URL does not re-consume it.
+							consumedEntityEndOffset[nextLink.start] = ae.end + len(gap) - len(strings.TrimLeft(gap[strings.Index(gap, consumed)+len(consumed):], " )）]】"))
+						}
+					}
 				}
-				isLastOnLine := (end == lastEntityEndOnLine[endLine]) && !hasResourceLink(tail)
-				if isLastOnLine && is115Link(e.URL) && endLine+1 < len(lines) && !consumedPasscodeLines[endLine+1] &&
-					isPasscodeOnlyLine(lines[endLine+1]) {
-					extra = strings.TrimSpace(extra + " " + lines[endLine+1])
-					consumedPasscodeLines[endLine+1] = true
+			} else {
+				if !hasResourceLink(gap) {
+					extra = strings.TrimSpace(gap)
+				}
+				if is115Link(ae.url) && ae.endLine+1 < len(lines) && !consumedPasscodeLines[ae.endLine+1] &&
+					isPasscodeOnlyLine(lines[ae.endLine+1]) {
+					extra = strings.TrimSpace(extra + " " + lines[ae.endLine+1])
+					consumedPasscodeLines[ae.endLine+1] = true
 				}
 			}
 		}
-		add(blockPrefix, e.Label, e.URL, extra, e.Offset)
+		add(blockPrefix, ae.label, ae.url, extra, "", ae.start)
+	}
+
+	for _, e := range unanchoredEntities {
+		add("", e.Label, e.URL, "", "", e.Offset)
 	}
 
 	offset := 0
 	var ed2kGroup []parsedED2K
 	var ed2kHeading string
 	var ed2kOffset int
+	ed2kBlockActive := false
+	ed2kBlockHeading := ""
 	currentHeading := ""
+	pendingHeadingPasscode := ""
 
 	flushED2KGroup := func() {
 		if len(ed2kGroup) == 0 {
@@ -443,31 +546,25 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		found = append(found, located{merged, ed2kOffset})
 	}
 
+	resetED2KBlock := func() {
+		flushED2KGroup()
+		ed2kBlockActive = false
+		ed2kBlockHeading = ""
+	}
+
 	for i, line := range lines {
-		links := resourceLinks.FindAllStringIndex(line, -1)
-		if len(links) == 0 {
-			flushED2KGroup()
+		validSpans := plainSpansByLine[i]
+		if len(validSpans) == 0 {
+			resetED2KBlock()
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" || consumedPasscodeLines[i] || isPasscodeOnlyLine(trimmed) || entityEndsOnLine[i] {
 				currentHeading = ""
+				pendingHeadingPasscode = ""
 			} else {
-				currentHeading = trimmed
+				// Always strip passcodes from inheritable headings; keep any one-shot heading passcode separate.
+				pendingHeadingPasscode = extractPasscode(trimmed)
+				currentHeading = CleanDisplayTitle(trimmed)
 			}
-			offset += len(line) + 1
-			continue
-		}
-
-		// Filter out URL matches immediately preceded by identifier chars (e.g., fake115.com/s/...)
-		validSpans := make([][]int, 0, len(links))
-		for _, span := range links {
-			if span[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(line[span[0]-1])) {
-				continue
-			}
-			validSpans = append(validSpans, span)
-		}
-		if len(validSpans) == 0 {
-			flushED2KGroup()
-			currentHeading = ""
 			offset += len(line) + 1
 			continue
 		}
@@ -480,15 +577,23 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			}
 		}
 		if !lineHasOnlyED2K {
-			flushED2KGroup()
+			resetED2KBlock()
 		}
 
-		// Pre-split labels and extras across multiple links on the same line so passcodes
+		// Pre-split labels and extras across multiple plain links on the same line so passcodes
 		// between link j and link j+1 belong exclusively to link j and never leak into link j+1.
 		nLinks := len(validSpans)
 		linkLabels := make([]string, nLinks)
 		linkExtras := make([]string, nLinks)
-		linkLabels[0] = strings.TrimSpace(line[:validSpans[0][0]])
+
+		// If an anchored entity earlier on this line consumed a passcode before plain link 0,
+		// start plain link 0's label after that consumed passcode so the passcode is never re-read.
+		label0Start := 0
+		firstPlainAbsStart := lineStarts[i] + validSpans[0][0]
+		if adjAbs, ok := consumedEntityEndOffset[firstPlainAbsStart]; ok && adjAbs >= lineStarts[i] && adjAbs <= firstPlainAbsStart {
+			label0Start = adjAbs - lineStarts[i]
+		}
+		linkLabels[0] = strings.TrimSpace(line[label0Start:validSpans[0][0]])
 		for j := 0; j < nLinks-1; j++ {
 			rawLink := line[validSpans[j][0]:validSpans[j][1]]
 			gap := line[validSpans[j][1]:validSpans[j+1][0]]
@@ -501,7 +606,26 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			}
 			linkLabels[j+1] = strings.TrimSpace(gap)
 		}
-		linkExtras[nLinks-1] = strings.TrimSpace(line[validSpans[nLinks-1][1]:])
+		// Bound last plain link's trailing text by any anchored entity starting after it on the same line.
+		lastPlainAbsEnd := lineStarts[i] + validSpans[nLinks-1][1]
+		lastExtraEnd := len(line)
+		hasEntityAfterLast := false
+		for _, other := range allLinksOnStartLine[i] {
+			if other.isEntity && other.start >= lastPlainAbsEnd && other.start-lineStarts[i] < lastExtraEnd {
+				lastExtraEnd = other.start - lineStarts[i]
+				hasEntityAfterLast = true
+			}
+		}
+		lastGap := line[validSpans[nLinks-1][1]:lastExtraEnd]
+		if hasEntityAfterLast {
+			if is115Link(line[validSpans[nLinks-1][0]:validSpans[nLinks-1][1]]) {
+				if consumed, _, ok := splitLeadingPasscode(lastGap); ok {
+					linkExtras[nLinks-1] = consumed
+				}
+			}
+		} else {
+			linkExtras[nLinks-1] = strings.TrimSpace(lastGap)
+		}
 
 		lineHadInlineLabel := false
 		for j, span := range validSpans {
@@ -511,43 +635,63 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if inlineLabel != "" {
 				lineHadInlineLabel = true
 			}
-			label := inlineLabel
-			blockPrefix := ""
-			if label == "" {
-				if currentHeading != "" {
-					label = currentHeading
-					blockPrefix = currentHeading
-				}
-			} else if isED2K && currentHeading != "" && len(ed2kGroup) == 0 {
-				blockPrefix = currentHeading
-			}
 
 			extra := linkExtras[j]
-			if j == nLinks-1 && is115Link(rawLink) && i+1 < len(lines) && !consumedPasscodeLines[i+1] &&
+			if j == nLinks-1 && !hasEntityAfterLast && is115Link(rawLink) && i+1 < len(lines) && !consumedPasscodeLines[i+1] &&
 				isPasscodeOnlyLine(lines[i+1]) {
 				extra = strings.TrimSpace(extra + " " + lines[i+1])
 				consumedPasscodeLines[i+1] = true
 			}
 
 			if isED2K && lineHasOnlyED2K {
-				if j == 0 && inlineLabel != "" && len(ed2kGroup) > 0 {
+				// Save block-level ed2kBlockHeading BEFORE filtering the first ED2K link so
+				// subsequent bare ED2K lines always inherit the block heading even if link 1 is rejected.
+				if j == 0 && inlineLabel != "" {
 					flushED2KGroup()
+					ed2kBlockActive = true
+					ed2kBlockHeading = CleanDisplayTitle(inlineLabel)
+				} else if !ed2kBlockActive {
+					ed2kBlockActive = true
+					ed2kBlockHeading = CleanDisplayTitle(currentHeading)
 				}
-				if c, sz, hash, ok := buildCandidate(blockPrefix, label, rawLink, extra); ok {
+				pendingHeadingPasscode = ""
+				effLabel := inlineLabel
+				if effLabel == "" {
+					effLabel = ed2kBlockHeading
+				}
+				if c, sz, hash, ok := buildCandidate(ed2kBlockHeading, effLabel, rawLink, extra, ""); ok {
 					if len(ed2kGroup) == 0 {
-						ed2kHeading = label
+						ed2kHeading = ed2kBlockHeading
 						ed2kOffset = offset + span[0]
 					}
 					ed2kGroup = append(ed2kGroup, parsedED2K{candidate: c, sizeBytes: sz, hash: hash})
 				}
 				continue
 			}
-			add(blockPrefix, label, rawLink, extra, offset+span[0])
+
+			label := inlineLabel
+			blockPrefix := ""
+			explicitPass := ""
+			if label == "" {
+				if currentHeading != "" {
+					label = currentHeading
+					blockPrefix = currentHeading
+				}
+				if is115Link(rawLink) && pendingHeadingPasscode != "" {
+					// Consume heading passcode at most ONCE for the first bare 115 link.
+					explicitPass = pendingHeadingPasscode
+					pendingHeadingPasscode = ""
+				} else {
+					pendingHeadingPasscode = ""
+				}
+			} else {
+				pendingHeadingPasscode = ""
+			}
+			add(blockPrefix, label, rawLink, extra, explicitPass, offset+span[0])
 		}
-		// Keep currentHeading alive across consecutive bare links in the same block;
-		// clear it only when the line carried its own inline label.
 		if lineHadInlineLabel {
 			currentHeading = ""
+			pendingHeadingPasscode = ""
 		}
 		offset += len(line) + 1
 	}

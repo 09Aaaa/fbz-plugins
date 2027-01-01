@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -810,6 +811,92 @@ test("SDK createPluginServer aligns with Go sidecar: raw/prefixed HMAC, sync wit
     assert.equal(pureSecretDenied.status, 401);
   } finally {
     await sReqSig.close();
+  }
+
+  // 5. P2-⑤: headersDistinct distinguishes legitimate comma-containing secret from duplicate raw HTTP headers!
+  function sendRawHttp(port, headerLines, bodyBuffer) {
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(port, "127.0.0.1", () => {
+        const req = [
+          "POST /hook HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Content-Type: application/json",
+          `Content-Length: ${bodyBuffer.length}`,
+          "Connection: close",
+          ...headerLines,
+          "",
+          "",
+        ].join("\r\n");
+        sock.write(req);
+        sock.write(bodyBuffer);
+      });
+      const chunks = [];
+      sock.on("data", (c) => chunks.push(c));
+      sock.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        const statusLine = text.split("\r\n", 1)[0] || "";
+        const code = Number(statusLine.split(" ")[1]);
+        resolve(code);
+      });
+      sock.on("error", reject);
+    });
+  }
+
+  const commaSecret = "sec, ret";
+  const sComma = createPluginServer({
+    host: "127.0.0.1",
+    port: 0,
+    secret: commaSecret,
+    handlers: { "source.action": async () => ({ ok: true }) },
+  });
+  const addrComma = await sComma.listen();
+  try {
+    // Single header containing ", " passes
+    const singleCommaCode = await sendRawHttp(addrComma.port, [`X-FBZ-Plugin-Secret: ${commaSecret}`], bodyBuf);
+    assert.equal(singleCommaCode, 200);
+
+    // Duplicate headers ("sec" + "ret", which Node req.headers joins as "sec, ret") MUST be rejected 401!
+    const dupSecretCode = await sendRawHttp(
+      addrComma.port,
+      ["X-FBZ-Plugin-Secret: sec", "X-FBZ-Plugin-Secret: ret"],
+      bodyBuf,
+    );
+    assert.equal(dupSecretCode, 401);
+
+    // Duplicate X-FBZ-Plugin-Signature headers MUST be rejected 401!
+    const h = signHeaders(commaSecret, bodyBuf, { rawHex: true });
+    const dupSigLines = Object.entries(h)
+      .filter(([k]) => k.toLowerCase() !== "content-type")
+      .map(([k, v]) => `${k}: ${v}`);
+    dupSigLines.push(`X-FBZ-Plugin-Signature: ${h["X-FBZ-Plugin-Signature"]}`);
+    const dupSigCode = await sendRawHttp(addrComma.port, dupSigLines, bodyBuf);
+    assert.equal(dupSigCode, 401);
+  } finally {
+    await sComma.close();
+  }
+
+  // 6. P2-⑥: Strict allowUnauthenticated === true && requireSignature !== true when no secrets configured
+  for (const opts of [
+    { allowUnauthenticated: "false" },
+    { allowUnauthenticated: true, requireSignature: true },
+  ]) {
+    const sStrict = createPluginServer({
+      host: "127.0.0.1",
+      port: 0,
+      ...opts,
+      handlers: { "source.action": async () => ({ ok: true }) },
+    });
+    const addrStrict = await sStrict.listen();
+    try {
+      const res = await fetch(`http://127.0.0.1:${addrStrict.port}/hook`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: bodyBuf,
+      });
+      assert.equal(res.status, 401, `expected 401 for options ${JSON.stringify(opts)}`);
+    } finally {
+      await sStrict.close();
+    }
   }
 });
 

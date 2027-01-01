@@ -241,3 +241,62 @@ func TestParseMultiLineEntityBlockContextAndSameLinePasscodes(t *testing.T) {
 		t.Fatalf("passcode s1e2 polluted movie classification or title: %+v", moviePassRows)
 	}
 }
+
+func TestParseInlineED2KBlockHeadingAndSameLineEntities(t *testing.T) {
+	ed2kA := "ed2k://|file|Clip.Part1.1080p.mkv|1073741824|0123456789abcdef0123456789abcdef|/"
+	ed2kB := "ed2k://|file|Clip.Part2.1080p.mkv|1073741824|fedcba9876543210fedcba9876543210|/"
+	ed2kE1 := "ed2k://|file|Show.S01E01.1080p.mkv|1073741824|11111111111111111111111111111111|/"
+	ed2kE2 := "ed2k://|file|Show.S01E02.1080p.mkv|1073741824|22222222222222222222222222222222|/"
+
+	// 1. Inline [电影] heading on first ED2K rejects BOTH line 1 and bare line 2 in TV search.
+	inlineMovieED2K := Message{Text: "[电影] 某片名 " + ed2kA + "\n" + ed2kB + "\n"}
+	if rows := Parse(inlineMovieED2K, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true); len(rows) != 0 {
+		t.Fatalf("inline [电影] ED2K leaked bare line 2 into TV search: %+v", rows)
+	}
+
+	// 2. Inline conflicting TMDB on first ED2K rejects BOTH line 1 and bare line 2.
+	inlineConflictTMDB := Message{Text: "三体 TMDB:99999 " + ed2kA + "\n" + ed2kB + "\n"}
+	if rows := Parse(inlineConflictTMDB, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true); len(rows) != 0 {
+		t.Fatalf("inline conflicting TMDB ED2K leaked bare line 2: %+v", rows)
+	}
+
+	// 3. Valid TV inline heading on first ED2K is inherited by bare line 2 (both merged AND when line 1 filtered out).
+	inlineValidTV := Message{Text: "三体 S01 4K " + ed2kE1 + "\n" + ed2kE2 + "\n"}
+	mergedRows := Parse(inlineValidTV, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(mergedRows) != 1 || !strings.Contains(mergedRows[0].Title, "三体 S01 4K") || !strings.Contains(mergedRows[0].URL, "\n") {
+		t.Fatalf("inline valid TV ED2K did not merge with block heading: %+v", mergedRows)
+	}
+	ep2Only := Parse(inlineValidTV, resources.Query{Title: "三体", MediaType: "tv", Season: 1, Episodes: []int{2}}, true, true)
+	if len(ep2Only) != 1 || !strings.Contains(ep2Only[0].RawText, "三体 S01 4K") {
+		t.Fatalf("bare ED2K line 2 did not inherit inline block heading when line 1 was filtered out: %+v", ep2Only)
+	}
+
+	// 4. Two hidden TextURL entities on the same line: "资源A 资源B 提取码：bb22" -> A has NO password, B gets "bb22".
+	twoEntText := "三体 S01 资源A 三体 S02 资源B 提取码：bb22"
+	entALabel := "三体 S01 资源A"
+	entBLabel := "三体 S02 资源B"
+	entBOff := strings.Index(twoEntText, entBLabel)
+	twoEntMsg := Message{
+		Text: twoEntText,
+		Entities: []Entity{
+			{Label: entALabel, URL: "https://115.com/s/entA", Offset: 0},
+			{Label: entBLabel, URL: "https://115.com/s/entB", Offset: entBOff},
+		},
+	}
+	entRows := Parse(twoEntMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(entRows) != 2 || entRows[0].Password != "" || entRows[1].Password != "bb22" {
+		t.Fatalf("same-line hidden entities leaked passcode: %+v", entRows)
+	}
+
+	// 5. Heading line with passcode followed by 2 bare 115 links: link 2 MUST NOT inherit heading passcode.
+	headingPassMsg := Message{
+		Text: "三体 S02 4K 提取码：cc33\n" +
+			"https://115.com/s/barefirst\n" +
+			"https://115.com/s/baresecond\n",
+	}
+	hpRows := Parse(headingPassMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(hpRows) != 2 || hpRows[0].Title != "三体 S02 4K" || hpRows[1].Title != "三体 S02 4K" ||
+		hpRows[0].Password != "cc33" || hpRows[1].Password != "" {
+		t.Fatalf("second bare 115 link wrongly inherited heading passcode: %+v", hpRows)
+	}
+}

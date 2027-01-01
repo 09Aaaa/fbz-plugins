@@ -38,6 +38,43 @@ function singleHeaderInfo(headers, name) {
   return { value: "", present: false, valid: true };
 }
 
+/**
+ * Reads an HTTP request header using req.headersDistinct (or req.rawHeaders) first
+ * so duplicate custom headers are detected before Node's req.headers comma-joining,
+ * while preserving valid single header values that legitimately contain commas.
+ */
+function readRequestHeaderInfo(req, name, { allowEmpty = false } = {}) {
+  const target = name.toLowerCase();
+  if (req && req.headersDistinct && typeof req.headersDistinct === "object") {
+    for (const [key, vals] of Object.entries(req.headersDistinct)) {
+      if (key.toLowerCase() === target && Array.isArray(vals)) {
+        if (vals.length === 0) return { value: "", present: false, valid: true };
+        if (vals.length > 1) return { value: "", present: true, valid: false };
+        const trimmed = String(vals[0] ?? "").trim();
+        return { value: trimmed, present: true, valid: allowEmpty || trimmed.length > 0 };
+      }
+    }
+    return { value: "", present: false, valid: true };
+  }
+  if (req && Array.isArray(req.rawHeaders)) {
+    const found = [];
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      if (String(req.rawHeaders[i]).toLowerCase() === target) {
+        found.push(String(req.rawHeaders[i + 1]));
+      }
+    }
+    if (found.length === 0) return { value: "", present: false, valid: true };
+    if (found.length > 1) return { value: "", present: true, valid: false };
+    const trimmed = found[0].trim();
+    return { value: trimmed, present: true, valid: allowEmpty || trimmed.length > 0 };
+  }
+  const info = singleHeaderInfo(req?.headers, name);
+  if (allowEmpty && info.present && info.value === "") {
+    return { value: "", present: true, valid: true };
+  }
+  return info;
+}
+
 function getHeader(headers, name) {
   return singleHeaderInfo(headers, name).value;
 }
@@ -507,19 +544,28 @@ export function createPluginServer({
         throw err;
       }
 
-      const sigInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-signature");
-      const verInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-signature-version");
-      const tsInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-signature-timestamp");
-      const bodyShaInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-body-sha256");
-      const secretInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-secret");
+      const sigInfo = readRequestHeaderInfo(req, "x-fbz-plugin-signature");
+      const verInfo = readRequestHeaderInfo(req, "x-fbz-plugin-signature-version");
+      const tsInfo = readRequestHeaderInfo(req, "x-fbz-plugin-signature-timestamp");
+      const bodyShaInfo = readRequestHeaderInfo(req, "x-fbz-plugin-body-sha256");
+      const secretInfo = readRequestHeaderInfo(req, "x-fbz-plugin-secret");
+      const pluginIdInfo = readRequestHeaderInfo(req, "x-fbz-plugin-id");
+      const idemInfo = readRequestHeaderInfo(req, "x-fbz-plugin-idempotency-key", { allowEmpty: true });
 
       const hasSigHeader = sigInfo.present || verInfo.present || tsInfo.present || bodyShaInfo.present;
-      const sigHeadersWellFormed = sigInfo.valid && verInfo.valid && tsInfo.valid && bodyShaInfo.valid;
+      const sigHeadersWellFormed =
+        sigInfo.valid &&
+        verInfo.valid &&
+        tsInfo.valid &&
+        bodyShaInfo.valid &&
+        (!pluginIdInfo.present || pluginIdInfo.valid) &&
+        idemInfo.valid;
       const hasSecretHeader = secretInfo.present;
+      const allowNoAuth = allowUnauthenticated === true && requireSignature !== true;
 
       if (!resolvedSecret && !resolvedSignatureSecret) {
-        if (!allowUnauthenticated || hasSigHeader || hasSecretHeader) {
-          sendJson(res, 401, { ok: false, error: "unauthorized" });
+        if (!allowNoAuth || hasSigHeader || hasSecretHeader) {
+          sendJson(res, 401, { ok: false, error: requireSignature === true ? "invalid_signature" : "unauthorized" });
           return;
         }
       } else {
@@ -547,7 +593,7 @@ export function createPluginServer({
             return;
           }
         } else {
-          if (requireSignature || !resolvedSecret) {
+          if (requireSignature === true || !resolvedSecret) {
             sendJson(res, 401, { ok: false, error: "invalid_signature" });
             return;
           }
