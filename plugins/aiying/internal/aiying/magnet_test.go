@@ -1618,3 +1618,90 @@ func TestRound4StructuralInvariantsURLBoundariesPositiveButtonsAndED2KDecode(t *
 		t.Fatalf("expected sanitized ED2K Candidate.Title='Film.mkv', got %q", decRows[0].Title)
 	}
 }
+
+func TestRound5ColonlessPasscodeQueryPwdExactButtonTitleMagnetTrackerGlued115AndAICH(t *testing.T) {
+	// 1. P1-①: Out-of-URL Chinese passcode label WITHOUT colon ("片名：影片 https://example.test/x提取码 ab12")
+	//    terminates URL scan before "提取码" and removes "提取码 ab12" completely from Title and RawText.
+	noColonCard := Message{
+		Text:    "片名：影片 https://example.test/x提取码 ab12",
+		Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r5_nocolon"}},
+	}
+	ncRows := Parse(noColonCard, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(ncRows) != 1 || ncRows[0].Title != "影片" || ncRows[0].Password != "ab12" {
+		t.Fatalf("colon-less passcode after URL failed: %+v", ncRows)
+	}
+	for _, secret := range []string{"ab12", "提取码", "example.test", "https://"} {
+		if strings.Contains(ncRows[0].Title, secret) || strings.Contains(ncRows[0].RawText, secret) {
+			t.Fatalf("colon-less passcode leaked %q into Title=%q RawText=%q", secret, ncRows[0].Title, ncRows[0].RawText)
+		}
+	}
+
+	// 2. P1-②: English query parameter values containing pwd= / password= / receive_code=
+	//    (e.g. "https://example.test/x?note=pwd=ab12") MUST NEVER split mid-URL or bind ab12 to a 115 button!
+	for _, non115QueryURL := range []string{
+		"https://example.test/x?note=pwd=ab12",
+		"https://example.test/x?redirect=https://other.test/p?password=cd34",
+		"https://example.test/x?meta=receive_code=ef56",
+	} {
+		msg := Message{
+			Text:    "🎬 盗梦空间 (2010) TMDB:27205\n🔗 来源：" + non115QueryURL,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r5_no_pwd_split"}},
+		}
+		got := Parse(msg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(got) != 1 || got[0].Password != "" {
+			t.Fatalf("URL %q split at English pwd=/password=/receive_code= and leaked passcode onto 115 button: %+v", non115QueryURL, got)
+		}
+		for _, secret := range []string{"ab12", "cd34", "ef56", "pwd", "password", "receive_code"} {
+			if strings.Contains(got[0].Title, secret) || strings.Contains(got[0].RawText, secret) {
+				t.Fatalf("URL %q leaked %q into display fields: %+v", non115QueryURL, secret, got[0])
+			}
+		}
+	}
+
+	// 3. P1-③: Multi-work body ("流浪地球 TMDB:111" + "流浪地球2 TMDB:222") + ID-less button "流浪地球2 4K":
+	//    exact normalized work-title comparison REJECTS searching "流浪地球" and HITS searching "流浪地球2"!
+	wanderingMulti := Message{
+		Text: "1. 🎬 流浪地球 (2019) TMDB:111\n2. 🎬 流浪地球2 (2023) TMDB:222\n",
+		Buttons: []Button{
+			{Text: "流浪地球2 4K", URL: "https://115cdn.com/s/wandering_earth_2"},
+		},
+	}
+	if leak1 := Parse(wanderingMulti, resources.Query{Title: "流浪地球", MediaType: "movie", TMDBID: 111}, true, true); len(leak1) != 0 {
+		t.Fatalf("button '流浪地球2 4K' wrongly matched query Title='流浪地球' via substring: %+v", leak1)
+	}
+	hit2 := Parse(wanderingMulti, resources.Query{Title: "流浪地球2", MediaType: "movie", TMDBID: 222}, true, true)
+	if len(hit2) != 1 || hit2[0].URL != "https://115cdn.com/s/wandering_earth_2" {
+		t.Fatalf("button '流浪地球2 4K' failed to match exact query Title='流浪地球2': %+v", hit2)
+	}
+
+	// 4. P2-①: Magnet link with tr=https://... (or tr=http://...) tracker parameter BEFORE &xt=urn:btih:...
+	//    MUST NOT truncate at https:// and MUST preserve both tracker and trailing xt!
+	const magHash = "0123456789abcdef0123456789abcdef01234567"
+	magWithTracker := "magnet:?tr=https://tracker.test/announce&xt=urn:btih:" + magHash
+	magRows := Parse(Message{Text: "流浪地球 " + magWithTracker}, resources.Query{MediaType: "movie", TMDBID: 111}, true, true)
+	if len(magRows) != 1 || magRows[0].URL != magWithTracker || magRows[0].Fingerprint() != "magnet:"+magHash ||
+		!strings.Contains(magRows[0].URL, "tr=https://tracker.test/announce") {
+		t.Fatalf("magnet link with tr=https://... truncated: %+v", magRows)
+	}
+
+	// 5. P2-②: Adjacent glued 115 share links ("https://115cdn.com/s/aaahttps://115cdn.com/s/bbb")
+	//    split before the second protocol header so BOTH aaa and bbb are extracted intact!
+	glued115 := Parse(Message{Text: "https://115cdn.com/s/aaahttps://115cdn.com/s/bbb"}, resources.Query{MediaType: "movie", TMDBID: 111}, true, true)
+	if len(glued115) != 2 ||
+		glued115[0].URL != "https://115cdn.com/s/aaa" ||
+		glued115[1].URL != "https://115cdn.com/s/bbb" {
+		t.Fatalf("glued 115 links failed to split into [aaa, bbb]: %+v", glued115)
+	}
+
+	// 6. P2-③: Strict RFC 4648 Base32 validation for ED2K h= AICH hash (A-Z and 2-7 only; rejects 0/1/8/9).
+	const md4Hex = "0123456789abcdef0123456789abcdef"
+	badAICH := "ed2k://|file|Film.2024.mkv|1048576|" + md4Hex + "|h=00000000000000000000000000000000|/"
+	goodAICH := "ed2k://|file|Film.2024.mkv|1048576|" + md4Hex + "|h=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567|/"
+	if gotBad := Parse(Message{Text: badAICH}, resources.Query{MediaType: "movie", TMDBID: 111}, true, true); len(gotBad) != 0 {
+		t.Fatalf("invalid non-Base32 AICH h=0000... was not rejected: %+v", gotBad)
+	}
+	gotGood := Parse(Message{Text: goodAICH}, resources.Query{MediaType: "movie", TMDBID: 111}, true, true)
+	if len(gotGood) != 1 || !strings.HasSuffix(gotGood[0].URL, "|h=ABCDEFGHIJKLMNOPQRSTUVWXYZ234567|/") {
+		t.Fatalf("valid RFC 4648 Base32 AICH was not preserved: %+v", gotGood)
+	}
+}

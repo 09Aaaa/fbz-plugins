@@ -1947,4 +1947,69 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 	if punctUnlock["ok"] != true || punctUnlock["data"].(map[string]any)["accessCode"] != "ab12" {
 		t.Fatalf("expected unlock accessCode='ab12', got %+v", punctUnlock)
 	}
+
+	// 5. Round-5 P1-① + P1-② E2E through Engine + Service + search_cache:
+	//    (a) "片名：影片 https://example.test/x提取码 ab12" + generic button -> zero "ab12" in Title / items_json, unlockable as "ab12";
+	//    (b) "https://example.test/x?note=pwd=ab12" + single 115 button -> button does NOT bind "ab12" (accessCode == "").
+	r5NoColonMsg := aiying.Message{
+		ID:   302,
+		Text: "第 1 页\n片名：影片 https://example.test/x提取码 ab12",
+		Buttons: []aiying.Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r5_e2e_nocolon"},
+		},
+	}
+	r5NotePwdMsg := aiying.Message{
+		ID:   303,
+		Text: "第 1 页\n片名：影片 https://example.test/x?note=pwd=ab12",
+		Buttons: []aiying.Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r5_e2e_notepwd"},
+		},
+	}
+	var r5Page aiying.Message
+	r5DB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r5DB.Close() })
+	r5Svc := &Service{db: r5DB, now: func() time.Time { return now }}
+
+	// (a) Colon-less Chinese passcode label right after URL:
+	r5Page = r5NoColonMsg
+	r5EngA := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r5Page}}, nil
+	})
+	r5Svc.search, r5Svc.engine = r5EngA, r5EngA
+	resA := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 50001},
+	}, false, false)
+	rawA, _ := json.Marshal(resA)
+	keyA := buildSearchCacheKey("movie", 50001, "ayclub_bot", true, 3, 50, 0, nil, "")
+	scA, okA, _ := r5DB.GetSearchCache(ctx, keyA, now)
+	if !okA || strings.Contains(string(rawA), "ab12") || strings.Contains(scA.ItemsJSON, "ab12") ||
+		strings.Contains(string(rawA), "提取码") || strings.Contains(scA.ItemsJSON, "提取码") {
+		t.Fatalf("colon-less passcode leaked into response=%s or items_json=%s", rawA, scA.ItemsJSON)
+	}
+
+	// (b) English ?note=pwd=ab12 inside non-115 URL MUST NOT bind ab12 to 115 button:
+	r5Page = r5NotePwdMsg
+	r5EngB := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r5Page}}, nil
+	})
+	r5Svc.search, r5Svc.engine = r5EngB, r5EngB
+	resB := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 50002},
+	}, false, false)
+	slugB := resB["data"].(map[string]any)["items"].([]any)[0].(map[string]any)["slug"].(string)
+	unlockB := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slugB},
+	}, false, false)
+	if unlockB["ok"] != true || unlockB["data"].(map[string]any)["accessCode"] != "" {
+		t.Fatalf("non-115 ?note=pwd=ab12 wrongly bound to 115 button: %+v", unlockB)
+	}
 }

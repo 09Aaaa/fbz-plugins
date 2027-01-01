@@ -43,18 +43,22 @@ type Candidate struct {
 }
 
 var (
-	urlStartPattern         = regexp.MustCompile(`(?i)https?://|ed2k://|magnet:\?|tg://|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+`)
-	nextURLSchemeHead       = regexp.MustCompile(`(?i)^(?:https?://|ed2k://|magnet:\?|tg://)`)
-	sharePrefixPattern      = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+/?`)
-	shareResourcePattern    = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:[/?#].*)?$`)
-	ed2kFileStructPattern   = regexp.MustCompile(`(?i)^ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[0-9a-f]{32}\|(?:[^|/\s\r\n][^|\s\r\n]*\|)*/`)
-	ed2kResourcePattern     = regexp.MustCompile(`(?i)^ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[0-9a-f]{32}\|(?:[^|/\s\r\n][^|\s\r\n]*\|)*/$`)
-	passcodeOpenWrapChars   = `\[\(\{【「『（《"'“”‘’\x60`
-	passcodeCloseWrapChars  = `\]\)\}】」』）》"'“”‘’\x60`
-	outOfURLCNPassFieldHead = regexp.MustCompile(`(?i)^(?:[` + passcodeOpenWrapChars + `]\s*)*(?:提取码|访问码|密码)\s*(?:[:：=]|[` + passcodeOpenWrapChars + `])`)
-	outOfURLENPassFieldHead = regexp.MustCompile(`(?i)^(?:password|pwd|receive_code)\s*[:：=]`)
-	passcode                = regexp.MustCompile(`(?i)(?:(?:提取码|访问码|密码)\s*[:：=]?\s*|(?:password|pwd|receive_code)\s*[:：=]\s*|(?:^|[^a-z0-9])(?:password|pwd|receive_code)\s+)(?:[` + passcodeOpenWrapChars + `]\s*)*([a-z0-9_-]+)`)
-	passcodeEmptyStrip      = regexp.MustCompile(`(?i)[\s,，;；|/?&=-]*(?:提取码|访问码|密码|(?:^|[^a-z0-9])(?:password|pwd|receive_code))\s*[:：=](?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+)?`)
+	urlStartPattern          = regexp.MustCompile(`(?i)https?://|ed2k://|magnet:\?|tg://|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]`)
+	nextURLSchemeHead        = regexp.MustCompile(`(?i)^(?:https?://|ed2k://|magnet:\?|tg://)`)
+	magnetHTTPParamPrefixRe  = regexp.MustCompile(`(?i)[?&](?:tr(?:\.[0-9]+)?|as|xs|ws)=$`)
+	shareHostSlashSPattern   = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/`)
+	sharePrefixPattern       = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+/?`)
+	shareResourcePattern     = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:[/?#].*)?$`)
+	ed2kRawSpanPattern       = regexp.MustCompile(`(?i)^ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[0-9a-f]{32}\|(?:[^|/\s\r\n][^|\s\r\n]*\|)*/`)
+	ed2kFileStructPattern    = regexp.MustCompile(`(?i)^ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[0-9a-f]{32}(?:\|h=[a-z2-7]{32})?\|/`)
+	ed2kResourcePattern      = regexp.MustCompile(`(?i)^ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[0-9a-f]{32}(?:\|h=[a-z2-7]{32})?\|/$`)
+	ed2kAICHFieldPattern     = regexp.MustCompile(`(?i)^h=[a-z2-7]{32}$`)
+	passcodeOpenWrapChars    = `\[\(\{【「『（《"'“”‘’\x60`
+	passcodeCloseWrapChars   = `\]\)\}】」』）》"'“”‘’\x60`
+	outOfURLCNPassFieldHead  = regexp.MustCompile(`(?i)^(?:[` + passcodeOpenWrapChars + `]\s*)*(?:(?:提取码|访问码)(?:\s*[:：=]|\s+|[` + passcodeOpenWrapChars + `])|密码(?:\s*[:：=]|\s+))`)
+	passcode                 = regexp.MustCompile(`(?i)(?:(?:提取码|访问码|密码)\s*[:：=]?\s*|(?:password|pwd|receive_code)\s*[:：=]\s*|(?:^|[^a-z0-9])(?:password|pwd|receive_code)\s+)(?:[` + passcodeOpenWrapChars + `]\s*)*([a-z0-9_-]+)`)
+	passcodeEmptyStrip       = regexp.MustCompile(`(?i)[\s,，;；|/?&=-]*(?:提取码|访问码|密码|(?:^|[^a-z0-9])(?:password|pwd|receive_code))\s*(?:[:：=](?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+)?|(?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+))`)
+	bracketedYearToken       = regexp.MustCompile(`\(\s*(?:19|20)[0-9]{2}\s*\)|（\s*(?:19|20)[0-9]{2}\s*）|\[\s*(?:19|20)[0-9]{2}\s*\]|【\s*(?:19|20)[0-9]{2}\s*】`)
 	tmdbLabel               = regexp.MustCompile(`(?i)(?:tmdb(?:[\s_-]*id)?[\s_:：#=-]+|tmdb[\s_:：#=-]*|themoviedb\.org/(?:tv|movie)/)([0-9]+)`)
 	tmdbMovieURL            = regexp.MustCompile(`(?i)themoviedb\.org/movie/[0-9]+`)
 	tmdbTVURL               = regexp.MustCompile(`(?i)themoviedb\.org/tv/[0-9]+`)
@@ -319,11 +323,25 @@ func isFullWidthURLStopPunct(r rune) bool {
 	}
 }
 
+func isMagnetInternalHTTPParam(s string, start int, i int) bool {
+	if len(s)-start < 8 || !strings.EqualFold(s[start:start+8], "magnet:?") {
+		return false
+	}
+	lowerTail := strings.ToLower(s[i:])
+	if !strings.HasPrefix(lowerTail, "http://") && !strings.HasPrefix(lowerTail, "https://") {
+		return false
+	}
+	return magnetHTTPParamPrefixRe.MatchString(s[start:i])
+}
+
 func isAdjacentURLBoundaryAt(s string, start int, i int) bool {
 	if i <= start || i >= len(s) {
 		return false
 	}
 	if nextURLSchemeHead.MatchString(s[i:]) {
+		if isMagnetInternalHTTPParam(s, start, i) {
+			return false
+		}
 		return true
 	}
 	prevR, _ := utf8.DecodeLastRuneInString(s[:i])
@@ -333,38 +351,17 @@ func isAdjacentURLBoundaryAt(s string, start int, i int) bool {
 	return false
 }
 
+// isOutOfURLPasscodeFieldAt breaks URL scanning ONLY before Chinese out-of-URL passcode
+// labels (提取码 / 访问码 / 密码, with or without colons). It NEVER breaks on English query
+// parameter names (pwd= / password= / receive_code=), which belong to the URL query string itself.
 func isOutOfURLPasscodeFieldAt(s string, start int, i int) bool {
 	if i <= start || i >= len(s) {
 		return false
 	}
-	if outOfURLCNPassFieldHead.MatchString(s[i:]) {
-		return true
-	}
-	if loc := outOfURLENPassFieldHead.FindStringIndex(s[i:]); loc != nil && loc[0] == 0 {
-		prevB := s[i-1]
-		if prevB != '?' && prevB != '&' && !isASCIIAlphaNumByte(prevB) && prevB != '_' {
-			return true
-		}
-		// If ?pwd=[ ab12 ] contains whitespace immediately or inside an opening wrapper,
-		// it is not a valid URL query value; stop here so stripPasscodeSnippets removes the full wrapped passcode.
-		afterEq := s[i+loc[1]:]
-		if len(afterEq) > 0 {
-			r, sz := utf8.DecodeRuneInString(afterEq)
-			if unicode.IsSpace(r) {
-				return true
-			}
-			if _, isWrap := matchingPasscodeWrapperClose(r); isWrap && len(afterEq) > sz {
-				r2, _ := utf8.DecodeRuneInString(afterEq[sz:])
-				if unicode.IsSpace(r2) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return outOfURLCNPassFieldHead.MatchString(s[i:])
 }
 
-func hasMatchingCloseBeforeURLStop(s string, openPos int, openR, closeR rune) bool {
+func hasMatchingCloseBeforeURLStop(s string, urlStart int, openPos int, openR, closeR rune) bool {
 	_, firstSz := utf8.DecodeRuneInString(s[openPos:])
 	depth := 1
 	for j := openPos + firstSz; j < len(s); {
@@ -372,7 +369,7 @@ func hasMatchingCloseBeforeURLStop(s string, openPos int, openR, closeR rune) bo
 		if unicode.IsSpace(r) || isZeroWidthRune(r) || r == '<' || r == '>' || r == '"' || r == '\x60' {
 			return false
 		}
-		if isAdjacentURLBoundaryAt(s, openPos, j) || isOutOfURLPasscodeFieldAt(s, openPos, j) {
+		if isAdjacentURLBoundaryAt(s, urlStart, j) || isOutOfURLPasscodeFieldAt(s, urlStart, j) {
 			return false
 		}
 		if r == openR {
@@ -389,7 +386,9 @@ func hasMatchingCloseBeforeURLStop(s string, openPos int, openR, closeR rune) bo
 }
 
 func scanNonED2KURLEnd(s string, start int, initSkip int) int {
-	if loc := sharePrefixPattern.FindStringIndex(s[start:]); loc != nil && loc[0] == 0 {
+	if loc := shareHostSlashSPattern.FindStringIndex(s[start:]); loc != nil && loc[0] == 0 {
+		// Check adjacent protocol headers BEFORE consuming each share-code/query byte so
+		// glued 115 links like "https://115cdn.com/s/aaahttps://115cdn.com/s/bbb" split cleanly before "https://".
 		i := start + loc[1]
 		for i < len(s) {
 			if isAdjacentURLBoundaryAt(s, start, i) || isOutOfURLPasscodeFieldAt(s, start, i) {
@@ -427,7 +426,7 @@ func scanNonED2KURLEnd(s string, start int, initSkip int) int {
 		handledBracket := false
 		for pIdx, pair := range urlNestableBracketPairs {
 			if r == pair[0] {
-				if hasMatchingCloseBeforeURLStop(s, i, pair[0], pair[1]) {
+				if hasMatchingCloseBeforeURLStop(s, start, i, pair[0], pair[1]) {
 					depths[pIdx]++
 					i += sz
 					handledBracket = true
@@ -488,11 +487,20 @@ func findURLSpans(s string, resourceOnly bool) []urlSpan {
 		}
 
 		// ED2K protocol links use pipe-delimited structural grammar so filenames
-		// containing spaces or parentheses (e.g. "Film Name (2024).mkv") never truncate.
+		// containing spaces or parentheses (e.g. "Film Name (2024).mkv") never truncate,
+		// while resourceOnly enforces strict RFC 4648 Base32 validation on optional h= AICH tags.
 		if strings.HasPrefix(strings.ToLower(matchPrefix), "ed2k://") {
 			if eloc := ed2kFileStructPattern.FindStringIndex(s[start:]); eloc != nil && eloc[0] == 0 {
 				end := start + eloc[1]
 				spans = append(spans, urlSpan{start: start, end: end, url: s[start:end]})
+				pos = end
+				continue
+			}
+			if rawLoc := ed2kRawSpanPattern.FindStringIndex(s[start:]); rawLoc != nil && rawLoc[0] == 0 {
+				end := start + rawLoc[1]
+				if !resourceOnly {
+					spans = append(spans, urlSpan{start: start, end: end, url: s[start:end]})
+				}
 				pos = end
 				continue
 			}
@@ -1612,12 +1620,13 @@ func parseED2KLink(link string) (name string, size uint64, normalizedURL string,
 	}
 	normalizedName := strings.ReplaceAll(url.QueryEscape(parsedName), "+", "%20")
 	aich := ""
-	for _, extraField := range fields[5 : len(fields)-1] {
-		lowerExtra := strings.ToLower(extraField)
-		if strings.HasPrefix(lowerExtra, "h=") && len(extraField) == 34 {
-			aich = "|h=" + strings.ToUpper(extraField[2:])
-			break
+	if len(fields) == 7 {
+		if !ed2kAICHFieldPattern.MatchString(fields[5]) {
+			return "", 0, "", "", false
 		}
+		aich = "|h=" + strings.ToUpper(fields[5][2:])
+	} else if len(fields) != 6 {
+		return "", 0, "", "", false
 	}
 	md4 := strings.ToLower(fields[4])
 	return parsedName, parsedSize, fmt.Sprintf("ed2k://|file|%s|%d|%s%s|/", normalizedName, parsedSize, strings.ToUpper(fields[4]), aich), md4, true
@@ -2854,7 +2863,18 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				return false
 			}
 			if strings.TrimSpace(q.Title) != "" {
-				return matchesTitle(SanitizeDisplayText(btnText), resources.Query{Title: q.Title})
+				wantExact := normalizeTitleExact(q.Title)
+				if wantExact == "" {
+					return false
+				}
+				withYear, withoutYear := extractButtonWorkTitle(btnText)
+				if withYear != "" && normalizeTitleExact(withYear) == wantExact {
+					return true
+				}
+				if withoutYear != "" && normalizeTitleExact(withoutYear) == wantExact {
+					return true
+				}
+				return false
 			}
 			if q.TMDBID > 0 {
 				// Pure TMDB ID search (q.Title == "") over a multi-work / conflicting message:
@@ -3003,6 +3023,49 @@ func magnetHash(raw string) string {
 		identity = hash
 	}
 	return identity
+}
+
+func extractButtonWorkTitle(raw string) (string, string) {
+	raw = normalizeHorizontalSpace(raw)
+	cleaned := trimDecorativeEdges(SanitizeDisplayText(raw))
+	if cleaned == "" || isGenericAnchorText(cleaned) {
+		return "", ""
+	}
+	stripped := cleaned
+	stripped = movieBracketLabel.ReplaceAllString(stripped, " ")
+	stripped = tvBracketLabel.ReplaceAllString(stripped, " ")
+	stripped = movieFieldLabel.ReplaceAllString(stripped, " ")
+	stripped = tvFieldLabel.ReplaceAllString(stripped, " ")
+	stripped = tmdbLabel.ReplaceAllString(stripped, " ")
+	stripped = stripSharedSpecTokens(stripped, true, false)
+	stripped = genericButtonNoise.ReplaceAllString(stripped, " ")
+	for {
+		next := orphanEditionTokenCN.ReplaceAllString(stripped, " ")
+		if next == stripped {
+			break
+		}
+		stripped = next
+	}
+	withYear := trimDecorativeEdges(SanitizeDisplayText(stripped))
+	withoutYear := trimDecorativeEdges(SanitizeDisplayText(bracketedYearToken.ReplaceAllString(withYear, " ")))
+	return withYear, withoutYear
+}
+
+func normalizeTitleExact(s string) string {
+	mapped := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return unicode.ToLower(r)
+		}
+		return ' '
+	}, normalizeHorizontalSpace(s))
+	collapsed := strings.Join(strings.Fields(mapped), " ")
+	if collapsed == "" {
+		return ""
+	}
+	if hasHanRune(collapsed) {
+		return strings.ReplaceAll(collapsed, " ", "")
+	}
+	return collapsed
 }
 
 func firstMatch(p *regexp.Regexp, text string) string {
