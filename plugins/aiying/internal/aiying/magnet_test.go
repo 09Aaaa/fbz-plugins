@@ -1705,3 +1705,106 @@ func TestRound5ColonlessPasscodeQueryPwdExactButtonTitleMagnetTrackerGlued115And
 		t.Fatalf("valid RFC 4648 Base32 AICH was not preserved: %+v", gotGood)
 	}
 }
+
+func TestRound6InQueryPasscodeGateMoviePartSequelButtonsStrictASCIIBase32AndED2KPartHashes(t *testing.T) {
+	// 1. P1-①: Out-of-URL (!inQuery) bracket-glued Chinese passcode ("密码【　ab12　】") and comma-glued
+	//    passcode (",pwd=[ ab12 ]") terminate URL scan before the passcode and leave ZERO ab12 in Title/RawText!
+	for _, cardText := range []string{
+		"片名：影片 https://example.test/x密码【　ab12　】",
+		"片名：影片 https://example.test/x,pwd=[ ab12 ]",
+	} {
+		m := Message{
+			Text:    cardText,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r6_outofquery"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Title != "影片" || rows[0].Password != "ab12" {
+			t.Fatalf("card %q unexpected parse result: %+v", cardText, rows)
+		}
+		for _, secret := range []string{"ab12", "密码", "pwd", "example.test", "https://"} {
+			if strings.Contains(rows[0].Title, secret) || strings.Contains(rows[0].RawText, secret) {
+				t.Fatalf("card %q leaked %q into Title=%q RawText=%q", cardText, secret, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+
+	// 2. P1-②: Inside URL query string (inQuery after '?'), "https://example.test/x?note=提取码=ab12"
+	//    MUST NEVER split at 提取码= or bind ab12 to a single 115 button!
+	for _, queryURL := range []string{
+		"https://example.test/x?note=提取码=ab12",
+		"https://example.test/x?note=密码【ab12】",
+		"https://example.test/x?a=1,pwd=ab12",
+	} {
+		m := Message{
+			Text:    "🎬 盗梦空间 (2010) TMDB:27205\n🔗 来源：" + queryURL,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r6_inquery_115"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Password != "" {
+			t.Fatalf("in-query URL %q split and bound ab12 to 115 button: %+v", queryURL, rows)
+		}
+		for _, secret := range []string{"ab12", "提取码", "密码", "pwd"} {
+			if strings.Contains(rows[0].Title, secret) || strings.Contains(rows[0].RawText, secret) {
+				t.Fatalf("in-query URL %q leaked %q into Title=%q RawText=%q", queryURL, secret, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+
+	// 3. P1-③: Multi-work body ("Dune TMDB:111" + "Dune Part 2 TMDB:222") + ID-less button "Dune Part 2 4K":
+	//    "Part 2" MUST NOT be stripped as an episode sub-item — searching "Dune" rejects, searching "Dune Part 2" hits!
+	duneMulti := Message{
+		Text: "1. 🎬 Dune (2021) TMDB:111\n2. 🎬 Dune Part 2 (2024) TMDB:222\n",
+		Buttons: []Button{
+			{Text: "Dune Part 2 4K", URL: "https://115cdn.com/s/dune_part_2_btn"},
+		},
+	}
+	if dune1Leak := Parse(duneMulti, resources.Query{Title: "Dune", MediaType: "movie", TMDBID: 111}, true, true); len(dune1Leak) != 0 {
+		t.Fatalf("button 'Dune Part 2 4K' stripped 'Part 2' and wrongly matched 'Dune': %+v", dune1Leak)
+	}
+	dune2Hit := Parse(duneMulti, resources.Query{Title: "Dune Part 2", MediaType: "movie", TMDBID: 222}, true, true)
+	if len(dune2Hit) != 1 || dune2Hit[0].URL != "https://115cdn.com/s/dune_part_2_btn" {
+		t.Fatalf("button 'Dune Part 2 4K' failed to match 'Dune Part 2': %+v", dune2Hit)
+	}
+	// Also verify Chinese "第2部" / Roman numeral "II" sequel buttons stay distinct from part 1!
+	cnPartMulti := Message{
+		Text: "1. 🎬 沙丘 TMDB:111\n2. 🎬 沙丘 第2部 TMDB:222\n",
+		Buttons: []Button{
+			{Text: "沙丘 第2部 4K", URL: "https://115cdn.com/s/dune_cn_p2"},
+		},
+	}
+	if cnLeak := Parse(cnPartMulti, resources.Query{Title: "沙丘", MediaType: "movie", TMDBID: 111}, true, true); len(cnLeak) != 0 {
+		t.Fatalf("button '沙丘 第2部 4K' wrongly matched '沙丘': %+v", cnLeak)
+	}
+	if cnHit := Parse(cnPartMulti, resources.Query{Title: "沙丘 第2部", MediaType: "movie", TMDBID: 222}, true, true); len(cnHit) != 1 {
+		t.Fatalf("button '沙丘 第2部 4K' failed to match '沙丘 第2部': %+v", cnHit)
+	}
+
+	// 4. P2-①: Strict pure-ASCII Base32 validation rejects Unicode Kelvin sign 'K' (\u212A), long-s 'ſ' (\u017F), and 32 '0's!
+	const md4Hex = "0123456789abcdef0123456789abcdef"
+	kelvinAICH := "ed2k://|file|Dune.2024.mkv|1048576|" + md4Hex + "|h=\u212aBCDEFGHIJKLMNOPQRSTUVWXYZ234567|/"
+	longSAICH := "ed2k://|file|Dune.2024.mkv|1048576|" + md4Hex + "|h=\u017fBCDEFGHIJKLMNOPQRSTUVWXYZ234567|/"
+	zeroAICH := "ed2k://|file|Dune.2024.mkv|1048576|" + md4Hex + "|h=00000000000000000000000000000000|/"
+	for _, badED2K := range []string{kelvinAICH, longSAICH, zeroAICH} {
+		if got := Parse(Message{Text: badED2K}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true); len(got) != 0 {
+			t.Fatalf("invalid non-ASCII/non-Base32 ED2K AICH %q was not rejected: %+v", badED2K, got)
+		}
+	}
+
+	// 5. P2-②: ED2K links carrying both p=<32hex>:<32hex> part-hash lists and valid ASCII Base32 h=<32base32>
+	//    (in either p|h or h|p order, plus optional s= / sources,) parse and retain extensions intact!
+	const p1 = "11111111111111111111111111111111"
+	const p2 = "abcdef0123456789abcdef0123456789"
+	const validH = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	ed2kPH := "ed2k://|file|Dune Part 2 (2024).mkv|20971520|" + md4Hex + "|p=" + p1 + ":" + p2 + "|h=" + validH + "|/"
+	ed2kHP := "ed2k://|file|Dune Part 2 (2024).mkv|20971520|" + md4Hex + "|h=" + strings.ToLower(validH) + "|p=" + p1 + ":" + p2 + "|s=https://mirror.test/dune2.mkv|/"
+
+	phRows := Parse(Message{Text: ed2kPH}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(phRows) != 1 || phRows[0].Title != "Dune Part 2 (2024).mkv" ||
+		!strings.Contains(phRows[0].URL, "|p="+strings.ToUpper(p1)+":"+strings.ToUpper(p2)+"|h="+validH+"|/") {
+		t.Fatalf("ED2K with p= + h= failed to parse or lost extensions: %+v", phRows)
+	}
+	hpRows := Parse(Message{Text: ed2kHP}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(hpRows) != 1 || !strings.Contains(hpRows[0].URL, "|h="+validH+"|p="+strings.ToUpper(p1)+":"+strings.ToUpper(p2)+"|s=https://mirror.test/dune2.mkv|/") {
+		t.Fatalf("ED2K with h= + p= + s= failed to parse or lost extensions: %+v", hpRows)
+	}
+}

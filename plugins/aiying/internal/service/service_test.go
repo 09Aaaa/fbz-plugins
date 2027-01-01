@@ -2012,4 +2012,64 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 	if unlockB["ok"] != true || unlockB["data"].(map[string]any)["accessCode"] != "" {
 		t.Fatalf("non-115 ?note=pwd=ab12 wrongly bound to 115 button: %+v", unlockB)
 	}
+
+	// 6. Round-6 P1-① + P1-② E2E through Engine + Service + search_cache:
+	//    - "片名：影片 https://example.test/x密码【　ab12　】" + generic button -> zero "ab12" in Title / items_json;
+	//    - "片名：影片 https://example.test/x,pwd=[ ab12 ]" + generic button -> zero "ab12" in Title / items_json;
+	//    - "片名：影片 https://example.test/x?note=提取码=ab12" + single 115 button -> button accessCode == ""!
+	for idx, outOfQueryText := range []string{
+		"第 1 页\n片名：影片 https://example.test/x密码【　ab12　】",
+		"第 1 页\n片名：影片 https://example.test/x,pwd=[ ab12 ]",
+	} {
+		msg := aiying.Message{
+			ID:      int32(310 + idx),
+			Text:    outOfQueryText,
+			Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: fmt.Sprintf("https://115cdn.com/s/r6_out_%d", idx)}},
+		}
+		eng := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+			return &e2eConv{pages: []aiying.Message{msg}}, nil
+		})
+		r5Svc.search, r5Svc.engine = eng, eng
+		tmdbID := 60001 + idx
+		resOut := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"mediaType": "movie", "tmdbId": tmdbID},
+		}, false, false)
+		rawOut, _ := json.Marshal(resOut)
+		keyOut := buildSearchCacheKey("movie", tmdbID, "ayclub_bot", true, 3, 50, 0, nil, "")
+		scOut, okOut, _ := r5DB.GetSearchCache(ctx, keyOut, now)
+		if !okOut {
+			t.Fatalf("expected search_cache entry for %q", outOfQueryText)
+		}
+		for _, secret := range []string{"ab12", "密码", "pwd", "example.test", "https://"} {
+			if strings.Contains(string(rawOut), secret) || strings.Contains(scOut.ItemsJSON, secret) {
+				t.Fatalf("text %q leaked %q into response=%s or items_json=%s", outOfQueryText, secret, rawOut, scOut.ItemsJSON)
+			}
+		}
+	}
+
+	inQueryCNMsg := aiying.Message{
+		ID:      320,
+		Text:    "第 1 页\n片名：影片 https://example.test/x?note=提取码=ab12",
+		Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r6_inquery_cn"}},
+	}
+	engInQuery := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{inQueryCNMsg}}, nil
+	})
+	r5Svc.search, r5Svc.engine = engInQuery, engInQuery
+	resInQ := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 60010},
+	}, false, false)
+	slugInQ := resInQ["data"].(map[string]any)["items"].([]any)[0].(map[string]any)["slug"].(string)
+	unlockInQ := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slugInQ},
+	}, false, false)
+	if unlockInQ["ok"] != true || unlockInQ["data"].(map[string]any)["accessCode"] != "" {
+		t.Fatalf("in-query ?note=提取码=ab12 wrongly bound to 115 button: %+v", unlockInQ)
+	}
 }
