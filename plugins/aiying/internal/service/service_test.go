@@ -1891,4 +1891,60 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 	if uItem["score"] != float64(1025) {
 		t.Fatalf("expected score 1025 (1000 + 1080P:20 + 中字:5, no 4K), got %v (item=%+v)", uItem["score"], uItem)
 	}
+
+	// 4. Round-4 P1-② E2E through Engine + Service + search_cache:
+	//    "片名：影片 https://example.test/x，提取码：【　ab12　】" + generic button preserves title "影片",
+	//    unlocks passcode "ab12", and leaks ZERO "ab12" into Title, response JSON, or search_cache.items_json!
+	punctMsg := aiying.Message{
+		ID:   301,
+		Text: "第 1 页\n片名：影片 https://example.test/x，提取码：【　ab12　】",
+		Buttons: []aiying.Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r4_punct_115"},
+		},
+	}
+	punctDB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = punctDB.Close() })
+	punctEngine := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{punctMsg}}, nil
+	})
+	punctSvc := &Service{
+		db:     punctDB,
+		search: punctEngine,
+		engine: punctEngine,
+		now:    func() time.Time { return now },
+	}
+	punctRes := invokeJSON(t, punctSvc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+	}, false, false)
+	if punctRes["ok"] != true || punctRes["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("punct search failed: %+v", punctRes)
+	}
+	punctItem := punctRes["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	if punctItem["title"] != "影片" {
+		t.Fatalf("expected title='影片', got %q (full=%+v)", punctItem["title"], punctItem)
+	}
+	punctRespRaw, _ := json.Marshal(punctRes)
+	punctKey := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, "")
+	punctSC, punctFound, punctErr := punctDB.GetSearchCache(ctx, punctKey, now)
+	if punctErr != nil || !punctFound {
+		t.Fatalf("expected search_cache row: found=%v err=%v", punctFound, punctErr)
+	}
+	for _, secret := range []string{"ab12", "提取码", "example.test", "https://", "\u3000"} {
+		if strings.Contains(string(punctRespRaw), secret) || strings.Contains(punctSC.ItemsJSON, secret) {
+			t.Fatalf("punct URL/passcode leaked %q into response=%s or items_json=%s", secret, punctRespRaw, punctSC.ItemsJSON)
+		}
+	}
+	punctUnlock := invokeJSON(t, punctSvc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": punctItem["slug"].(string)},
+	}, false, false)
+	if punctUnlock["ok"] != true || punctUnlock["data"].(map[string]any)["accessCode"] != "ab12" {
+		t.Fatalf("expected unlock accessCode='ab12', got %+v", punctUnlock)
+	}
 }

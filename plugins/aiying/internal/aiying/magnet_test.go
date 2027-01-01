@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"dev.09a.aiying/internal/resources"
+	tg "github.com/amarnathcjd/gogram/telegram"
 )
 
 func TestParseMagnetFingerprintAndOrder(t *testing.T) {
@@ -1224,8 +1225,15 @@ func TestMultiWorkPureSpecButtonsDroppedAndBareTMDBURLInlineValidation(t *testin
 	if got := Parse(bareTVInMovie, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
 		t.Fatalf("bare themoviedb.org/tv/<id> leaked into movie query: %+v", got)
 	}
-	// 3. Same-line multi-work with distinct TMDB URLs ("TMDB/111 linkA TMDB/222 linkB"):
-	//    each link uses ONLY its own exclusive segments without polluting the neighbor link!
+	// 3a. Two plain links on the same line after bare conflicting TMDB URL: BOTH rejected!
+	bareTwoLinks := Message{
+		Text: "https://www.themoviedb.org/movie/99999 https://115cdn.com/s/swaaa111 https://115cdn.com/s/swbbb222",
+	}
+	if got := Parse(bareTwoLinks, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("second plain link on bare conflicting TMDB URL line leaked: %+v", got)
+	}
+	// 3b. Same-line multi-work with distinct TMDB URLs ("TMDB/111 linkA TMDB/222 linkB"):
+	//     activeLineValidation resets on the new TMDB ID so neither work pollutes the other!
 	sameLineTwoTMDBs := Message{
 		Text: "https://www.themoviedb.org/movie/111 https://115cdn.com/s/swaaa111 https://www.themoviedb.org/movie/222 https://115cdn.com/s/swbbb222",
 	}
@@ -1455,5 +1463,158 @@ func TestUnicodeSpacePasscodesBalancedURLsFrameRateButtonsAndSameLineTMDBIsolati
 	fnRows := Parse(fieldScopedCard, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
 	if len(fnRows) != 1 || !strings.EqualFold(fnRows[0].Quality, "1080P") {
 		t.Fatalf("expected Quality=1080P when card title ends with 无4K and next line has 1080P 中字, got %+v", fnRows)
+	}
+}
+
+func TestRound4StructuralInvariantsURLBoundariesPositiveButtonsAndED2KDecode(t *testing.T) {
+	// 1. P1-①: Two bare links per TMDB group on the same line inherit activeLineValidation until a new TMDB work resets it.
+	twoGroupsFourLinks := Message{
+		Text: "https://www.themoviedb.org/movie/111 https://115cdn.com/s/g1a https://115cdn.com/s/g1b " +
+			"https://www.themoviedb.org/movie/222 https://115cdn.com/s/g2a https://115cdn.com/s/g2b",
+	}
+	g1Rows := Parse(twoGroupsFourLinks, resources.Query{MediaType: "movie", TMDBID: 111}, true, true)
+	g2Rows := Parse(twoGroupsFourLinks, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(g1Rows) != 2 || g1Rows[0].URL != "https://115cdn.com/s/g1a" || g1Rows[1].URL != "https://115cdn.com/s/g1b" {
+		t.Fatalf("expected [g1a, g1b] for movie/111, got %+v", g1Rows)
+	}
+	if len(g2Rows) != 2 || g2Rows[0].URL != "https://115cdn.com/s/g2a" || g2Rows[1].URL != "https://115cdn.com/s/g2b" {
+		t.Fatalf("expected [g2a, g2b] for movie/222, got %+v", g2Rows)
+	}
+	if other := Parse(twoGroupsFourLinks, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(other) != 0 {
+		t.Fatalf("expected 0 items for movie/27205, got %+v", other)
+	}
+
+	// 2. P1-②: URL scanner stops at unbalanced full-width punctuation, chain-external passcode labels, and adjacent URLs.
+	for _, cardText := range []string{
+		"片名：影片 https://example.test/x，提取码：【　ab12　】",
+		"片名：影片 https://example.test/x提取码：【　ab12　】",
+		"https://example.test/x，片名：影片，提取码：【　ab12　】",
+	} {
+		m := Message{
+			Text:    cardText,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/url_punct_btn"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Title != "影片" || rows[0].Password != "ab12" {
+			t.Fatalf("card %q unexpected parse result: %+v", cardText, rows)
+		}
+		for _, bad := range []string{"ab12", "提取码", "https://", "example.test"} {
+			if strings.Contains(rows[0].Title, bad) || strings.Contains(rows[0].RawText, bad) {
+				t.Fatalf("card %q leaked %q into Title=%q RawText=%q", cardText, bad, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+
+	for _, gluedLinks := range []string{
+		"影片 https://example.test/x，https://115cdn.com/s/swaaa111",
+		"影片 https://example.test/x,https://115cdn.com/s/swaaa111",
+		"影片 https://example.test/xhttps://115cdn.com/s/swaaa111",
+	} {
+		rows := Parse(Message{Text: gluedLinks}, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].URL != "https://115cdn.com/s/swaaa111" || rows[0].Title != "影片" {
+			t.Fatalf("glued URL line %q failed to extract 115 link cleanly: %+v", gluedLinks, rows)
+		}
+	}
+
+	// 3. P1-③: Multi-work messages require positive work attribution on buttons!
+	multiBody := "1. 📺 目标剧 S01 TMDB:12345\n2. 📺 其他剧 S01 TMDB:99999\n"
+	ambigMultiMsg := Message{
+		Text: multiBody,
+		Buttons: []Button{
+			{Text: "4K 60帧版", URL: "https://115cdn.com/s/btn_60fps_ed"},
+			{Text: "备用高速线路", URL: "https://115cdn.com/s/btn_fast_route"},
+			{Text: "线路二", URL: "https://115cdn.com/s/btn_route2"},
+			{Text: "备用盘", URL: "https://115cdn.com/s/btn_backup"},
+			{Text: "其他剧 S01 4K", URL: "https://115cdn.com/s/btn_other_title"},
+		},
+	}
+	if got := Parse(ambigMultiMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(got) != 0 {
+		t.Fatalf("multi-work buttons without positive TMDB:12345 attribution leaked in pure ID query: %+v", got)
+	}
+
+	// Button carrying explicit matching TMDB:12345 (with no conflicting TMDB/mediaType) IS allowed in pure ID query.
+	posIDMultiMsg := Message{
+		Text: multiBody,
+		Buttons: []Button{
+			{Text: "4K 60帧版", URL: "https://115cdn.com/s/btn_drop1"},
+			{Text: "备用高速线路", URL: "https://115cdn.com/s/btn_drop2"},
+			{Text: "目标剧 TMDB:12345 4K", URL: "https://115cdn.com/s/btn_keep_id"},
+			{Text: "其他剧 TMDB:99999 4K", URL: "https://115cdn.com/s/btn_drop_other_id"},
+		},
+	}
+	gotPosID := Parse(posIDMultiMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(gotPosID) != 1 || gotPosID[0].URL != "https://115cdn.com/s/btn_keep_id" {
+		t.Fatalf("expected only positively attributed TMDB:12345 button in pure ID query, got %+v", gotPosID)
+	}
+
+	// Button carrying matching q.Title (with no conflicting TMDB/mediaType) IS allowed when q.Title != "".
+	posTitleMultiMsg := Message{
+		Text: multiBody,
+		Buttons: []Button{
+			{Text: "4K 60帧版", URL: "https://115cdn.com/s/btn_drop_spec"},
+			{Text: "备用高速线路", URL: "https://115cdn.com/s/btn_drop_route"},
+			{Text: "目标剧 S01 4K 60帧版", URL: "https://115cdn.com/s/btn_keep_title"},
+			{Text: "其他剧 S01 1080P", URL: "https://115cdn.com/s/btn_drop_other"},
+		},
+	}
+	gotPosTitle := Parse(posTitleMultiMsg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(gotPosTitle) != 1 || gotPosTitle[0].URL != "https://115cdn.com/s/btn_keep_title" {
+		t.Fatalf("expected only positively title-matched button when q.Title is set, got %+v", gotPosTitle)
+	}
+
+	// 4. P2-①: ED2K structural grammar extracts filenames with spaces & parentheses in both parse.go and gogram.go!
+	const ed2kHex = "0123456789abcdef0123456789abcdef"
+	const ed2kHex2 = "fedcba9876543210fedcba9876543210"
+	ed2kWithSpaces := "ed2k://|file|Film Name (2024).mkv|1048576|" + ed2kHex + "|/"
+	ed2kWithSpaces2 := "ed2k://|file|Sequel Name (2025).mkv|2097152|" + ed2kHex2 + "|/"
+	spaceED2KRows := Parse(Message{Text: "🎬 电影资源\n" + ed2kWithSpaces}, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(spaceED2KRows) != 1 || spaceED2KRows[0].Kind != "ed2k" || spaceED2KRows[0].Title != "Film Name (2024).mkv" {
+		t.Fatalf("ED2K link with spaces in filename failed to parse: %+v", spaceED2KRows)
+	}
+	sameLineSpaceED2K := Parse(Message{
+		Text: "https://www.themoviedb.org/movie/111 " + ed2kWithSpaces + " https://www.themoviedb.org/movie/222 " + ed2kWithSpaces2,
+	}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(sameLineSpaceED2K) != 1 || sameLineSpaceED2K[0].Title != "Sequel Name (2025).mkv" {
+		t.Fatalf("same-line two ED2K links with spaces failed to split cleanly: %+v", sameLineSpaceED2K)
+	}
+	// Verify gogram.go snapshotMessage / findReply also accepts ED2K URLs with spaces in KeyboardButtonURL and MessageEntityTextURL!
+	const botID int64 = 999
+	tgMsg := &tg.MessageObj{
+		ID:      105,
+		Message: "点击下载",
+		PeerID:  &tg.PeerUser{UserID: botID},
+		FromID:  &tg.PeerUser{UserID: botID},
+		Entities: []tg.MessageEntity{
+			&tg.MessageEntityTextURL{Offset: 0, Length: 4, URL: ed2kWithSpaces},
+		},
+		ReplyMarkup: &tg.ReplyInlineMarkup{
+			Rows: []*tg.KeyboardButtonRow{{Buttons: []tg.KeyboardButton{
+				&tg.KeyboardButtonURL{Text: "电驴直链", URL: ed2kWithSpaces},
+			}}},
+		},
+	}
+	snap, ok := findReply([]tg.Message{tgMsg}, botID, 100, nil)
+	if !ok || len(snap.Entities) != 1 || snap.Entities[0].URL != ed2kWithSpaces ||
+		len(snap.Buttons) != 1 || snap.Buttons[0].URL != ed2kWithSpaces {
+		t.Fatalf("gogram snapshotMessage dropped ED2K URL with spaces: ok=%v snap=%+v", ok, snap)
+	}
+
+	// 5. P2-②: Single ED2K with percent-encoded passcode in filename ("Film.pwd=[%20ab12%20].mkv")
+	//    and magnet with encoded passcode in dn= MUST have Candidate.Title and Candidate.RawText sanitized in aiying.Parse!
+	ed2kEncodedPwd := "ed2k://|file|Film.pwd=[%20ab12%20].mkv|1024|" + ed2kHex + "|/"
+	magEncodedPwd := "magnet:?dn=Film.pwd%3D%5B%20cd34%20%5D.2160p&xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+	decRows := Parse(Message{Text: ed2kEncodedPwd + "\n" + magEncodedPwd}, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(decRows) != 2 {
+		t.Fatalf("expected 2 candidates (ed2k + magnet), got %+v", decRows)
+	}
+	for _, r := range decRows {
+		for _, secret := range []string{"ab12", "cd34", "pwd"} {
+			if strings.Contains(strings.ToLower(r.Title), secret) || strings.Contains(strings.ToLower(r.RawText), secret) {
+				t.Fatalf("aiying.Parse returned unsanitized decoded secret %q in Candidate: %+v", secret, r)
+			}
+		}
+	}
+	if decRows[0].Title != "Film.mkv" {
+		t.Fatalf("expected sanitized ED2K Candidate.Title='Film.mkv', got %q", decRows[0].Title)
 	}
 }
