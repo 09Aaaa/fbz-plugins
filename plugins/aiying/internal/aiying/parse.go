@@ -60,6 +60,9 @@ var (
 	inQueryCNPassHead        = regexp.MustCompile(`^(?:[` + passcodeOpenWrapChars + `]\s*)*(?:提取码|访问码|密码)(?:\s*[:：]|\s+|[` + passcodeOpenWrapChars + `]|=(?:\s|[` + passcodeOpenWrapChars + `]))`)
 	inQueryCommaPassHead     = regexp.MustCompile(`(?i)^,\s*(?:[` + passcodeOpenWrapChars + `]\s*)*(?:pwd|password|receive_code|提取码|访问码|密码)(?:\s*[:：]|\s+|[` + passcodeOpenWrapChars + `]|\s*=(?:\s|[` + passcodeOpenWrapChars + `]))`)
 	passcode                 = regexp.MustCompile(`(?i)(?:(?:提取码|访问码|密码)\s*[:：=]?\s*(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:password|pwd|receive_code)\s*[:：=]\s*(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:^|[^a-z0-9])(?:password|pwd|receive_code)(?:\s+(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:[` + passcodeOpenWrapChars + `]\s*)+))([a-z0-9_-]+)`)
+	passcodeKeywordRe        = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|password|pwd|receive_code)`)
+	negatedPasscodePrefixRe  = regexp.MustCompile(`(?:无需|不需要|不需|没有|无|免)\s*$`)
+	knownURLSchemePrefixRe   = regexp.MustCompile(`(?i)(?:https?://|ed2k://|magnet:\?|tg://|ftp://|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-])`)
 	passcodeEmptyStrip       = regexp.MustCompile(`(?i)[\s,，;；|/?&=-]*(?:提取码|访问码|密码|(?:^|[^a-z0-9])(?:password|pwd|receive_code))\s*(?:[:：=](?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+)?|(?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+))`)
 	bracketedYearToken       = regexp.MustCompile(`\(\s*(?:19|20)[0-9]{2}\s*\)|（\s*(?:19|20)[0-9]{2}\s*）|\[\s*(?:19|20)[0-9]{2}\s*\]|【\s*(?:19|20)[0-9]{2}\s*】`)
 	tmdbLabel               = regexp.MustCompile(`(?i)(?:tmdb(?:[\s_-]*id)?[\s_:：#=-]+|tmdb[\s_:：#=-]*|themoviedb\.org/(?:tv|movie)/)([0-9]+)`)
@@ -728,21 +731,88 @@ func expandPasscodeMatchBounds(s string, loc []int, eatLeadingSeparators bool) (
 	return start, end
 }
 
+// isRejectedPasscodeMatch protects URL protocol headers (http://, https://, tg://,
+// ed2k://, ftp://, magnet:?, bare 115 share hosts) and negated passcode phrases
+// (无需密码 / 免提取码 / 无密码) from ever being mistaken for or consumed as passcodes.
+func isRejectedPasscodeMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
+	if len(loc) < 4 || loc[0] < 0 || loc[2] < 0 || loc[3] <= loc[2] || loc[3] > len(s) {
+		return true
+	}
+	matchStart, matchEnd := loc[0], loc[1]
+	codeStart, codeEnd := loc[2], loc[3]
+	code := s[codeStart:codeEnd]
+
+	if matchStart == offset && offset > 0 && isASCIIAlphaNumByte(s[matchStart]) && isASCIIAlphaNumByte(s[matchStart-1]) &&
+		!strings.ContainsAny(s[matchStart:codeStart], ":：=") {
+		return true
+	}
+
+	if strings.HasPrefix(s[codeEnd:], "://") {
+		return true
+	}
+	if strings.EqualFold(code, "magnet") && strings.HasPrefix(s[codeEnd:], ":?") {
+		return true
+	}
+	if shareHostSlashSPattern.MatchString(s[codeStart:]) {
+		return true
+	}
+
+	lo := min(matchStart, rawStart)
+	hi := max(matchEnd, rawEnd)
+	for _, sp := range schemeSpans {
+		if sp[1] > lo && sp[0] < hi {
+			return true
+		}
+	}
+
+	if kwRel := passcodeKeywordRe.FindStringIndex(s[matchStart:codeStart]); kwRel != nil {
+		kwPos := matchStart + kwRel[0]
+		if negatedPasscodePrefixRe.MatchString(s[:kwPos]) {
+			afterCode := strings.TrimLeftFunc(s[codeStart:], func(r rune) bool {
+				return unicode.IsSpace(r) || strings.ContainsRune("([{\"'`【「『（《“‘", r)
+			})
+			if knownURLSchemePrefixRe.MatchString(afterCode) || !strings.ContainsAny(s[kwPos:codeStart], ":：=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func advancePasscodeOffsetOneRune(s string, pos int) int {
+	if pos >= len(s) {
+		return len(s)
+	}
+	_, rw := utf8.DecodeRuneInString(s[pos:])
+	if rw <= 0 {
+		rw = 1
+	}
+	return pos + rw
+}
+
 // stripDisplayPasscodesPreURL runs ONLY during display/cache sanitization (never prior
 // to URL/passcode extraction). It strips passcode snippets before stripAllURLs so
 // unencoded spaces/brackets inside URL query strings (such as "?note=pwd=[ ab12 ]" or
-// "?note=提取码=[ ab12 ]") never leave trailing code tokens or broken URL fragments behind.
+// "?note=提取码=[ ab12 ]") never leave trailing code tokens or broken URL fragments behind,
+// while protecting real URL protocol prefixes (such as "无需密码 https://..." or "密码：https://...").
 func stripDisplayPasscodesPreURL(s string) string {
 	s = normalizeHorizontalSpace(s)
 	if s == "" {
 		return ""
 	}
-	for {
-		loc := passcode.FindStringSubmatchIndex(s)
-		if loc == nil {
+	offset := 0
+	for offset < len(s) {
+		rel := passcode.FindStringSubmatchIndex(s[offset:])
+		if rel == nil {
 			break
 		}
-		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc, false)
+		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
+		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc[:], false)
+		schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
+		if isRejectedPasscodeMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
+			offset = advancePasscodeOffsetOneRune(s, loc[0])
+			continue
+		}
 		codeStart := loc[2]
 		if codeStart > len(s) {
 			codeStart = rawEnd
@@ -775,13 +845,21 @@ func stripDisplayPasscodesPreURL(s string) string {
 				}
 			}
 			s = s[:start] + s[end:]
+			offset = start
 			continue
 		}
-		start, end := expandPasscodeMatchBounds(s, loc, true)
+		start, end := expandPasscodeMatchBounds(s, loc[:], true)
+		if isRejectedPasscodeMatch(s, loc[:], offset, start, end, schemeSpans) {
+			offset = advancePasscodeOffsetOneRune(s, loc[0])
+			continue
+		}
 		if start > 0 && end < len(s) && s[start-1] == '.' && s[end] == '.' {
-			s = s[:start-1] + s[end:]
+			replaceStart := start - 1
+			s = s[:replaceStart] + s[end:]
+			offset = replaceStart
 		} else {
 			s = s[:start] + " " + s[end:]
+			offset = start + 1
 		}
 	}
 	return s
@@ -799,16 +877,26 @@ func stripPasscodeSnippets(s string) string {
 	if s == "" {
 		return ""
 	}
-	for {
-		loc := passcode.FindStringSubmatchIndex(s)
-		if loc == nil {
+	offset := 0
+	for offset < len(s) {
+		rel := passcode.FindStringSubmatchIndex(s[offset:])
+		if rel == nil {
 			break
 		}
-		start, end := expandPasscodeMatchBounds(s, loc, true)
+		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
+		start, end := expandPasscodeMatchBounds(s, loc[:], true)
+		schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
+		if isRejectedPasscodeMatch(s, loc[:], offset, start, end, schemeSpans) {
+			offset = advancePasscodeOffsetOneRune(s, loc[0])
+			continue
+		}
 		if start > 0 && end < len(s) && s[start-1] == '.' && s[end] == '.' {
-			s = s[:start-1] + s[end:]
+			replaceStart := start - 1
+			s = s[:replaceStart] + s[end:]
+			offset = replaceStart
 		} else {
 			s = s[:start] + " " + s[end:]
+			offset = start + 1
 		}
 	}
 	s = passcodeEmptyStrip.ReplaceAllString(s, " ")
@@ -1368,22 +1456,57 @@ func summarizeCardLines(cardLines []string) (displayTitle, rawContext, validatio
 	return displayTitle, rawContext, validationTags
 }
 
+func collectValidPasscodes(s string, firstOnly bool) []string {
+	s = normalizeHorizontalSpace(s)
+	if s == "" {
+		return nil
+	}
+	schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
+	var codes []string
+	offset := 0
+	for offset < len(s) {
+		rel := passcode.FindStringSubmatchIndex(s[offset:])
+		if rel == nil {
+			break
+		}
+		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
+		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc[:], false)
+		if isRejectedPasscodeMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
+			offset = advancePasscodeOffsetOneRune(s, loc[0])
+			continue
+		}
+		code := s[loc[2]:loc[3]]
+		if publicSharePasscode.MatchString(code) {
+			codes = append(codes, code)
+			if firstOnly {
+				return codes
+			}
+			nextOff := max(rawEnd, loc[1])
+			if nextOff <= offset {
+				nextOff = advancePasscodeOffsetOneRune(s, loc[0])
+			}
+			offset = nextOff
+			continue
+		}
+		offset = advancePasscodeOffsetOneRune(s, loc[0])
+	}
+	return codes
+}
+
 // extractPasscode strips all URLs first so query params inside non-115 URLs
 // (such as https://example.com/a'b?pwd=ab12 or https://example.com/片（2024）?pwd=ab12)
-// are never mistaken for 115 passcodes.
+// are never mistaken for 115 passcodes, and rejects URL scheme tokens via collectValidPasscodes.
 func extractPasscode(text string) string {
 	noURLs := stripAllURLs(normalizeHorizontalSpace(text))
-	for _, m := range passcode.FindAllStringSubmatch(noURLs, -1) {
-		if len(m) > 1 && publicSharePasscode.MatchString(m[1]) {
-			return m[1]
-		}
+	if codes := collectValidPasscodes(noURLs, true); len(codes) > 0 {
+		return codes[0]
 	}
 	return ""
 }
 
 func isPasscodeOnlyLine(line string) bool {
 	trimmed := strings.TrimSpace(normalizeHorizontalSpace(line))
-	if trimmed == "" || hasResourceLink(trimmed) || hasAnyURL(trimmed) || !passcode.MatchString(trimmed) {
+	if trimmed == "" || hasResourceLink(trimmed) || hasAnyURL(trimmed) || len(collectValidPasscodes(trimmed, true)) == 0 {
 		return false
 	}
 	rest := stripPasscodeSnippets(trimmed)
@@ -1447,16 +1570,28 @@ func consumeFirstPasscode(gap string) (code string, before string, after string,
 		}
 		return false
 	}
-	matches := passcode.FindAllStringSubmatchIndex(gap, -1)
-	for _, loc := range matches {
-		if len(loc) < 4 || loc[2] < 0 || loc[3] < loc[2] || overlapsURL(loc[0], loc[1]) {
+	schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(gap, -1)
+	offset := 0
+	for offset < len(gap) {
+		rel := passcode.FindStringSubmatchIndex(gap[offset:])
+		if rel == nil {
+			break
+		}
+		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
+		if loc[2] < 0 || loc[3] < loc[2] || overlapsURL(loc[0], loc[1]) {
+			offset = advancePasscodeOffsetOneRune(gap, loc[0])
+			continue
+		}
+		start, end := expandPasscodeMatchBounds(gap, loc[:], false)
+		if isRejectedPasscodeMatch(gap, loc[:], offset, start, end, schemeSpans) {
+			offset = advancePasscodeOffsetOneRune(gap, loc[0])
 			continue
 		}
 		candidate := gap[loc[2]:loc[3]]
 		if !publicSharePasscode.MatchString(candidate) {
+			offset = advancePasscodeOffsetOneRune(gap, loc[0])
 			continue
 		}
-		start, end := expandPasscodeMatchBounds(gap, loc, false)
 		leftTrim := strings.TrimRightFunc(gap[:start], unicode.IsSpace)
 		rightTrim := strings.TrimLeftFunc(gap[end:], unicode.IsSpace)
 		var consumedMatchingCloseFor rune
@@ -1636,13 +1771,7 @@ func stripMixedBounded(s string, re *regexp.Regexp) string {
 
 func extractAllPasscodes(text string) []string {
 	noURLs := stripAllURLs(normalizeHorizontalSpace(text))
-	var codes []string
-	for _, m := range passcode.FindAllStringSubmatch(noURLs, -1) {
-		if len(m) > 1 && publicSharePasscode.MatchString(m[1]) {
-			codes = append(codes, m[1])
-		}
-	}
-	return codes
+	return collectValidPasscodes(noURLs, false)
 }
 
 func hasHanRune(s string) bool {
@@ -3221,36 +3350,61 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		}
 
 		bodyPrimaryTitles := make(map[string]bool)
-		bodyDistinguishesByPartVol := false
+		baseHasPartVolBlock := make(map[string]bool)
+		recordBodyTVSegmentTitle := func(seg string) {
+			seg = strings.TrimSpace(seg)
+			if seg == "" || isCardBoilerplateLine(seg) || isPasscodeOnlyLine(seg) {
+				return
+			}
+			cleaned := trimDecorativeEdges(SanitizeDisplayText(seg))
+			if cleaned == "" {
+				return
+			}
+			isHeading := (!isCardContinuationLine(seg) && !isCardSpecOrSubItem(seg)) || cardTitleKeyPrefix.MatchString(cleaned)
+			if !isHeading {
+				return
+			}
+			lineForTitle := numberedItemPrefix.ReplaceAllString(seg, "")
+			lineForTitle = cardTitleKeyPrefix.ReplaceAllString(lineForTitle, "")
+			pWith, pWithout := extractButtonWorkTitle(lineForTitle, "tv", false)
+			normPWith := normalizeTitleExact(pWith)
+			normPWithout := normalizeTitleExact(pWithout)
+			if normPWith != "" {
+				bodyPrimaryTitles[normPWith] = true
+			}
+			if normPWithout != "" {
+				bodyPrimaryTitles[normPWithout] = true
+			}
+			bWith, bWithout := extractButtonWorkTitle(lineForTitle, "tv", true)
+			normBWith := normalizeTitleExact(bWith)
+			normBWithout := normalizeTitleExact(bWithout)
+			if normBWith != "" && normPWith != "" && normPWith != normBWith {
+				baseHasPartVolBlock[normBWith] = true
+			}
+			if normBWithout != "" && normPWithout != "" && normPWithout != normBWithout {
+				baseHasPartVolBlock[normBWithout] = true
+			}
+		}
 		if isMultiBlockBody && q.MediaType == "tv" && strings.TrimSpace(q.Title) != "" {
 			for _, rawLine := range lines {
 				trimmed := strings.TrimSpace(rawLine)
-				if trimmed == "" || isCardBoilerplateLine(trimmed) || isPasscodeOnlyLine(trimmed) {
+				if trimmed == "" {
 					continue
 				}
-				cleaned := trimDecorativeEdges(SanitizeDisplayText(trimmed))
-				if cleaned == "" {
+				if resSpans := findURLSpans(trimmed, true); len(resSpans) > 1 {
+					prevEnd := 0
+					for _, sp := range resSpans {
+						if sp.start > prevEnd {
+							recordBodyTVSegmentTitle(trimmed[prevEnd:sp.start])
+						}
+						prevEnd = sp.end
+					}
+					if prevEnd < len(trimmed) {
+						recordBodyTVSegmentTitle(trimmed[prevEnd:])
+					}
 					continue
 				}
-				isHeading := (!isCardContinuationLine(trimmed) && !isCardSpecOrSubItem(trimmed)) || cardTitleKeyPrefix.MatchString(cleaned)
-				if !isHeading {
-					continue
-				}
-				lineForTitle := numberedItemPrefix.ReplaceAllString(trimmed, "")
-				lineForTitle = cardTitleKeyPrefix.ReplaceAllString(lineForTitle, "")
-				pWith, pWithout := extractButtonWorkTitle(lineForTitle, "tv", false)
-				normWith := normalizeTitleExact(pWith)
-				normWithout := normalizeTitleExact(pWithout)
-				if normWith != "" {
-					bodyPrimaryTitles[normWith] = true
-				}
-				if normWithout != "" {
-					bodyPrimaryTitles[normWithout] = true
-				}
-				_, sWithout := extractButtonWorkTitle(lineForTitle, "tv", true)
-				if normWithout != "" && normWithout != normalizeTitleExact(sWithout) {
-					bodyDistinguishesByPartVol = true
-				}
+				recordBodyTVSegmentTitle(trimmed)
 			}
 		}
 
@@ -3293,12 +3447,16 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				if (normWith != "" && normWith == wantExact) || (normWithout != "" && normWithout == wantExact) {
 					return true
 				}
-				if q.MediaType == "tv" && !bodyDistinguishesByPartVol {
+				if q.MediaType == "tv" {
 					matchedAnyBlockTitle := (normWith != "" && bodyPrimaryTitles[normWith]) || (normWithout != "" && bodyPrimaryTitles[normWithout])
 					if !matchedAnyBlockTitle {
 						fbWith, fbWithout := extractButtonWorkTitle(btnText, "tv", true)
-						if (fbWith != "" && normalizeTitleExact(fbWith) == wantExact) ||
-							(fbWithout != "" && normalizeTitleExact(fbWithout) == wantExact) {
+						candBaseWith := normalizeTitleExact(fbWith)
+						candBaseWithout := normalizeTitleExact(fbWithout)
+						if candBaseWith != "" && candBaseWith == wantExact && !baseHasPartVolBlock[candBaseWith] {
+							return true
+						}
+						if candBaseWithout != "" && candBaseWithout == wantExact && !baseHasPartVolBlock[candBaseWithout] {
 							return true
 						}
 					}
@@ -3543,10 +3701,26 @@ func matchesTitle(label string, q resources.Query) bool {
 	if title == "" {
 		return false
 	}
-	if strings.IndexFunc(title, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0 {
-		return strings.Contains(strings.ReplaceAll(value, " ", ""), strings.ReplaceAll(title, " ", ""))
+	hasHan := strings.IndexFunc(title, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0
+	titleNoSpace := strings.ReplaceAll(title, " ", "")
+	containsNorm := func(val string) bool {
+		if val == "" {
+			return false
+		}
+		if hasHan {
+			return strings.Contains(strings.ReplaceAll(val, " ", ""), titleNoSpace)
+		}
+		return strings.Contains(" "+val+" ", " "+title+" ")
 	}
-	return strings.Contains(" "+value+" ", " "+title+" ")
+	if containsNorm(value) {
+		return true
+	}
+	withYear, withoutYear := extractButtonWorkTitle(label, q.MediaType, false)
+	if containsNorm(strings.Join(strings.Fields(normalize(withYear)), " ")) ||
+		containsNorm(strings.Join(strings.Fields(normalize(withoutYear)), " ")) {
+		return true
+	}
+	return false
 }
 
 func matchScope(c *Candidate, label string, q resources.Query, allowPack bool) bool {

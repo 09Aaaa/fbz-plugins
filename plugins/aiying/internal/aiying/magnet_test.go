@@ -1960,3 +1960,81 @@ func TestRound7PostQueryOutOfURLPasscodeDiscAndTVPartButtonsAndStrictED2KSources
 		t.Fatalf("valid ED2K link with |/|sources,...|/ failed to parse intact: %+v", gotSlashSources)
 	}
 }
+
+func TestRound8PasscodeSchemeGuardAndPerBaseTitleTVPartFallback(t *testing.T) {
+	// 1. P1: Protect URL protocol headers (https://, http://, tg://, ed2k://, magnet:?) from
+	//    being consumed as passcode tokens after "无需密码" / "免提取码" / "无密码" / "密码：".
+	const btih = "0123456789abcdef0123456789abcdef01234567"
+	for _, cardText := range []string{
+		"片名：影片 无需密码 https://example.test/x?key=ab12",
+		"片名：影片 免提取码 https://example.test/x?key=ab12",
+		"片名：影片 密码：https://example.test/x?key=ab12",
+		"片名：影片 无密码 magnet:?xt=urn:btih:" + btih,
+	} {
+		m := Message{
+			Text:    cardText,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r8_scheme_guard"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, false)
+		if len(rows) != 1 || rows[0].Password != "" {
+			t.Fatalf("card %q unexpected parse result (expected 1 row with empty Password): %+v", cardText, rows)
+		}
+		if !strings.Contains(rows[0].Title, "影片") {
+			t.Fatalf("card %q lost main title '影片': %+v", cardText, rows[0])
+		}
+		for _, forbidden := range []string{"example.test", "://", ":?", "ab12", "magnet", "btih", btih, "https", "http"} {
+			if strings.Contains(strings.ToLower(rows[0].Title), forbidden) || strings.Contains(strings.ToLower(rows[0].RawText), forbidden) {
+				t.Fatalf("card %q leaked %q into Title=%q RawText=%q", cardText, forbidden, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+	// Combined case on one line: rejected "无需密码 https://..." followed by real post-query "提取码 ab12"
+	// verifies monotonic offset progression still strips and extracts the later real passcode!
+	combinedMsg := Message{
+		Text:    "片名：影片 无需密码 https://example.test/x?ref=1提取码 ab12",
+		Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r8_combined"}},
+	}
+	combRows := Parse(combinedMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(combRows) != 1 || combRows[0].Password != "ab12" {
+		t.Fatalf("combined negated-URL + real post-query passcode failed: %+v", combRows)
+	}
+	for _, forbidden := range []string{"example.test", "://", "ab12", "提取码", "ref=1"} {
+		if strings.Contains(combRows[0].Title, forbidden) || strings.Contains(combRows[0].RawText, forbidden) {
+			t.Fatalf("combined message leaked %q into Title=%q RawText=%q", forbidden, combRows[0].Title, combRows[0].RawText)
+		}
+	}
+
+	// 2. P2: Per-base-title TV Part/Vol conflict check!
+	//    (a) Unrelated block "其他剧 Part 2 S01 TMDB:99999" having "Part 2" MUST NOT block
+	//        TV fallback for "目标剧": button "目标剧 S01 Part 2 4K" MUST match "目标剧" (tv 12345)!
+	unrelatedPartMsg := Message{
+		Text: "1. 📺 目标剧 S01 TMDB:12345\n2. 📺 其他剧 Part 2 S01 TMDB:99999\n",
+		Buttons: []Button{
+			{Text: "目标剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r8_target_part2_hit"},
+			{Text: "其他剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r8_other_part2_drop"},
+		},
+	}
+	gotUnrelated := Parse(unrelatedPartMsg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(gotUnrelated) != 1 || gotUnrelated[0].URL != "https://115cdn.com/s/r8_target_part2_hit" {
+		t.Fatalf("unrelated block 'Part 2' falsely disabled TV Part fallback for '目标剧': %+v", gotUnrelated)
+	}
+
+	//    (b) Contrast: when blocks sharing base title "目标剧" distinguish works via Part/Vol
+	//        (["目标剧 S01 TMDB:12345", "目标剧 Part 2 S01 TMDB:99999"]):
+	//        - querying tv 12345 ("目标剧") rejects BOTH "目标剧 S01 Part 3 4K" and "目标剧 S01 Part 2 4K";
+	//        - querying tv 99999 ("目标剧 Part 2") matches "目标剧 S01 Part 2 4K" and rejects "目标剧 S01 Part 3 4K"!
+	sameBasePartMsg := Message{
+		Text: "1. 📺 目标剧 S01 TMDB:12345\n2. 📺 目标剧 Part 2 S01 TMDB:99999\n",
+		Buttons: []Button{
+			{Text: "目标剧 S01 Part 3 4K", URL: "https://115cdn.com/s/r8_samebase_part3"},
+			{Text: "目标剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r8_samebase_part2"},
+		},
+	}
+	if leak12345 := Parse(sameBasePartMsg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true); len(leak12345) != 0 {
+		t.Fatalf("same-base Part blocks leaked Part 2/3 button into base tv 12345 ('目标剧'): %+v", leak12345)
+	}
+	hit99999 := Parse(sameBasePartMsg, resources.Query{Title: "目标剧 Part 2", MediaType: "tv", TMDBID: 99999}, true, true)
+	if len(hit99999) != 1 || hit99999[0].URL != "https://115cdn.com/s/r8_samebase_part2" {
+		t.Fatalf("expected only '目标剧 S01 Part 2 4K' to match tv 99999 ('目标剧 Part 2'), got %+v", hit99999)
+	}
+}

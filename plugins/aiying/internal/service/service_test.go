@@ -2157,4 +2157,69 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 			t.Fatalf("in-query text %q wrongly bound accessCode to 115 button: %+v", inQueryText, unlockQ)
 		}
 	}
+
+	// 8. Round-8 P1 E2E through Engine + Service + search_cache + unlock:
+	//    - "片名：影片 无需密码 https://example.test/x?key=ab12"
+	//    - "片名：影片 密码：https://example.test/x?key=ab12"
+	//    - "片名：影片 无密码 magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+	//    All paired with a generic 115 button MUST leave ZERO "example.test", "://", ":?",
+	//    "magnet", "btih", or "ab12" in Title / response JSON / search_cache.items_json,
+	//    and unlock on the 115 resource MUST return accessCode == ""!
+	for idx, schemeText := range []string{
+		"第 1 页\n片名：影片 无需密码 https://example.test/x?key=ab12",
+		"第 1 页\n片名：影片 密码：https://example.test/x?key=ab12",
+		"第 1 页\n片名：影片 无密码 magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+	} {
+		btnURL := fmt.Sprintf("https://115cdn.com/s/r8_scheme_%d", idx)
+		msg := aiying.Message{
+			ID:      int32(360 + idx),
+			Text:    schemeText,
+			Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: btnURL}},
+		}
+		eng := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+			return &e2eConv{pages: []aiying.Message{msg}}, nil
+		})
+		r5Svc.search, r5Svc.engine = eng, eng
+		tmdbID := 80001 + idx
+		resS := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"mediaType": "movie", "tmdbId": tmdbID},
+		}, false, false)
+		if resS["ok"] != true {
+			t.Fatalf("scheme guard E2E search failed for %q: %+v", schemeText, resS)
+		}
+		rawS, _ := json.Marshal(resS)
+		keyS := buildSearchCacheKey("movie", tmdbID, "ayclub_bot", true, 3, 50, 0, nil, "")
+		scS, okS, _ := r5DB.GetSearchCache(ctx, keyS, now)
+		if !okS {
+			t.Fatalf("expected search_cache entry for %q", schemeText)
+		}
+		for _, forbidden := range []string{"example.test", "://", ":?", "ab12", "magnet:?", "btih", "0123456789abcdef"} {
+			if strings.Contains(strings.ToLower(string(rawS)), forbidden) || strings.Contains(strings.ToLower(scS.ItemsJSON), forbidden) {
+				t.Fatalf("text %q leaked %q into response=%s or items_json=%s", schemeText, forbidden, rawS, scS.ItemsJSON)
+			}
+		}
+		var slug115 string
+		for _, rawIt := range resS["data"].(map[string]any)["items"].([]any) {
+			it := rawIt.(map[string]any)
+			if it["panType"] == "115" {
+				slug115 = it["slug"].(string)
+				if !strings.Contains(it["title"].(string), "影片") {
+					t.Fatalf("text %q lost '影片' in 115 item title=%q", schemeText, it["title"])
+				}
+			}
+		}
+		if slug115 == "" {
+			t.Fatalf("expected 115 button item for %q, got %+v", schemeText, resS)
+		}
+		unlockS := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "unlock",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"slug": slug115},
+		}, false, false)
+		if unlockS["ok"] != true || unlockS["data"].(map[string]any)["accessCode"] != "" {
+			t.Fatalf("text %q wrongly bound accessCode to 115 button: %+v", schemeText, unlockS)
+		}
+	}
 }
