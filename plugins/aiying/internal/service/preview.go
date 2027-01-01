@@ -64,15 +64,27 @@ var subtitleExtensions = map[string]bool{
 }
 
 var (
-	rePreviewSxxExx         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?(?:$|[^0-9])`)
-	rePreviewNxM            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?(?:$|[^a-z0-9])`)
-	rePreviewExplicitSeason = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S([0-9]{1,2})(?:$|[^a-z0-9])|Season\s*([0-9]{1,2})(?:$|[^a-z0-9]))|第\s*([0-9]{1,2}|[零一二两三四五六七八九十]+)\s*季`)
-	rePreviewEP             = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])EP?([0-9]{1,3})(?:\s*[-~–—]\s*EP?([0-9]{1,3}))?(?:$|[^0-9])`)
-	rePreviewCN             = regexp.MustCompile(`第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
-	reStrictSxxExx          = regexp.MustCompile(`(?i)^S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?$`)
-	reStrictNxM             = regexp.MustCompile(`(?i)^([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?$`)
-	reEpisodeKeySort        = regexp.MustCompile(`^S([0-9]+)E([0-9]+)$`)
+	reCoreSxxExx         = regexp.MustCompile(`(?i)S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?`)
+	reCoreNxM            = regexp.MustCompile(`(?i)([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?`)
+	reCoreExplicitSeason = regexp.MustCompile(`(?i)S([0-9]{1,2})|Season\s*([0-9]{1,2})|第\s*([0-9]{1,2}|[零一二两三四五六七八九十]+)\s*季`)
+	reCoreEP             = regexp.MustCompile(`(?i)EP?([0-9]{1,3})(?:\s*[-~–—]\s*EP?([0-9]{1,3}))?`)
+	reCoreCN             = regexp.MustCompile(`第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
+	reStrictSxxExx       = regexp.MustCompile(`(?i)^S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?$`)
+	reStrictNxM          = regexp.MustCompile(`(?i)^([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?$`)
+	reEpisodeKeySort     = regexp.MustCompile(`^S([0-9]+)E([0-9]+)$`)
 )
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func hasRightBoundary(s string, end int) bool {
+	return end >= len(s) || !isASCIIAlphaNum(s[end])
+}
+
+func hasLeftBoundary(s string, start int) bool {
+	return start <= 0 || !isASCIIAlphaNum(s[start-1])
+}
 
 func formatEpisodeKey(season, episode int) string {
 	return fmt.Sprintf("S%02dE%02d", season, episode)
@@ -146,26 +158,35 @@ type seasonMarker struct {
 }
 
 func extractExplicitFilenameSeasons(name string) []seasonMarker {
-	matches := rePreviewExplicitSeason.FindAllStringSubmatchIndex(name, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	markers := make([]seasonMarker, 0, len(matches))
-	for _, idx := range matches {
+	var markers []seasonMarker
+	pos := 0
+	for pos < len(name) {
+		loc := reCoreExplicitSeason.FindStringSubmatchIndex(name[pos:])
+		if loc == nil {
+			break
+		}
+		start := pos + loc[0]
+		end := pos + loc[1]
+		isChinese := loc[6] >= 0 && loc[7] > loc[6]
+		if !isChinese && (!hasLeftBoundary(name, start) || !hasRightBoundary(name, end)) {
+			pos = start + 1
+			continue
+		}
 		var season int
 		var ok bool
-		if idx[2] >= 0 && idx[3] > idx[2] {
-			n, err := strconv.Atoi(name[idx[2]:idx[3]])
+		if loc[2] >= 0 && loc[3] > loc[2] {
+			n, err := strconv.Atoi(name[pos+loc[2] : pos+loc[3]])
 			season, ok = n, err == nil && n >= 0 && n <= maxPreviewSeason
-		} else if idx[4] >= 0 && idx[5] > idx[4] {
-			n, err := strconv.Atoi(name[idx[4]:idx[5]])
+		} else if loc[4] >= 0 && loc[5] > loc[4] {
+			n, err := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
 			season, ok = n, err == nil && n >= 0 && n <= maxPreviewSeason
-		} else if idx[6] >= 0 && idx[7] > idx[6] {
-			season, ok = parseChineseSeasonNumber(name[idx[6]:idx[7]])
+		} else if isChinese {
+			season, ok = parseChineseSeasonNumber(name[pos+loc[6] : pos+loc[7]])
 		}
 		if ok {
-			markers = append(markers, seasonMarker{pos: idx[0], season: season})
+			markers = append(markers, seasonMarker{pos: start, season: season})
 		}
+		pos = end
 	}
 	return markers
 }
@@ -346,71 +367,124 @@ func detectFilenameEpisodeKeys(name string, defaultSeason int) []string {
 		}
 	}
 
-	if matches := rePreviewSxxExx.FindAllStringSubmatch(name, -1); len(matches) > 0 {
-		for _, m := range matches {
-			sn, err1 := strconv.Atoi(m[1])
-			first, err2 := strconv.Atoi(m[2])
-			hasLast := m[3] != ""
-			last := 0
-			var err3 error
-			if hasLast {
-				last, err3 = strconv.Atoi(m[3])
+	scanSeasonEpisode := func(re *regexp.Regexp) {
+		pos := 0
+		for pos < len(name) {
+			loc := re.FindStringSubmatchIndex(name[pos:])
+			if loc == nil {
+				break
 			}
-			if err1 == nil && err2 == nil && err3 == nil {
-				addRange(sn, first, last, hasLast)
+			start := pos + loc[0]
+			fullEnd := pos + loc[1]
+			if !hasLeftBoundary(name, start) {
+				pos = start + 1
+				continue
 			}
-		}
-	}
-	if len(keys) == 0 {
-		if matches := rePreviewNxM.FindAllStringSubmatch(name, -1); len(matches) > 0 {
-			for _, m := range matches {
-				sn, err1 := strconv.Atoi(m[1])
-				first, err2 := strconv.Atoi(m[2])
-				hasLast := m[3] != ""
-				last := 0
-				var err3 error
-				if hasLast {
-					last, err3 = strconv.Atoi(m[3])
-				}
-				if err1 != nil || err2 != nil || err3 != nil || sn < 0 || sn > maxPreviewSeason || first < 1 || first > maxPreviewEpisode {
+			sn, errS := strconv.Atoi(name[pos+loc[2] : pos+loc[3]])
+			first, errF := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
+			baseEnd := pos + loc[5]
+
+			if loc[6] >= 0 && loc[7] > loc[6] {
+				if hasRightBoundary(name, fullEnd) {
+					last, errL := strconv.Atoi(name[pos+loc[6] : pos+loc[7]])
+					if errS == nil && errF == nil && errL == nil {
+						addRange(sn, first, last, true)
+					}
+					pos = fullEnd
 					continue
 				}
-				addRange(sn, first, last, hasLast)
+				if hasRightBoundary(name, baseEnd) {
+					if errS == nil && errF == nil {
+						addRange(sn, first, 0, false)
+					}
+					pos = baseEnd
+					continue
+				}
+				pos = start + 1
+				continue
 			}
+
+			if !hasRightBoundary(name, fullEnd) {
+				pos = start + 1
+				continue
+			}
+			if errS == nil && errF == nil {
+				addRange(sn, first, 0, false)
+			}
+			pos = fullEnd
 		}
+	}
+
+	scanSeasonEpisode(reCoreSxxExx)
+	if len(keys) == 0 {
+		scanSeasonEpisode(reCoreNxM)
 	}
 	if len(keys) == 0 {
 		markers := extractExplicitFilenameSeasons(name)
-		if matches := rePreviewCN.FindAllStringSubmatchIndex(name, -1); len(matches) > 0 {
-			for _, idx := range matches {
-				epSeason := seasonBeforePos(markers, idx[0], defaultSeason)
-				first, err1 := strconv.Atoi(name[idx[2]:idx[3]])
-				hasLast := idx[4] >= 0 && idx[5] > idx[4]
-				last := 0
-				var err2 error
-				if hasLast {
-					last, err2 = strconv.Atoi(name[idx[4]:idx[5]])
-				}
-				if err1 == nil && err2 == nil {
-					addRange(epSeason, first, last, hasLast)
-				}
+		for pos := 0; pos < len(name); {
+			loc := reCoreCN.FindStringSubmatchIndex(name[pos:])
+			if loc == nil {
+				break
 			}
+			start := pos + loc[0]
+			end := pos + loc[1]
+			epSeason := seasonBeforePos(markers, start, defaultSeason)
+			first, err1 := strconv.Atoi(name[pos+loc[2] : pos+loc[3]])
+			hasLast := loc[4] >= 0 && loc[5] > loc[4]
+			last := 0
+			var err2 error
+			if hasLast {
+				last, err2 = strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
+			}
+			if err1 == nil && err2 == nil {
+				addRange(epSeason, first, last, hasLast)
+			}
+			pos = end
 		}
 		if len(keys) == 0 {
-			if matches := rePreviewEP.FindAllStringSubmatchIndex(name, -1); len(matches) > 0 {
-				for _, idx := range matches {
-					epSeason := seasonBeforePos(markers, idx[0], defaultSeason)
-					first, err1 := strconv.Atoi(name[idx[2]:idx[3]])
-					hasLast := idx[4] >= 0 && idx[5] > idx[4]
-					last := 0
-					var err2 error
-					if hasLast {
-						last, err2 = strconv.Atoi(name[idx[4]:idx[5]])
-					}
-					if err1 == nil && err2 == nil {
-						addRange(epSeason, first, last, hasLast)
-					}
+			for pos := 0; pos < len(name); {
+				loc := reCoreEP.FindStringSubmatchIndex(name[pos:])
+				if loc == nil {
+					break
 				}
+				start := pos + loc[0]
+				fullEnd := pos + loc[1]
+				if !hasLeftBoundary(name, start) {
+					pos = start + 1
+					continue
+				}
+				epSeason := seasonBeforePos(markers, start, defaultSeason)
+				first, errF := strconv.Atoi(name[pos+loc[2] : pos+loc[3]])
+				baseEnd := pos + loc[3]
+
+				if loc[4] >= 0 && loc[5] > loc[4] {
+					if hasRightBoundary(name, fullEnd) {
+						last, errL := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
+						if errF == nil && errL == nil {
+							addRange(epSeason, first, last, true)
+						}
+						pos = fullEnd
+						continue
+					}
+					if hasRightBoundary(name, baseEnd) {
+						if errF == nil {
+							addRange(epSeason, first, 0, false)
+						}
+						pos = baseEnd
+						continue
+					}
+					pos = start + 1
+					continue
+				}
+
+				if !hasRightBoundary(name, fullEnd) {
+					pos = start + 1
+					continue
+				}
+				if errF == nil {
+					addRange(epSeason, first, 0, false)
+				}
+				pos = fullEnd
 			}
 		}
 	}

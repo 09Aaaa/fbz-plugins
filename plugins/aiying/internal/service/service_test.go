@@ -776,6 +776,36 @@ func TestPreviewED2KEpisodeFormats(t *testing.T) {
 	}
 }
 
+func TestDetectFilenameAdjacentEpisodesAndFalsePositiveBoundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		want []string
+	}{
+		{"Show.S01E03.S02E04.mkv", []string{"S01E03", "S02E04"}},
+		{"Show.1x03.2x04.mkv", []string{"S01E03", "S02E04"}},
+		{"Show.55x03.56x04.mkv", []string{"S55E03", "S56E04"}},
+		{"Show.S01E03-E04.S02E05.mkv", []string{"S01E03", "S01E04", "S02E05"}},
+		{"Show.1x03-04.2x05.mkv", []string{"S01E03", "S01E04", "S02E05"}},
+		{"Show.EP03.EP04.mkv", []string{"S01E03", "S01E04"}},
+		{"Show.S01.S02.EP04.mkv", []string{"S02E04"}},
+		{"剧名.第03集.第04集.mkv", []string{"S01E03", "S01E04"}},
+		{"Show.S01E03-1080p.x264.mkv", []string{"S01E03"}},
+		{"Show.1x03-720p.h265.mkv", []string{"S01E03"}},
+		{"Movie.2024.2160p.4k.1080p.x264.h265.1920x1080.HEVC.AAC2.0.mkv", []string{}},
+		{"Clip.x264.mp4", []string{}},
+		{"Clip.1080p.mp4", []string{}},
+		{"Clip.4k.mp4", []string{}},
+		{"Clip.h265.mp4", []string{}},
+		{"Clip.S01E1080p.EP1080p.12x1080p.mkv", []string{}},
+	}
+	for _, tc := range cases {
+		got := detectFilenameEpisodeKeys(tc.name, 1)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("detectFilenameEpisodeKeys(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestHostConfigFallbackReturnsErrorOnInvalidBaseURL(t *testing.T) {
 	fs := &fakeSearcher{}
 	svc, _ := newTestService(t, fs)

@@ -300,3 +300,139 @@ func TestParseInlineED2KBlockHeadingAndSameLineEntities(t *testing.T) {
 		t.Fatalf("second bare 115 link wrongly inherited heading passcode: %+v", hpRows)
 	}
 }
+
+func TestParseED2KMergedHeadingAndMixedLineLinkSegmentation(t *testing.T) {
+	const hexA = "0123456789abcdef0123456789abcdef"
+	const hexB = "fedcba9876543210fedcba9876543210"
+	const hexC = "11111111111111111111111111111111"
+
+	// P1-① (1): Standalone heading "[电影] 某片 TMDB:99999" + inline prefix "4K ed2k://A" + bare "ed2k://B"
+	// MUST merge standalone heading with inline prefix BEFORE filtering, rejecting BOTH A and B in TMDB 12345 full-TV search.
+	conflictED2KMsg := Message{
+		Text: "[电影] 某片 TMDB:99999\n" +
+			"4K ed2k://|file|a.mkv|100|" + hexA + "|/\n" +
+			"ed2k://|file|b.mkv|100|" + hexB + "|/",
+	}
+	if rows := Parse(conflictED2KMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+		t.Fatalf("expected 0 rows for conflicting standalone heading + inline tag ED2K block, got %+v", rows)
+	}
+	// Also verify independent rejection when ONLY [电影] or ONLY conflicting TMDB is on the standalone heading.
+	movieOnlyED2KMsg := Message{
+		Text: "[电影] 某片\n" +
+			"4K ed2k://|file|a.mkv|100|" + hexA + "|/\n" +
+			"ed2k://|file|b.mkv|100|" + hexB + "|/",
+	}
+	if rows := Parse(movieOnlyED2KMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+		t.Fatalf("expected 0 rows when standalone [电影] heading precedes inline-labeled ED2K, got %+v", rows)
+	}
+	tmdbOnlyED2KMsg := Message{
+		Text: "某剧 TMDB:99999\n" +
+			"4K ed2k://|file|Show.S01E01.mkv|100|" + hexA + "|/\n" +
+			"ed2k://|file|Show.S01E02.mkv|100|" + hexB + "|/",
+	}
+	if rows := Parse(tmdbOnlyED2KMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+		t.Fatalf("expected 0 rows when standalone conflicting TMDB precedes inline-labeled ED2K, got %+v", rows)
+	}
+
+	// P1-① (2): Valid TV standalone heading "[剧集] 某剧 TMDB:12345" + inline "4K ed2k://..." + bare "ed2k://..."
+	// keeps BOTH links and inherits merged deduplicated heading + tag context across the whole block,
+	// then resets cleanly on blank line / new standalone heading / non-ED2K block.
+	validED2KMsg := Message{
+		Text: "[剧集] 某剧 TMDB:12345\n" +
+			"4K ed2k://|file|Show.S01E01.mkv|1073741824|" + hexA + "|/\n" +
+			"ed2k://|file|Show.S01E02.mkv|1073741824|" + hexB + "|/\n" +
+			"\n" +
+			"[电影] 尾随电影\n" +
+			"4K ed2k://|file|Movie.mkv|1073741824|" + hexC + "|/",
+	}
+	validBatch := Parse(validED2KMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(validBatch) != 1 {
+		t.Fatalf("expected 1 merged ED2K batch for valid TV block, got %d: %+v", len(validBatch), validBatch)
+	}
+	if validBatch[0].Title != "[剧集] 某剧 TMDB:12345 4K (2 个文件)" ||
+		validBatch[0].Quality != "4K" ||
+		!reflect.DeepEqual(validBatch[0].Episodes, []int{1, 2}) ||
+		!strings.Contains(validBatch[0].URL, "\n") ||
+		!strings.Contains(validBatch[0].RawText, "[剧集] 某剧 TMDB:12345 4K") {
+		t.Fatalf("merged ED2K batch missing merged heading/tag context: %+v", validBatch[0])
+	}
+	// Single-episode query hitting ONLY the second bare ED2K line still inherits merged heading + 4K quality.
+	ep2Rows := Parse(validED2KMsg, resources.Query{Title: "某剧", MediaType: "tv", TMDBID: 12345, Season: 1, Episodes: []int{2}}, false, true)
+	if len(ep2Rows) != 1 || ep2Rows[0].Quality != "4K" || !strings.Contains(ep2Rows[0].RawText, "[剧集] 某剧 TMDB:12345 4K") {
+		t.Fatalf("second bare ED2K line failed to inherit merged heading + 4K tag: %+v", ep2Rows)
+	}
+	// Token deduplication & passcode stripping when merging standalone heading + inline prefix.
+	if got := mergeED2KBlockHeading("[剧集] 某剧 4K 提取码：ab12", "4K HDR 提取码：cd34"); got != "[剧集] 某剧 4K HDR" {
+		t.Fatalf("mergeED2KBlockHeading unexpected: %q", got)
+	}
+
+	// P1-② (1): Mixed plainA + hiddenEntityB + "提取码：bb22" + plainC on the same line:
+	// A gets "", B gets "bb22", C gets "" and C's title/rawText NEVER contains "bb22" or "提取码".
+	mixedLine1 := "https://115cdn.com/s/swaaa111 资源B 提取码：bb22 https://115cdn.com/s/swccc333"
+	offB := strings.Index(mixedLine1, "资源B")
+	mixedMsg1 := Message{
+		Text: mixedLine1,
+		Entities: []Entity{
+			{Label: "资源B", URL: "https://115cdn.com/s/swbbb222", Offset: offB},
+		},
+	}
+	rows1 := Parse(mixedMsg1, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(rows1) != 3 {
+		t.Fatalf("expected 3 rows on mixed line 1, got %d: %+v", len(rows1), rows1)
+	}
+	if rows1[0].URL != "https://115cdn.com/s/swaaa111" || rows1[0].Password != "" {
+		t.Fatalf("row A unexpected: %+v", rows1[0])
+	}
+	if rows1[1].URL != "https://115cdn.com/s/swbbb222" || rows1[1].Password != "bb22" || rows1[1].Title != "资源B" {
+		t.Fatalf("row B unexpected: %+v", rows1[1])
+	}
+	if rows1[2].URL != "https://115cdn.com/s/swccc333" || rows1[2].Password != "" ||
+		strings.Contains(rows1[2].Title, "bb22") || strings.Contains(rows1[2].Title, "提取码") ||
+		strings.Contains(rows1[2].RawText, "bb22") {
+		t.Fatalf("row C leaked passcode bb22: %+v", rows1[2])
+	}
+
+	// P1-② (2): Reverse order (hiddenEntityA + "提取码：aa11" + plainB + hiddenEntityC + "提取码：cc33"):
+	// A gets "aa11", B gets "", C gets "cc33".
+	mixedLine2 := "资源A 提取码：aa11 https://115cdn.com/s/swbbb222 资源C 提取码：cc33"
+	offA2 := strings.Index(mixedLine2, "资源A")
+	offC2 := strings.Index(mixedLine2, "资源C")
+	mixedMsg2 := Message{
+		Text: mixedLine2,
+		Entities: []Entity{
+			{Label: "资源A", URL: "https://115cdn.com/s/swaaa111", Offset: offA2},
+			{Label: "资源C", URL: "https://115cdn.com/s/swccc333", Offset: offC2},
+		},
+	}
+	rows2 := Parse(mixedMsg2, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(rows2) != 3 {
+		t.Fatalf("expected 3 rows on mixed line 2, got %d: %+v", len(rows2), rows2)
+	}
+	if rows2[0].URL != "https://115cdn.com/s/swaaa111" || rows2[0].Password != "aa11" || rows2[0].Title != "资源A" {
+		t.Fatalf("reverse row A unexpected: %+v", rows2[0])
+	}
+	if rows2[1].URL != "https://115cdn.com/s/swbbb222" || rows2[1].Password != "" ||
+		strings.Contains(rows2[1].Title, "aa11") || strings.Contains(rows2[1].Title, "cc33") {
+		t.Fatalf("reverse row B leaked passcode: %+v", rows2[1])
+	}
+	if rows2[2].URL != "https://115cdn.com/s/swccc333" || rows2[2].Password != "cc33" || rows2[2].Title != "资源C" {
+		t.Fatalf("reverse row C unexpected: %+v", rows2[2])
+	}
+
+	// P1-② (3): Overlapping TextURL entity whose visible label contains a plain URL text + non-leading gap passcode.
+	overlapLabel := "点击 https://115cdn.com/s/shadow"
+	overlapLine := overlapLabel + " 45.2GB 提取码：dd44 https://115cdn.com/s/plainnext"
+	overlapMsg := Message{
+		Text: overlapLine,
+		Entities: []Entity{
+			{Label: overlapLabel, URL: "https://115cdn.com/s/realent", Offset: 0},
+			{Label: "https://115cdn.com/s/shadow", URL: "https://115cdn.com/s/dup", Offset: len("点击 ")},
+		},
+	}
+	overlapRows := Parse(overlapMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(overlapRows) != 2 || overlapRows[0].URL != "https://115cdn.com/s/realent" ||
+		overlapRows[0].Password != "dd44" || overlapRows[0].Size != "45.2GB" ||
+		overlapRows[1].URL != "https://115cdn.com/s/plainnext" || overlapRows[1].Password != "" {
+		t.Fatalf("overlapping entity/plain deduplication or non-leading gap passcode failed: %+v", overlapRows)
+	}
+}

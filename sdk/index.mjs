@@ -469,22 +469,45 @@ export const uiBlocks = Object.freeze({
   }),
 });
 
+function normalizePluginServerBooleans(options) {
+  if (options === null || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("createPluginServer options must be a plain object");
+  }
+  if (options.requireSignature !== undefined && typeof options.requireSignature !== "boolean") {
+    throw new TypeError("createPluginServer option 'requireSignature' must be a boolean");
+  }
+  if (options.allowUnauthenticated !== undefined && typeof options.allowUnauthenticated !== "boolean") {
+    throw new TypeError("createPluginServer option 'allowUnauthenticated' must be a boolean");
+  }
+  if (options.allowNonLoopback !== undefined && typeof options.allowNonLoopback !== "boolean") {
+    throw new TypeError("createPluginServer option 'allowNonLoopback' must be a boolean");
+  }
+  return {
+    requireSignature: options.requireSignature ?? false,
+    allowUnauthenticated: options.allowUnauthenticated ?? false,
+    allowNonLoopback: options.allowNonLoopback ?? false,
+  };
+}
+
 /**
  * Creates a zero-dependency HTTP server for FBZ plugins.
  */
-export function createPluginServer({
-  host,
-  port,
-  path = DEFAULT_PATH,
-  secret,
-  signatureSecret,
-  requireSignature = false,
-  allowUnauthenticated = false,
-  allowNonLoopback = false,
-  maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
-  handlers = {},
-  handleDispatch,
-} = {}) {
+export function createPluginServer(options = {}) {
+  const {
+    requireSignature,
+    allowUnauthenticated,
+    allowNonLoopback,
+  } = normalizePluginServerBooleans(options);
+  const {
+    host,
+    port,
+    path = DEFAULT_PATH,
+    secret,
+    signatureSecret,
+    maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+    handlers = {},
+    handleDispatch,
+  } = options;
   const fromEnvBind = parseBindAddress(process.env.FBZ_PLUGIN_BIND);
   const resolvedHost = fromEnvBind
     ? fromEnvBind.host
@@ -561,11 +584,14 @@ export function createPluginServer({
         (!pluginIdInfo.present || pluginIdInfo.valid) &&
         idemInfo.valid;
       const hasSecretHeader = secretInfo.present;
-      const allowNoAuth = allowUnauthenticated === true && requireSignature !== true;
+      const allowNoAuth = allowUnauthenticated === true && !requireSignature;
 
       if (!resolvedSecret && !resolvedSignatureSecret) {
         if (!allowNoAuth || hasSigHeader || hasSecretHeader) {
-          sendJson(res, 401, { ok: false, error: requireSignature === true ? "invalid_signature" : "unauthorized" });
+          sendJson(res, 401, {
+            ok: false,
+            error: requireSignature || hasSigHeader ? "invalid_signature" : "unauthorized",
+          });
           return;
         }
       } else {
@@ -593,7 +619,7 @@ export function createPluginServer({
             return;
           }
         } else {
-          if (requireSignature === true || !resolvedSecret) {
+          if (requireSignature || !resolvedSecret) {
             sendJson(res, 401, { ok: false, error: "invalid_signature" });
             return;
           }

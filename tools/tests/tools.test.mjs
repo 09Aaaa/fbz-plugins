@@ -875,27 +875,112 @@ test("SDK createPluginServer aligns with Go sidecar: raw/prefixed HMAC, sync wit
     await sComma.close();
   }
 
-  // 6. P2-⑥: Strict allowUnauthenticated === true && requireSignature !== true when no secrets configured
-  for (const opts of [
+  // 6. P2-⑥: Strict boolean validation for requireSignature & allowUnauthenticated + complete boolean matrix
+  for (const invalidOpts of [
+    { requireSignature: "true" },
+    { requireSignature: "false" },
+    { requireSignature: 1 },
+    { requireSignature: 0 },
+    { requireSignature: null },
     { allowUnauthenticated: "false" },
-    { allowUnauthenticated: true, requireSignature: true },
+    { allowUnauthenticated: "true" },
+    { allowUnauthenticated: 1 },
+    { allowUnauthenticated: 0 },
+    { allowUnauthenticated: null },
   ]) {
-    const sStrict = createPluginServer({
+    assert.throws(
+      () =>
+        createPluginServer({
+          host: "127.0.0.1",
+          port: 0,
+          ...invalidOpts,
+          handlers: { "source.action": async () => ({ ok: true }) },
+        }),
+      TypeError,
+      `expected TypeError for invalid options ${JSON.stringify(invalidOpts)}`,
+    );
+  }
+
+  // Legal boolean matrix with dual-empty secrets:
+  // - (false, false) -> 401 unauthorized
+  // - (false, true)  -> 401 invalid_signature
+  // - (true, true)   -> 401 invalid_signature
+  // - (true, false)  -> 200 without auth headers, 401 when unexpected auth headers are sent
+  for (const tc of [
+    { allowUnauthenticated: false, requireSignature: false, wantStatus: 401, wantError: "unauthorized" },
+    { allowUnauthenticated: false, requireSignature: true, wantStatus: 401, wantError: "invalid_signature" },
+    { allowUnauthenticated: true, requireSignature: true, wantStatus: 401, wantError: "invalid_signature" },
+    { allowUnauthenticated: true, requireSignature: false, wantStatus: 200, wantError: null },
+  ]) {
+    const sMatrix = createPluginServer({
       host: "127.0.0.1",
       port: 0,
-      ...opts,
+      allowUnauthenticated: tc.allowUnauthenticated,
+      requireSignature: tc.requireSignature,
       handlers: { "source.action": async () => ({ ok: true }) },
     });
-    const addrStrict = await sStrict.listen();
+    const addrMatrix = await sMatrix.listen();
     try {
-      const res = await fetch(`http://127.0.0.1:${addrStrict.port}/hook`, {
+      const base = `http://127.0.0.1:${addrMatrix.port}`;
+      const res = await fetch(`${base}/hook`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: bodyBuf,
       });
-      assert.equal(res.status, 401, `expected 401 for options ${JSON.stringify(opts)}`);
+      assert.equal(res.status, tc.wantStatus, `unexpected status for ${JSON.stringify(tc)}`);
+      const payload = await res.json();
+      if (tc.wantError) {
+        assert.deepEqual(payload, { ok: false, error: tc.wantError });
+      } else {
+        assert.deepEqual(payload, { ok: true });
+        // Even with allowUnauthenticated: true, unexpected auth headers on an unconfigured server fail closed.
+        const unexpectedSecret = await fetch(`${base}/hook`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-FBZ-Plugin-Secret": "unexpected" },
+          body: bodyBuf,
+        });
+        assert.equal(unexpectedSecret.status, 401);
+      }
     } finally {
-      await sStrict.close();
+      await sMatrix.close();
+    }
+  }
+
+  // Configured secret + allowUnauthenticated: true MUST still enforce authentication & requireSignature!
+  for (const reqSig of [false, true]) {
+    const sWithSecret = createPluginServer({
+      host: "127.0.0.1",
+      port: 0,
+      secret: dualSecret,
+      allowUnauthenticated: true,
+      requireSignature: reqSig,
+      handlers: { "source.action": async () => ({ ok: true }) },
+    });
+    const addrWithSecret = await sWithSecret.listen();
+    try {
+      const base = `http://127.0.0.1:${addrWithSecret.port}`;
+      const noHeaderRes = await fetch(`${base}/hook`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: bodyBuf,
+      });
+      assert.equal(noHeaderRes.status, 401);
+
+      const secretOnlyRes = await fetch(`${base}/hook`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-FBZ-Plugin-Secret": dualSecret },
+        body: bodyBuf,
+      });
+      assert.equal(secretOnlyRes.status, reqSig ? 401 : 200);
+
+      const hmacRes = await fetch(`${base}/hook`, {
+        method: "POST",
+        headers: signHeaders(dualSecret, bodyBuf, { rawHex: true }),
+        body: bodyBuf,
+      });
+      assert.equal(hmacRes.status, 200);
+    } finally {
+      await sWithSecret.close();
     }
   }
 });
