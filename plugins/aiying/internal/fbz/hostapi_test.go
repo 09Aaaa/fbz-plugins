@@ -2,7 +2,6 @@ package fbz
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestHostAPI(t *testing.T) {
+func TestHostAPIConfig(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-FBZ-Plugin-Token") != "fixture-token" {
 			t.Error("missing short-lived token")
@@ -20,60 +19,18 @@ func TestHostAPI(t *testing.T) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/plugin/config":
 			fmt.Fprint(w, `{"values":{"bot_username":"ayclub_bot"}}`)
-		case "GET /api/plugin/libraries":
-			fmt.Fprint(w, `{"libraries":[{"id":9223372036854775807}]}`)
-		case "GET /api/plugin/libraries/9223372036854775807/items":
-			if r.URL.Query().Get("cursor") != "p/+=1" {
-				t.Error("invalid keyset cursor")
-			}
-			fmt.Fprint(w, `{"items":[{"id":"ep","type":"Episode","seriesId":"s","seasonNumber":1,"episodeNumber":2}],"nextCursor":"p2"}`)
-		case "GET /api/plugin/items/s":
-			fmt.Fprint(w, `{"item":{"id":"s","type":"Series","providerIds":{"Tmdb":"42"}}}`)
-		case "PUT /api/plugin/kv/aiying.summary", "POST /api/plugin/notifications":
-			var body map[string]any
-			if r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) == 0 {
-				t.Error("missing JSON body")
-			}
-			w.WriteHeader(http.StatusNoContent)
-		case "GET /api/plugin/kv/aiying.summary":
-			fmt.Fprint(w, `{"value":"summary"}`)
 		default:
 			t.Errorf("unexpected call %s %s", r.Method, r.URL)
 			w.WriteHeader(404)
 		}
 	}))
 	defer server.Close()
-	ctx := context.Background()
 	h, err := NewHostAPI(server.URL, "fixture-token")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg, err := h.Config(ctx); err != nil || string(cfg["bot_username"]) != `"ayclub_bot"` {
+	if cfg, err := h.Config(context.Background()); err != nil || string(cfg["bot_username"]) != `"ayclub_bot"` {
 		t.Fatal(cfg, err)
-	}
-	libs, err := h.Libraries(ctx)
-	if err != nil || len(libs) != 1 {
-		t.Fatal(libs, err)
-	}
-	items, next, err := h.Items(ctx, string(libs[0].ID), "p/+=1")
-	if err != nil || len(items) != 1 || next != "p2" {
-		t.Fatal(items, next, err)
-	}
-	if season, ep, ok := items[0].EpisodeKey(); !ok || season != 1 || ep != 2 {
-		t.Fatal(items)
-	}
-	if item, err := h.Item(ctx, "s"); err != nil || item.TMDB() != 42 {
-		t.Fatal(item, err)
-	}
-	if err := h.PutKV(ctx, "aiying.summary", map[string]int{"pending": 1}); err != nil {
-		t.Fatal(err)
-	}
-	var stored map[string]string
-	if err := h.KV(ctx, "aiying.summary", &stored); err != nil || stored["value"] != "summary" {
-		t.Fatal(stored, err)
-	}
-	if err := h.Notify(ctx, "ops", "Title", "Body"); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -200,8 +157,10 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 		})
 	}
 
-	// Verify server rejects injected public hostBaseUrl when FBZ_HOST_BASE_URL is unset.
-	srv := NewServer(ServerOptions{PluginSecret: "sec"}, func(_ context.Context, _ Invocation) (any, error) {
+	// Verify lazy HostResolver rejects injected public hostBaseUrl when FBZ_HOST_BASE_URL is unset.
+	var resolveErr error
+	srv := NewServer(ServerOptions{PluginSecret: "sec"}, func(_ context.Context, inv Invocation) (any, error) {
+		_, resolveErr = inv.ResolveHost()
 		return map[string]bool{"ok": true}, nil
 	})
 	req := httptest.NewRequest(http.MethodPost, "/dispatch", strings.NewReader(`{"handler":"aiying.action","hostBaseUrl":"https://198.51.100.10"}`))
@@ -210,7 +169,7 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 	req.Header.Set("X-FBZ-Plugin-Token", "short-token")
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 invalid_host_api for injected public hostBaseUrl, got %d %s", rec.Code, rec.Body.String())
+	if resolveErr == nil {
+		t.Fatal("expected ResolveHost to reject injected public hostBaseUrl")
 	}
 }

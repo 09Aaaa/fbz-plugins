@@ -216,10 +216,13 @@ func dialHTTP(ctx context.Context, dialer *net.Dialer, upstream *url.URL, target
 		return nil, err
 	}
 	headers := ""
-	if upstream.User != nil && upstream.User.Username() != "" {
-		password, _ := upstream.User.Password()
-		basic := base64.StdEncoding.EncodeToString([]byte(upstream.User.Username() + ":" + password))
-		headers = "Proxy-Authorization: Basic " + basic + "\r\n"
+	if upstream.User != nil {
+		user := upstream.User.Username()
+		password, hasPassword := upstream.User.Password()
+		if user != "" || (hasPassword && password != "") {
+			basic := base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
+			headers = "Proxy-Authorization: Basic " + basic + "\r\n"
+		}
 	}
 	if _, err = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, headers); err != nil {
 		return nil, err

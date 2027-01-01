@@ -23,6 +23,8 @@ func TestIsSensitiveKeyCoverage(t *testing.T) {
 		"cloud115_cookie",
 		"fbz_admin_api_token",
 		"X-FBZ-Plugin-Token",
+		"access_code",
+		"accessCode",
 	}
 	for _, key := range sensitive {
 		if !IsSensitiveKey(key) {
@@ -79,9 +81,19 @@ func TestRedactInlineSecretsAndUpstreamExcerpt(t *testing.T) {
 			secret: "sockssecret99",
 		},
 		{
-			name:   "named user proxy url",
+			name:   "named user proxy url redacts both user and pass",
 			input:  "dial http://alice:bobpass@127.0.0.1:8080 failed",
-			secret: "bobpass",
+			secret: "alice",
+		},
+		{
+			name:   "user-only proxy url redacts userinfo",
+			input:  "dial http://onlyuser@127.0.0.1:8080 failed",
+			secret: "onlyuser",
+		},
+		{
+			name:   "accessCode inline json",
+			input:  `{"accessCode": "xy99", "access_code": "zz88"}`,
+			secret: "xy99",
 		},
 		{
 			name:   "cloud115 cookie kv",
@@ -129,6 +141,8 @@ func TestRedactingHandlerMasksStructuredAttrs(t *testing.T) {
 		"cloud115_cookie", "UID=1; CID=2; SEID=3",
 		"fbz_admin_api_token", "admin-tok-val",
 		"X-FBZ-Plugin-Token", "plugin-tok-val",
+		"accessCode", "secret-code-1",
+		"access_code", "secret-code-2",
 		"nested", map[string]any{
 			"api_hash":       "nested-hash-val",
 			"session_string": "nested-sess-val",
@@ -143,6 +157,8 @@ func TestRedactingHandlerMasksStructuredAttrs(t *testing.T) {
 		"SEID=3",
 		"admin-tok-val",
 		"plugin-tok-val",
+		"secret-code-1",
+		"secret-code-2",
 		"nested-hash-val",
 		"nested-sess-val",
 		"nestedpass",

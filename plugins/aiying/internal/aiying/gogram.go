@@ -57,9 +57,6 @@ func parseProxy(raw string) (*url.URL, error) {
 		}
 		u.Host = net.JoinHostPort(u.Hostname(), port)
 	}
-	if u.Scheme == "http" && u.User == nil {
-		u.User = url.UserPassword("", "")
-	}
 	return u, nil
 }
 

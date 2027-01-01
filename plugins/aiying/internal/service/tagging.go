@@ -11,10 +11,17 @@ import (
 	"dev.09a.aiying/internal/aiying"
 )
 
+type ResourceTag struct {
+	Category string `json:"category"`
+	Label    string `json:"label"`
+	Tone     string `json:"tone"`
+}
+
 type panMeta struct {
 	PanType                string
 	PanLabel               string
 	PanTone                string
+	PanHint                string
 	SupportedByFbz         bool
 	SupportedDeliveryModes []string
 	CanPreviewFiles        bool
@@ -27,6 +34,7 @@ func panMetaForKind(kind string) panMeta {
 			PanType:                "115",
 			PanLabel:               "115 网盘",
 			PanTone:                "info",
+			PanHint:                "支持 FBZ 115 转存、拆包补缺与免转存分享",
 			SupportedByFbz:         true,
 			SupportedDeliveryModes: []string{"transfer_missing", "transfer_full", "share_missing", "share_full"},
 			CanPreviewFiles:        false,
@@ -36,6 +44,7 @@ func panMetaForKind(kind string) panMeta {
 			PanType:                "ed2k",
 			PanLabel:               "ED2K 离线",
 			PanTone:                "warning",
+			PanHint:                "支持本地解析文件并提交 115 ED2K 离线下载",
 			SupportedByFbz:         true,
 			SupportedDeliveryModes: []string{"offline_ed2k"},
 			CanPreviewFiles:        true,
@@ -45,6 +54,7 @@ func panMetaForKind(kind string) panMeta {
 			PanType:                "magnet",
 			PanLabel:               "磁力离线",
 			PanTone:                "warning",
+			PanHint:                "支持提交 115 磁力离线下载",
 			SupportedByFbz:         true,
 			SupportedDeliveryModes: []string{"offline_ed2k"},
 			CanPreviewFiles:        false,
@@ -53,7 +63,8 @@ func panMetaForKind(kind string) panMeta {
 		return panMeta{
 			PanType:                "other",
 			PanLabel:               "其他资源",
-			PanTone:                "neutral",
+			PanTone:                "subtle",
+			PanHint:                "暂不支持 FBZ 自动投递",
 			SupportedByFbz:         false,
 			SupportedDeliveryModes: []string{},
 			CanPreviewFiles:        false,
@@ -90,98 +101,98 @@ var (
 	reTotalTag   = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
 )
 
-func extractTags(c aiying.Candidate, mediaType string) []string {
+func extractTags(c aiying.Candidate, mediaType string) []ResourceTag {
 	text := strings.TrimSpace(c.Title + " " + c.RawText + " " + c.Quality)
-	tags := make([]string, 0, 8)
+	tags := make([]ResourceTag, 0, 8)
 	seen := map[string]bool{}
-	add := func(tag string) {
-		if tag != "" && !seen[tag] {
-			seen[tag] = true
-			tags = append(tags, tag)
+	add := func(category, label, tone string) {
+		if label != "" && !seen[label] {
+			seen[label] = true
+			tags = append(tags, ResourceTag{Category: category, Label: label, Tone: tone})
 		}
 	}
 
 	// 1. Resolution
 	switch {
 	case re8K.MatchString(text):
-		add("8K")
+		add("resolution", "8K", "accent")
 	case re4K.MatchString(text):
-		add("4K")
+		add("resolution", "4K", "accent")
 	case re2160P.MatchString(text):
-		add("2160P")
+		add("resolution", "2160P", "accent")
 	case re1080P.MatchString(text):
-		add("1080P")
+		add("resolution", "1080P", "info")
 	case re720P.MatchString(text):
-		add("720P")
+		add("resolution", "720P", "subtle")
 	}
 
 	// 2. Dynamic range
 	if reDV.MatchString(text) {
-		add("杜比视界")
+		add("hdr", "杜比视界", "warning")
 	}
 	if reHDR10Plus.MatchString(text) {
-		add("HDR10+")
+		add("hdr", "HDR10+", "warning")
 	} else if reHDR.MatchString(text) {
-		add("HDR")
+		add("hdr", "HDR", "warning")
 	}
 	if reHLG.MatchString(text) {
-		add("HLG")
+		add("hdr", "HLG", "warning")
 	}
 
 	// 3. Source / medium
 	if reRemux.MatchString(text) {
-		add("REMUX")
+		add("source", "REMUX", "info")
 	}
 	if reDisc.MatchString(text) {
-		add("原盘")
+		add("source", "原盘", "info")
 	} else if reBluRay.MatchString(text) {
-		add("BluRay")
+		add("source", "BluRay", "info")
 	}
 	if reWebDL.MatchString(text) {
-		add("WEB-DL")
+		add("source", "WEB-DL", "info")
 	} else if reWebRip.MatchString(text) {
-		add("WEBRip")
+		add("source", "WEBRip", "subtle")
 	}
 
 	// 4. Audio
 	if reAtmos.MatchString(text) {
-		add("Atmos")
+		add("audio", "Atmos", "subtle")
 	}
 	if reTrueHD.MatchString(text) {
-		add("TrueHD")
+		add("audio", "TrueHD", "subtle")
 	}
 	if reDTSHD.MatchString(text) {
-		add("DTS-HD")
+		add("audio", "DTS-HD", "subtle")
 	}
 	if reDDP.MatchString(text) {
-		add("DDP")
+		add("audio", "DDP", "subtle")
 	}
 	if reCantonese.MatchString(text) {
-		add("国粤双语")
+		add("audio", "国粤双语", "subtle")
 	}
 
 	// 5. Subtitles
 	if reChineseSub.MatchString(text) {
-		add("中字")
+		add("subtitle", "中字", "success")
 	}
 	if reSimpTrad.MatchString(text) {
-		add("简繁")
+		add("subtitle", "简繁", "success")
 	}
 	textWithoutCantonese := reCantonese.ReplaceAllString(text, " ")
 	if reBilingual.MatchString(textWithoutCantonese) {
-		add("双语")
+		add("subtitle", "双语", "success")
 	}
 	if reSpecialSub.MatchString(text) {
-		add("特效")
+		add("subtitle", "特效", "success")
 	}
 	if reEmbedSub.MatchString(text) {
-		add("内封")
+		add("subtitle", "内封", "success")
 	}
 
 	// 6. TV season / episode scope tag
 	if mediaType == "tv" {
 		if scopeTag := formatTVScopeTag(c, text); scopeTag != "" {
-			add(scopeTag)
+			add("scope", scopeTag, "info")
 		}
 	}
 
@@ -225,7 +236,7 @@ func formatTVScopeTag(c aiying.Candidate, text string) string {
 	return ""
 }
 
-func scoreItem(panType string, tags []string) int {
+func scoreItem(panType string, tags []ResourceTag) int {
 	score := 0
 	switch panType {
 	case "115":
@@ -237,7 +248,7 @@ func scoreItem(panType string, tags []string) int {
 	}
 	subBonus := 0
 	for _, tag := range tags {
-		switch tag {
+		switch tag.Label {
 		case "8K":
 			score += 50
 		case "4K", "2160P":

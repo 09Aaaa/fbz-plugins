@@ -10,7 +10,6 @@ type Query struct {
 	MediaType       string
 	TMDBID          int
 	Year            int
-	SeriesID        string
 	Season          int
 	SeasonSpecified bool
 	Episodes        []int
@@ -35,8 +34,6 @@ const (
 	Timeout               Code = "timeout"
 	Failed                Code = "search_failed"
 )
-
-var ErrTransferNotStarted = errors.New("transfer not started")
 
 func Reason(err error) Code {
 	var code Code

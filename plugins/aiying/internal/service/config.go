@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,11 @@ import (
 	"time"
 
 	"dev.09a.aiying/internal/aiying"
+)
+
+const (
+	maxSearchTimeout  = 23 * time.Second
+	syncBudgetReserve = 3 * time.Second
 )
 
 type flexInt int
@@ -81,6 +87,17 @@ type config struct {
 	EnableMagnet  bool    `json:"enable_magnet"`
 }
 
+func hasRequiredInlineConfig(values map[string]json.RawMessage) bool {
+	if len(values) == 0 {
+		return false
+	}
+	c, err := readConfig(values)
+	if err != nil {
+		return false
+	}
+	return c.AppID > 0 && strings.TrimSpace(c.AppHash) != "" && strings.TrimSpace(c.Session) != ""
+}
+
 func readConfig(values map[string]json.RawMessage) (config, error) {
 	c := config{
 		Bot:           "ayclub_bot",
@@ -147,13 +164,23 @@ func (c *config) validate() error {
 	return nil
 }
 
-func (c config) telegram() aiying.Config {
+func (c config) telegram(ctx context.Context) (aiying.Config, error) {
 	timeoutSec := int(c.SearchTimeout)
 	if timeoutSec <= 0 {
-		timeoutSec = 24
+		timeoutSec = 23
 	}
-	if timeoutSec > 25 {
-		timeoutSec = 25
+	timeout := time.Duration(timeoutSec) * time.Second
+	if timeout > maxSearchTimeout {
+		timeout = maxSearchTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		allowed := time.Until(deadline) - syncBudgetReserve
+		if allowed <= 0 {
+			return aiying.Config{}, context.DeadlineExceeded
+		}
+		if timeout > allowed {
+			timeout = allowed
+		}
 	}
 	return aiying.Config{
 		Enabled:      true,
@@ -162,10 +189,10 @@ func (c config) telegram() aiying.Config {
 		Session:      c.Session,
 		Proxy:        c.TGProxy,
 		Bot:          c.botName(),
-		Timeout:      time.Duration(timeoutSec) * time.Second,
+		Timeout:      timeout,
 		MinInterval:  time.Duration(c.MinInterval) * time.Second,
 		MaxPages:     int(c.MaxPages),
 		AllowPack:    true,
 		EnableMagnet: c.EnableMagnet,
-	}
+	}, nil
 }

@@ -250,7 +250,7 @@ func (s *Store) GetResource(ctx context.Context, slug string, now time.Time) (Ca
 	item.CreatedAt = time.Unix(createdUnix, 0).UTC()
 	item.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
 	if expiresUnix <= now.Unix() {
-		_, _ = s.db.ExecContext(ctx, `DELETE FROM resource_cache WHERE slug = ?`, slug)
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM resource_cache WHERE slug = ? AND expires_at <= ?`, slug, now.Unix())
 		return CachedResource{}, false, nil
 	}
 	return item, true, nil

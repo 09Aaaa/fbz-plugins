@@ -44,17 +44,18 @@ type Snapshot struct {
 }
 
 type Engine struct {
-	record func(context.Context, Snapshot, time.Time) error
-	logger *logx.Logger
-	slot   chan struct{}
-	open   OpenConversation
-	now    func() time.Time
-	mu     sync.Mutex
-	state  Snapshot
-	last   time.Time
-	cancel context.CancelFunc
-	active bool
-	closed bool
+	record         func(context.Context, Snapshot, time.Time) error
+	logger         *logx.Logger
+	slot           chan struct{}
+	open           OpenConversation
+	now            func() time.Time
+	mu             sync.Mutex
+	state          Snapshot
+	last           time.Time
+	pendingPersist bool
+	cancel         context.CancelFunc
+	active         bool
+	closed         bool
 }
 
 func NewEngine(open OpenConversation) *Engine {
@@ -90,7 +91,21 @@ func (e *Engine) persistQuota(ctx context.Context) error {
 	e.mu.Lock()
 	state, last := e.snapshotLocked(), e.last
 	e.mu.Unlock()
-	return e.record(ctx, state, last)
+	err := e.record(ctx, state, last)
+	e.mu.Lock()
+	if err != nil {
+		e.pendingPersist = true
+	} else {
+		e.pendingPersist = false
+	}
+	e.mu.Unlock()
+	if err != nil && e.logger != nil {
+		e.logger.WarnContext(ctx, "Aiying quota persistence failed; retaining in-memory lock and will retry",
+			"backoff_reason", state.BackoffReason,
+			"has_backoff", state.BackoffUntil != nil,
+		)
+	}
+	return err
 }
 
 const quotaProbeInterval = 20 * time.Minute
@@ -181,7 +196,7 @@ func (e *Engine) block(until time.Time, reason resources.Code) {
 	}
 }
 
-func (e *Engine) Search(ctx context.Context, cfg Config, q resources.Query) ([]Candidate, error) {
+func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query) ([]Candidate, error) {
 	if !cfg.Enabled {
 		return nil, resources.Disabled
 	}
@@ -204,7 +219,7 @@ func (e *Engine) Search(ctx context.Context, cfg Config, q resources.Query) ([]C
 	if cfg.MaxPages <= 0 {
 		cfg.MaxPages = 3
 	}
-	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
 	defer cancel()
 	select {
 	case e.slot <- struct{}{}:
@@ -221,8 +236,14 @@ func (e *Engine) Search(ctx context.Context, cfg Config, q resources.Query) ([]C
 		return nil, resources.Disabled
 	}
 	state := e.snapshotLocked()
+	retryPersist := e.pendingPersist
 	if state.BackoffUntil != nil {
 		e.mu.Unlock()
+		if retryPersist {
+			retryCtx, retryCancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
+			_ = e.persistQuota(retryCtx)
+			retryCancel()
+		}
 		return nil, state.BackoffReason
 	}
 	wait := e.last.Add(cfg.MinInterval).Sub(e.now())
@@ -233,6 +254,11 @@ func (e *Engine) Search(ctx context.Context, cfg Config, q resources.Query) ([]C
 		e.active, e.cancel = false, nil
 		e.mu.Unlock()
 	}()
+	if retryPersist {
+		if err := e.persistQuota(ctx); err != nil {
+			return nil, resources.Failed
+		}
+	}
 	if wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
@@ -248,7 +274,15 @@ func (e *Engine) Search(ctx context.Context, cfg Config, q resources.Query) ([]C
 		e.block(e.now().Add(time.Duration(flood)), resources.RateLimited)
 		err = resources.RateLimited
 	}
-	accountingCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	acctTimeout := 2 * time.Second
+	if parentDeadline, ok := parentCtx.Deadline(); ok {
+		if rem := time.Until(parentDeadline); rem > 0 {
+			acctTimeout = min(acctTimeout, rem)
+		} else {
+			acctTimeout = 500 * time.Millisecond
+		}
+	}
+	accountingCtx, done := context.WithTimeout(context.WithoutCancel(parentCtx), acctTimeout)
 	defer done()
 	if saveErr := e.persistQuota(accountingCtx); saveErr != nil && err == nil && len(rows) == 0 {
 		err = resources.Failed

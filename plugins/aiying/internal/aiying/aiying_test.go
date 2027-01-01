@@ -657,3 +657,48 @@ func TestGogramConnectionsReuseResetAndUnauthorized(t *testing.T) {
 	}
 	pools.Reset()
 }
+
+func TestMonthlyQuotaPersistFailureLogsWarningRetainsLockAndRetries(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, china)
+	var logs bytes.Buffer
+	var recordCalls atomic.Int32
+	var failPersist atomic.Bool
+	failPersist.Store(true)
+
+	opens := 0
+	engine := NewEngine(func(context.Context, Config) (Conversation, error) {
+		opens++
+		return &fakeConversation{messages: []Message{{ID: 11, Text: "本月搜索次数已用尽，请下月再试"}}}, nil
+	})
+	engine.now = func() time.Time { return now }
+	engine.SetLogger(logx.New(logx.Options{Writer: &logs}))
+	engine.SetQuotaRecorder(func(_ context.Context, _ Snapshot, _ time.Time) error {
+		n := recordCalls.Add(1)
+		// First call is pre-send persist (succeeds), second is post-backoff persist (fails), third is retry (succeeds).
+		if n == 2 && failPersist.Load() {
+			return errors.New("disk busy")
+		}
+		return nil
+	})
+
+	q := resources.Query{Title: "Fixture", MediaType: "movie"}
+	if _, err := engine.Search(ctx, testConfig(), q); !errors.Is(err, resources.MonthlyQuotaExhausted) {
+		t.Fatalf("expected MonthlyQuotaExhausted, got %v", err)
+	}
+	if !strings.Contains(logs.String(), "Aiying quota persistence failed") {
+		t.Fatalf("expected redacted persistence warning log, got %s", logs.String())
+	}
+
+	// Next search MUST stay locked in memory (no second Telegram open) and retry persistence!
+	failPersist.Store(false)
+	if _, err := engine.Search(ctx, testConfig(), q); !errors.Is(err, resources.MonthlyQuotaExhausted) {
+		t.Fatalf("in-memory lock was bypassed after persist failure: %v", err)
+	}
+	if opens != 1 {
+		t.Fatalf("expected 1 Telegram open, got %d", opens)
+	}
+	if recordCalls.Load() < 3 {
+		t.Fatalf("expected persistence retry on locked search, got %d record calls", recordCalls.Load())
+	}
+}

@@ -12,16 +12,18 @@
       "aarch64-unknown-linux-gnu": "bin/fbz-aiying-linux-arm64"
     },
     "sha256": {
-      "x86_64-unknown-linux-gnu": "bb90cc1ae7dd92042cf1c72552308f6b3a9b4cec59f8ec880ad3899b853fc17f",
-      "aarch64-unknown-linux-gnu": "31148f166e38510a638fbd6adefc1f87b6a22ce477a82cc10ac482ce0716bcc0"
+      "x86_64-unknown-linux-gnu": "bd11b331c74626350076a173cac7a9cf6a708c5d70611969c219328e61aab88c",
+      "aarch64-unknown-linux-gnu": "3451ee454dd8d54ab52bd0555bb72aefc9428ccf499aaf818a3e341c90f27eec"
     }
   },
   "permissions": [
     {
-      "key": "admin.menu"
+      "key": "admin.menu",
+      "reason": "在 FBZ 管理后台展示爱影补集工作台与 Telegram 配置入口"
     },
     {
-      "key": "cloud.bridge"
+      "key": "cloud.bridge",
+      "reason": "通过 resource.source.action 原生协议向 FBZ 提供 115 / ED2K / 磁力资源检索与解锁能力"
     }
   ],
   "hooks": [
@@ -101,9 +103,9 @@
     {
       "key": "tg_proxy_url",
       "label": "Telegram 代理",
-      "type": "string",
+      "type": "secret",
       "group": "搜索与限流",
-      "helpText": "支持 HTTP、SOCKS5 或 direct；留空自动复用 FBZ 宿主注入的代理 (_proxyUrl)。"
+      "helpText": "支持 HTTP、SOCKS5 或 direct（可含代理鉴权信息，按密文存储）；留空自动复用 FBZ 宿主注入的代理 (_proxyUrl)。"
     },
     {
       "key": "search_timeout_seconds",

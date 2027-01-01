@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  createPluginServer,
+  verifyDispatchSignature,
+} from "../../sdk/index.mjs";
 import {
   generateKeypair,
   sha256Hex,
@@ -558,6 +563,127 @@ test("validateManifest enforces resource.source.action and resource_source UI bl
   // resource_source UI block without resource.source.action hook
   const noHook = buildResourceSourceManifest({ hooks: [] });
   assert.equal(validateManifest(noHook).valid, false);
+
+  // Permissions accept both string arrays and { key, reason } object arrays
+  const stringPerms = buildResourceSourceManifest({
+    permissions: ["admin.menu", "cloud.bridge"],
+  });
+  assert.equal(validateManifest(stringPerms).valid, true);
+
+  const objectPermsWithReason = buildResourceSourceManifest({
+    permissions: [
+      { key: "admin.menu", reason: "展示管理后台工作台" },
+      { key: "cloud.bridge", reason: "提供资源源同步检索与解锁" },
+    ],
+  });
+  assert.equal(validateManifest(objectPermsWithReason).valid, true);
+
+  const badReasonType = buildResourceSourceManifest({
+    permissions: [{ key: "admin.menu", reason: 123 }, { key: "cloud.bridge" }],
+  });
+  assert.equal(validateManifest(badReasonType).valid, false);
+
+  const dupMixedPerms = buildResourceSourceManifest({
+    permissions: ["admin.menu", { key: "admin.menu", reason: "dup" }, "cloud.bridge"],
+  });
+  assert.equal(validateManifest(dupMixedPerms).valid, false);
+});
+
+test("SDK createPluginServer aligns with Go sidecar: raw/prefixed HMAC, sync without secret header, fail-closed, event/payload", async () => {
+  const sigSecret = "sdk-sync-hmac-secret";
+  const bodyObj = {
+    pluginId: "dev.09a.test",
+    event: "resource.source.action",
+    handler: "source.action",
+    payload: { action: "checkin", actor: { fbzUserId: "u1" } },
+  };
+  const bodyBuf = Buffer.from(JSON.stringify(bodyObj), "utf8");
+
+  function signHeaders(secret, rawBody, { rawHex = false } = {}) {
+    const ts = String(Math.floor(Date.now() / 1000));
+    const bodySha = crypto.createHash("sha256").update(rawBody).digest("hex");
+    const canonical = ["v1", ts, "dev.09a.test", "idem-sdk", bodySha].join("\n");
+    const hexDigest = crypto.createHmac("sha256", secret).update(canonical, "utf8").digest("hex");
+    return {
+      "Content-Type": "application/json",
+      "X-FBZ-Plugin-Id": "dev.09a.test",
+      "X-FBZ-Plugin-Idempotency-Key": "idem-sdk",
+      "X-FBZ-Plugin-Signature-Version": "v1",
+      "X-FBZ-Plugin-Signature-Timestamp": ts,
+      "X-FBZ-Plugin-Body-Sha256": bodySha,
+      "X-FBZ-Plugin-Signature": rawHex ? hexDigest : `sha256=${hexDigest}`,
+    };
+  }
+
+  // Raw 64-hex and sha256= both verified; double prefix rejected.
+  assert.equal(verifyDispatchSignature(sigSecret, bodyBuf, signHeaders(sigSecret, bodyBuf, { rawHex: true })), true);
+  assert.equal(verifyDispatchSignature(sigSecret, bodyBuf, signHeaders(sigSecret, bodyBuf, { rawHex: false })), true);
+  const dblPrefix = signHeaders(sigSecret, bodyBuf, { rawHex: false });
+  dblPrefix["X-FBZ-Plugin-Signature"] = `sha256=${dblPrefix["X-FBZ-Plugin-Signature"]}`;
+  assert.equal(verifyDispatchSignature(sigSecret, bodyBuf, dblPrefix), false);
+
+  // 1. Server with only `secret` accepts pure v1 HMAC sync call WITHOUT X-FBZ-Plugin-Secret header.
+  const s1 = createPluginServer({
+    host: "127.0.0.1",
+    port: 0,
+    secret: sigSecret,
+    handlers: {
+      "source.action": async (ctx) => ({ ok: true, event: ctx.hookEvent, action: ctx.request.action }),
+    },
+  });
+  const addr1 = await s1.listen();
+  try {
+    const base = `http://127.0.0.1:${addr1.port}`;
+    const rawHexRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: signHeaders(sigSecret, bodyBuf, { rawHex: true }),
+      body: bodyBuf,
+    });
+    assert.equal(rawHexRes.status, 200);
+    assert.deepEqual(await rawHexRes.json(), { ok: true, event: "resource.source.action", action: "checkin" });
+
+    // Conflicting top-level event and hookEvent rejected with 400.
+    const conflictBody = Buffer.from(JSON.stringify({
+      event: "resource.source.action",
+      hookEvent: "scheduler.tick",
+      handler: "source.action",
+    }), "utf8");
+    const conflictRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: signHeaders(sigSecret, conflictBody, { rawHex: true }),
+      body: conflictBody,
+    });
+    assert.equal(conflictRes.status, 400);
+  } finally {
+    await s1.close();
+  }
+
+  // 2. Server with `signatureSecret` configured (default requireSignature omitted) fails closed on unsigned requests.
+  const s2 = createPluginServer({
+    host: "127.0.0.1",
+    port: 0,
+    signatureSecret: sigSecret,
+    handlers: { "source.action": async () => ({ ok: true }) },
+  });
+  const addr2 = await s2.listen();
+  try {
+    const base = `http://127.0.0.1:${addr2.port}`;
+    const unsignedRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bodyBuf,
+    });
+    assert.equal(unsignedRes.status, 401);
+
+    const signedRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: signHeaders(sigSecret, bodyBuf, { rawHex: true }),
+      body: bodyBuf,
+    });
+    assert.equal(signedRes.status, 200);
+  } finally {
+    await s2.close();
+  }
 });
 
 test("validateManifest checks menu.weight, configSchema types/metadata/showWhen, and uiBlocks rules", () => {

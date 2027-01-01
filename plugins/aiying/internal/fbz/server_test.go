@@ -14,18 +14,26 @@ import (
 	"time"
 )
 
-func signedWithID(req *http.Request, body, secret, pluginID string, now time.Time) {
+func signedWithMode(req *http.Request, body, secret, pluginID string, now time.Time, rawHex bool) {
 	ts := strconv.FormatInt(now.Unix(), 10)
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
 	mac := hmac.New(sha256.New, []byte(secret))
 	fmt.Fprint(mac, strings.Join([]string{"v1", ts, pluginID, "evt-1", digest}, "\n"))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	if !rawHex {
+		sig = "sha256=" + sig
+	}
 	for name, value := range map[string]string{
 		"X-FBZ-Plugin-Signature-Version": "v1", "X-FBZ-Plugin-Signature-Timestamp": ts,
-		"X-FBZ-Plugin-Body-SHA256": strings.ToUpper(digest), "X-FBZ-Plugin-Signature": "sha256=" + hex.EncodeToString(mac.Sum(nil)),
+		"X-FBZ-Plugin-Body-SHA256": strings.ToUpper(digest), "X-FBZ-Plugin-Signature": sig,
 		"X-FBZ-Plugin-Id": pluginID, "X-FBZ-Plugin-Idempotency-Key": "evt-1",
 	} {
 		req.Header.Set(name, value)
 	}
+}
+
+func signedWithID(req *http.Request, body, secret, pluginID string, now time.Time) {
+	signedWithMode(req, body, secret, pluginID, now, false)
 }
 
 func signed(req *http.Request, body, secret string, now time.Time) {
@@ -42,10 +50,11 @@ func TestServerAuthAndEnvelopes(t *testing.T) {
 	})
 	health := httptest.NewRecorder()
 	h.ServeHTTP(health, httptest.NewRequest("GET", "/health", nil))
-	if health.Code != 200 || strings.TrimSpace(health.Body.String()) != `{"ok":true}` {
-		t.Fatal(health)
+	if health.Code != 200 || strings.TrimSpace(health.Body.String()) != `{"ok":true,"pluginId":"dev.09a.aiying"}` {
+		t.Fatalf("unexpected health response: code=%d body=%s", health.Code, health.Body.String())
 	}
 	body := `{"hookEvent":"resource.source.action","request":{"action":"search","actor":{"fbzUserId":"u1"},"readOnly":true},"dryRun":true,"config":{"any":"value"}}`
+	eventOnlyBody := `{"event":"resource.source.action","request":{"action":"checkin","actor":{"fbzUserId":"u1"}}}`
 	tests := []struct {
 		name, path, raw string
 		code            int
@@ -54,8 +63,25 @@ func TestServerAuthAndEnvelopes(t *testing.T) {
 	}{
 		{"no auth", "/dispatch", body, 401, false, nil},
 		{"secret on /dispatch", "/dispatch", body, 200, false, func(r *http.Request) { r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret") }},
-		{"signed on /dispatch", "/dispatch", body, 200, false, func(r *http.Request) { signed(r, body, "fixture-secret", time.Now()) }},
-		{"signed on /hook compat", "/hook", body, 200, false, func(r *http.Request) { signed(r, body, "fixture-secret", time.Now()) }},
+		{"signed sha256= on /dispatch without secret header", "/dispatch", body, 200, false, func(r *http.Request) { signedWithMode(r, body, "fixture-secret", PluginID, time.Now(), false) }},
+		{"signed raw hex on /dispatch without secret header", "/dispatch", body, 200, false, func(r *http.Request) { signedWithMode(r, body, "fixture-secret", PluginID, time.Now(), true) }},
+		{"signed on /hook compat", "/hook", eventOnlyBody, 200, false, func(r *http.Request) { signedWithMode(r, eventOnlyBody, "fixture-secret", PluginID, time.Now(), true) }},
+		{"double sha256= prefix rejected", "/dispatch", body, 401, false, func(r *http.Request) {
+			signedWithMode(r, body, "fixture-secret", PluginID, time.Now(), false)
+			r.Header.Set("X-FBZ-Plugin-Signature", "sha256="+r.Header.Get("X-FBZ-Plugin-Signature"))
+		}},
+		{"empty signature header rejected", "/dispatch", body, 401, false, func(r *http.Request) {
+			r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret")
+			r.Header["X-Fbz-Plugin-Signature"] = []string{""}
+		}},
+		{"duplicate signature header rejected", "/dispatch", body, 401, false, func(r *http.Request) {
+			signedWithMode(r, body, "fixture-secret", PluginID, time.Now(), true)
+			r.Header.Add("X-FBZ-Plugin-Signature", r.Header.Get("X-FBZ-Plugin-Signature"))
+		}},
+		{"duplicate secret header rejected", "/dispatch", body, 401, false, func(r *http.Request) {
+			r.Header.Add("X-FBZ-Plugin-Secret", "fixture-secret")
+			r.Header.Add("X-FBZ-Plugin-Secret", "fixture-secret")
+		}},
 		{"expired", "/dispatch", body, 401, false, func(r *http.Request) { signed(r, body, "fixture-secret", time.Now().Add(-301*time.Second)) }},
 		{"future", "/dispatch", body, 401, false, func(r *http.Request) { signed(r, body, "fixture-secret", time.Now().Add(301*time.Second)) }},
 		{"tampered", "/dispatch", body + " ", 401, false, func(r *http.Request) { signed(r, body, "fixture-secret", time.Now()) }},
@@ -69,8 +95,9 @@ func TestServerAuthAndEnvelopes(t *testing.T) {
 			r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret")
 		}},
 		{"invalid json", "/dispatch", "[]", 400, false, func(r *http.Request) { r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret") }},
+		{"conflicting event and hookEvent", "/dispatch", `{"event":"resource.source.action","hookEvent":"scheduler.tick","handler":"aiying.action"}`, 400, false, func(r *http.Request) { r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret") }},
 		{"unknown handler", "/dispatch", `{"handler":"legacy.removed"}`, 404, false, func(r *http.Request) { r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret") }},
-		{"explicit handler with token", "/dispatch", `{"handler":"aiying.action","payload":{"action":"checkin","actor":{"userId":"u2"},"readOnly":true}}`, 200, false,
+		{"explicit handler with lazy host resolver", "/dispatch", `{"handler":"aiying.action","payload":{"action":"checkin","actor":{"userId":"u2"},"readOnly":true}}`, 200, false,
 			func(r *http.Request) {
 				r.Header.Set("X-FBZ-Plugin-Secret", "fixture-secret")
 				r.Header.Set("X-FBZ-Plugin-Token", "fixture-token")
@@ -91,19 +118,45 @@ func TestServerAuthAndEnvelopes(t *testing.T) {
 				t.Fatalf("status %d response %s", w.Code, w.Body.String())
 			}
 			switch tc.name {
-			case "signed on /dispatch":
+			case "signed raw hex on /dispatch without secret header":
 				if !last.ReadOnly || !last.DryRun || last.Handler != "aiying.action" || last.IdempotencyKey != "evt-1" {
 					t.Fatal(last)
 				}
-			case "explicit handler with token":
-				if last.Host == nil || last.Host.token != "fixture-token" || !last.ReadOnly || last.Handler != "aiying.action" {
+			case "signed on /hook compat":
+				if last.Event != "resource.source.action" || last.Handler != "aiying.action" {
 					t.Fatal(last)
+				}
+			case "explicit handler with lazy host resolver":
+				host, err := last.ResolveHost()
+				if err != nil || host == nil || host.token != "fixture-token" || !last.ReadOnly || last.Handler != "aiying.action" {
+					t.Fatalf("host=%v err=%v last=%+v", host, err, last)
 				}
 			}
 		})
 	}
-	if calls != 4 {
+	if calls != 5 {
 		t.Fatalf("dispatched %d calls", calls)
+	}
+}
+
+func TestServerLazyHostResolverDoesNotBlockWithoutBaseURL(t *testing.T) {
+	var resolvedErr error
+	h := NewServer(ServerOptions{PluginSecret: "sec"}, func(_ context.Context, inv Invocation) (any, error) {
+		// Handler does NOT need HostAPI (inline config is complete), so server must NOT fail 400!
+		_, resolvedErr = inv.ResolveHost()
+		return map[string]bool{"ok": true}, nil
+	})
+	req := httptest.NewRequest(http.MethodPost, "/dispatch", strings.NewReader(`{"handler":"aiying.action","request":{"action":"checkin","actor":{"fbzUserId":"u1"}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-FBZ-Plugin-Secret", "sec")
+	req.Header.Set("X-FBZ-Plugin-Token", "short-lived-token")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when HostBaseURL omitted with token header, got %d %s", rec.Code, rec.Body.String())
+	}
+	if resolvedErr == nil {
+		t.Fatal("expected lazy ResolveHost() to fail when HostBaseURL is missing")
 	}
 }
 
@@ -129,15 +182,15 @@ func TestServerDualSecretsNoBypassAndFailClosed(t *testing.T) {
 		return rec
 	}
 
-	// 1. Dual secrets work independently, and sync invoker HMAC signed with PluginSecret also works.
+	// 1. Dual secrets work independently, and sync invoker raw/prefixed HMAC signed with PluginSecret works.
 	if rec := do(h, "/dispatch", func(r *http.Request) { r.Header.Set("X-FBZ-Plugin-Secret", "shared-plugin-secret") }); rec.Code != 200 {
 		t.Fatalf("plugin secret alone failed: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := do(h, "/dispatch", func(r *http.Request) { signed(r, body, "separate-hmac-key", time.Now()) }); rec.Code != 200 {
 		t.Fatalf("sig secret alone failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := do(h, "/dispatch", func(r *http.Request) { signed(r, body, "shared-plugin-secret", time.Now()) }); rec.Code != 200 {
-		t.Fatalf("HMAC with plugin secret failed: %d %s", rec.Code, rec.Body.String())
+	if rec := do(h, "/dispatch", func(r *http.Request) { signedWithMode(r, body, "shared-plugin-secret", PluginID, time.Now(), true) }); rec.Code != 200 {
+		t.Fatalf("raw hex HMAC with plugin secret failed: %d %s", rec.Code, rec.Body.String())
 	}
 	// 2. Valid secret MUST NOT bypass invalid/expired/partial HMAC signature
 	if rec := do(h, "/dispatch", func(r *http.Request) {
@@ -152,12 +205,18 @@ func TestServerDualSecretsNoBypassAndFailClosed(t *testing.T) {
 	}); rec.Code != 401 {
 		t.Fatalf("valid secret bypassed invalid HMAC: %d %s", rec.Code, rec.Body.String())
 	}
-	// 3. Valid HMAC MUST NOT bypass wrong X-FBZ-Plugin-Secret if header is sent
+	// 3. Valid HMAC MUST NOT bypass wrong or empty X-FBZ-Plugin-Secret if header is sent
 	if rec := do(h, "/dispatch", func(r *http.Request) {
 		r.Header.Set("X-FBZ-Plugin-Secret", "wrong-secret")
 		signed(r, body, "separate-hmac-key", time.Now())
 	}); rec.Code != 401 {
 		t.Fatalf("valid HMAC bypassed wrong secret header: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(h, "/dispatch", func(r *http.Request) {
+		r.Header["X-Fbz-Plugin-Secret"] = []string{""}
+		signed(r, body, "separate-hmac-key", time.Now())
+	}); rec.Code != 401 {
+		t.Fatalf("valid HMAC bypassed empty secret header: %d %s", rec.Code, rec.Body.String())
 	}
 	// 4. Mismatched X-FBZ-Plugin-Id rejected with 401 even when body pluginId matches
 	if rec := do(h, "/dispatch", func(r *http.Request) {

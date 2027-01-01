@@ -24,17 +24,17 @@ var (
 	reCookieHeader       = regexp.MustCompile(`(?im)\b([a-z0-9_-]*(?:set-)?cookie\s*[:=]\s*)([^\r\n]+)`)
 	reAuthHeader         = regexp.MustCompile(`(?im)\b(authorization\s*[:=]\s*)([^\r\n,"'&;\]\)\}]+)`)
 	reKeyValueSecret     = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|api[_-]?key|api[_-]?hash|password|passwd|pwd|secret|access[_-]?key|session(?:[_-]?(?:id|string))?|access[_-]?code|receive[_-]?code|passcode))(\s*[=:]\s*)([^\s&;,"'\]\)\}]+)`)
-	reURLBasicAuth       = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]*):([^@/\s]+)@`)
+	reURLBasicAuth       = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^@/\s]+)@`)
 )
 
 // RedactInlineSecrets masks secret-like patterns embedded inside free-form strings or error messages
 // (e.g. sk-*, Bearer/Basic tokens, multi-segment cookies, JSON-quoted credentials,
-// token=..., password=..., api_key=..., and URL basic auth credentials).
+// token=..., password=..., api_key=..., and URL userinfo credentials).
 func RedactInlineSecrets(s string) string {
 	if s == "" {
 		return s
 	}
-	out := reURLBasicAuth.ReplaceAllString(s, "${1}${2}:"+RedactedValue+"@")
+	out := reURLBasicAuth.ReplaceAllString(s, "${1}"+RedactedValue+"@")
 	out = reJSONQuotedSecret.ReplaceAllString(out, "${1}"+RedactedValue+"${3}")
 	out = reEscapedJSONSecret.ReplaceAllString(out, "${1}"+RedactedValue+"${3}")
 	out = reSingleQuotedSecret.ReplaceAllString(out, "${1}"+RedactedValue+"${3}")
@@ -190,6 +190,9 @@ func IsSensitiveKey(key string) bool {
 		"proxyurl",
 		"access_key",
 		"accesskey",
+		"access_code",
+		"access-code",
+		"accesscode",
 		"dsn",
 		"signature",
 	}

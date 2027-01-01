@@ -106,3 +106,60 @@ func TestParseMovieNoTitleFiltersTVAndConflictTMDB(t *testing.T) {
 		t.Fatalf("unexpected movie candidates: %+v", rows)
 	}
 }
+
+func TestParseUnifiedMediaTypeConflictTMDBAndPasscodeConsumption(t *testing.T) {
+	// 1. [电影] ED2K must NOT leak into full-TV search; conflicting trailing TMDB ID excluded even with Title set.
+	ed2kMovie := "ed2k://|file|Dune.2024.2160p.mkv|1073741824|0123456789abcdef0123456789abcdef|/"
+	msgTV := Message{
+		Text: "[电影] 沙丘2 2160p\n" + ed2kMovie + "\n" +
+			"三体 S01 全集 4K https://115.com/s/validtv\n" +
+			"三体 S01 全集 4K https://115.com/s/conflicttv TMDB:99999\n",
+	}
+	tvRows := Parse(msgTV, resources.Query{Title: "三体", MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(tvRows) != 1 || tvRows[0].URL != "https://115.com/s/validtv" {
+		t.Fatalf("expected only validtv, got %+v", tvRows)
+	}
+	tvNoTitle := Parse(msgTV, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(tvNoTitle) != 1 || tvNoTitle[0].URL != "https://115.com/s/validtv" {
+		t.Fatalf("[电影] ED2K or conflicting TMDB leaked into TV search: %+v", tvNoTitle)
+	}
+
+	// 2. Movie search rejects TV series markers (全30集, 更至14集, 更新至10集, 全集, 第2季).
+	msgMovie := Message{
+		Text: "沙丘2 2160p REMUX https://115.com/s/realmovie\n" +
+			"沙丘 全30集 4K https://115.com/s/skip1\n" +
+			"沙丘 更至14集 4K https://115.com/s/skip2\n" +
+			"沙丘 更新至10集 4K https://115.com/s/skip3\n" +
+			"沙丘 全集 4K https://115.com/s/skip4\n" +
+			"沙丘 第2季 4K https://115.com/s/skip5\n",
+	}
+	movieRows := Parse(msgMovie, resources.Query{MediaType: "movie", TMDBID: 693134}, true, true)
+	if len(movieRows) != 1 || movieRows[0].URL != "https://115.com/s/realmovie" {
+		t.Fatalf("TV series items leaked into movie search: %+v", movieRows)
+	}
+
+	// 3. Passcode consumption: unified charset (_ / - and >12 chars), Telegram hidden entity next-line passcode,
+	//    and consumed passcode line NEVER reused as title or password for following bare link.
+	entityText := "三体 S01 4K\n提取码：ab_1-234567890\nhttps://115.com/s/barelink\n"
+	msgPass := Message{
+		Text: entityText,
+		Entities: []Entity{
+			{Label: "三体 S01 4K", URL: "https://115cdn.com/s/hidden1", Offset: 0},
+		},
+	}
+	passRows := Parse(msgPass, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(passRows) != 2 {
+		t.Fatalf("expected 2 links, got %d: %+v", len(passRows), passRows)
+	}
+	if passRows[0].URL != "https://115cdn.com/s/hidden1" || passRows[0].Password != "ab_1-234567890" {
+		t.Fatalf("hidden entity did not receive next-line unified passcode: %+v", passRows[0])
+	}
+	if passRows[1].URL != "https://115.com/s/barelink" || passRows[1].Password != "" || strings.Contains(passRows[1].Title, "提取码") {
+		t.Fatalf("consumed passcode line leaked into subsequent bare link: %+v", passRows[1])
+	}
+
+	// 4. CleanDisplayTitle strips embedded passcode snippets cleanly.
+	if got := CleanDisplayTitle("三体 S01 4K (提取码: ab_12) 杜比视界"); got != "三体 S01 4K 杜比视界" {
+		t.Fatalf("CleanDisplayTitle unexpected: %q", got)
+	}
+}

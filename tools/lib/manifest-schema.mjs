@@ -444,18 +444,27 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
       }
       const seenPermScope = new Set();
       manifest.permissions.forEach((entry, idx) => {
-        if (!isPlainObject(entry)) {
-          errors.push(`permissions[${idx}] must be an object`);
+        let key;
+        let scope = "";
+        if (typeof entry === "string") {
+          key = entry;
+        } else if (isPlainObject(entry)) {
+          key = entry.key;
+          scope = entry.scope === undefined || entry.scope === null ? "" : entry.scope;
+          if (typeof scope !== "string") {
+            errors.push(`permissions[${idx}].scope must be a string when provided`);
+            return;
+          }
+          if (entry.reason !== undefined && entry.reason !== null && typeof entry.reason !== "string") {
+            errors.push(`permissions[${idx}].reason must be a string when provided`);
+            return;
+          }
+        } else {
+          errors.push(`permissions[${idx}] must be a permission string or an object`);
           return;
         }
-        const key = entry.key;
         if (typeof key !== "string" || !PERMISSION_SET.has(key)) {
           errors.push(`permissions[${idx}].key "${String(key)}" is not an official permission`);
-          return;
-        }
-        const scope = entry.scope === undefined || entry.scope === null ? "" : entry.scope;
-        if (typeof scope !== "string") {
-          errors.push(`permissions[${idx}].scope must be a string when provided`);
           return;
         }
         const composite = `${key}\0${scope}`;

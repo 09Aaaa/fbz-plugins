@@ -94,10 +94,13 @@ func (a actionActor) valid() bool {
 }
 
 type Profile struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
-	Nickname string `json:"nickname"`
-	Points   *int   `json:"points"`
+	ID             string  `json:"id"`
+	Username       string  `json:"username"`
+	Nickname       string  `json:"nickname"`
+	AvatarURL      *string `json:"avatarUrl"`
+	Points         *int    `json:"points"`
+	Level          *string `json:"level"`
+	CheckedInToday *bool   `json:"checkedInToday"`
 }
 
 type StatusBadge struct {
@@ -112,28 +115,39 @@ type SharerInfo struct {
 }
 
 type SearchItem struct {
-	Slug                   string      `json:"slug"`
-	Title                  string      `json:"title"`
-	PanType                string      `json:"panType"`
-	PanLabel               string      `json:"panLabel"`
-	PanTone                string      `json:"panTone"`
-	SupportedByFbz         bool        `json:"supportedByFbz"`
-	SupportedDeliveryModes []string    `json:"supportedDeliveryModes"`
-	CanPreviewFiles        bool        `json:"canPreviewFiles"`
-	Size                   string      `json:"size"`
-	SizeText               string      `json:"sizeText"`
-	Tags                   []string    `json:"tags"`
-	UnlockPoints           int         `json:"unlockPoints"`
-	EffectivePoints        int         `json:"effectivePoints"`
-	IsUnlocked             bool        `json:"isUnlocked"`
-	PointsLabel            string      `json:"pointsLabel"`
-	PointsTone             string      `json:"pointsTone"`
-	ValidateStatus         string      `json:"validateStatus"`
-	StatusBadge            StatusBadge `json:"statusBadge"`
-	Sharer                 SharerInfo  `json:"sharer"`
-	Season                 int         `json:"season,omitempty"`
-	Episodes               []int       `json:"episodes,omitempty"`
-	Through                int         `json:"through,omitempty"`
+	Slug                   string        `json:"slug"`
+	Title                  string        `json:"title"`
+	ShareSize              *string       `json:"shareSize"`
+	Size                   string        `json:"size"`
+	SizeText               string        `json:"sizeText"`
+	PanType                string        `json:"panType"`
+	PanLabel               string        `json:"panLabel"`
+	PanTone                string        `json:"panTone"`
+	PanHint                string        `json:"panHint"`
+	SupportedByFbz         bool          `json:"supportedByFbz"`
+	SupportedDeliveryModes []string      `json:"supportedDeliveryModes"`
+	CanPreviewFiles        bool          `json:"canPreviewFiles"`
+	Tags                   []ResourceTag `json:"tags"`
+	Score                  int           `json:"score"`
+	IsOfficial             bool          `json:"isOfficial"`
+	UnlockPoints           int           `json:"unlockPoints"`
+	EffectivePoints        int           `json:"effectivePoints"`
+	IsUnlocked             bool          `json:"isUnlocked"`
+	PointsLabel            string        `json:"pointsLabel"`
+	PointsTone             string        `json:"pointsTone"`
+	ValidateStatus         string        `json:"validateStatus"`
+	StatusBadge            StatusBadge   `json:"statusBadge"`
+	ValidateMessage        *string       `json:"validateMessage"`
+	LastValidatedAt        *string       `json:"lastValidatedAt"`
+	UnlockedUsersCount     int           `json:"unlockedUsersCount"`
+	Remark                 *string       `json:"remark"`
+	MediaURL               *string       `json:"mediaUrl"`
+	CreatedAt              *string       `json:"createdAt"`
+	UpdatedAt              *string       `json:"updatedAt"`
+	Sharer                 SharerInfo    `json:"sharer"`
+	Season                 int           `json:"season,omitempty"`
+	Episodes               []int         `json:"episodes,omitempty"`
+	Through                int           `json:"through,omitempty"`
 }
 
 func (s *Service) Handle(ctx context.Context, in fbz.Invocation) (any, error) {
@@ -149,41 +163,68 @@ func (s *Service) Handle(ctx context.Context, in fbz.Invocation) (any, error) {
 		return errResponse("unauthorized", "缺少 FBZ 用户标识"), nil
 	}
 
-	configValues := in.Config
-	if len(configValues) == 0 && in.Host != nil {
-		values, err := in.Host.Config(ctx)
-		if err != nil {
-			return errResponse("configuration_error", "无法读取插件配置"), nil
-		}
-		configValues = values
-	}
-
-	cfg, cfgErr := readConfig(configValues)
-	if cfgErr == nil {
-		cfgErr = cfg.validate()
-	}
-
+	noNetwork := in.DryRun || in.ReadOnly || req.DryRun || req.ReadOnly
 	action := strings.TrimSpace(req.Action)
+
+	// Dispatch by action BEFORE any optional HostAPI config fetch so local,
+	// read-only, dryRun, and unsupported actions never trigger network I/O.
 	switch action {
-	case "auth_status":
-		return s.handleAuthStatus(cfg, cfgErr), nil
-	case "me":
-		return s.handleMe(cfg, cfgErr), nil
 	case "checkin":
 		return okResponse(map[string]any{
 			"message": "爱影渠道免签到，搜索免费（受月度次数限制）",
 		}), nil
 	case "auth_start", "auth_poll", "auth_revoke":
 		return errResponse("unsupported_action", "爱影插件通过 Telegram StringSession 认证，请在左侧「Telegram 配置」页面填写、更新或清空凭据"), nil
-	case "search":
-		return s.handleSearch(ctx, in, req, cfg, cfgErr), nil
 	case "preview_files":
 		return s.handlePreviewFiles(ctx, req.Payload), nil
 	case "unlock":
 		return s.handleUnlock(ctx, req.Payload), nil
+	case "auth_status":
+		cfg, cfgErr, fetchErr := s.loadConfig(ctx, in, noNetwork)
+		if fetchErr != nil {
+			return errResponse("configuration_error", "无法读取插件配置"), nil
+		}
+		return s.handleAuthStatus(cfg, cfgErr), nil
+	case "me":
+		cfg, cfgErr, fetchErr := s.loadConfig(ctx, in, noNetwork)
+		if fetchErr != nil {
+			return errResponse("configuration_error", "无法读取插件配置"), nil
+		}
+		return s.handleMe(cfg, cfgErr), nil
+	case "search":
+		return s.handleSearch(ctx, in, req, noNetwork), nil
 	default:
-		return errResponse("unsupported_action", fmt.Sprintf("不支持的资源源操作：%s", action)), nil
+		return errResponse("unsupported_action", "不支持的资源源动作"), nil
 	}
+}
+
+func (s *Service) loadConfig(ctx context.Context, in fbz.Invocation, noNetwork bool) (config, error, error) {
+	configValues := in.Config
+	if !noNetwork && !hasRequiredInlineConfig(configValues) {
+		host, err := in.ResolveHost()
+		if err != nil {
+			return config{}, nil, err
+		}
+		if host != nil {
+			fetched, err := host.Config(ctx)
+			if err != nil {
+				return config{}, nil, err
+			}
+			merged := make(map[string]json.RawMessage, len(fetched)+len(configValues))
+			for k, v := range fetched {
+				merged[k] = v
+			}
+			for k, v := range configValues {
+				merged[k] = v
+			}
+			configValues = merged
+		}
+	}
+	cfg, cfgErr := readConfig(configValues)
+	if cfgErr == nil {
+		cfgErr = cfg.validate()
+	}
+	return cfg, cfgErr, nil
 }
 
 func (s *Service) buildProfile(cfg config) (Profile, aiying.Snapshot) {
@@ -203,31 +244,38 @@ func (s *Service) buildProfile(cfg config) (Profile, aiying.Snapshot) {
 		}
 	}
 	return Profile{
-		ID:       "aiying-tg",
-		Username: "@" + bot,
-		Nickname: nickname,
-		Points:   snap.Remaining,
+		ID:             "aiying-tg",
+		Username:       "@" + bot,
+		Nickname:       nickname,
+		AvatarURL:      nil,
+		Points:         snap.Remaining,
+		Level:          nil,
+		CheckedInToday: nil,
 	}, snap
 }
 
 func (s *Service) handleAuthStatus(cfg config, cfgErr error) ActionResponse {
 	if cfgErr != nil {
 		return okResponse(map[string]any{
-			"bridgeReady": false,
-			"connected":   false,
-			"bound":       false,
-			"status":      "unbound",
-			"message":     cfgErr.Error(),
-			"profile":     nil,
+			"bridgeReady":     false,
+			"connected":       false,
+			"bound":           false,
+			"status":          "unbound",
+			"authMode":        "session_configured",
+			"sessionVerified": false,
+			"message":         cfgErr.Error(),
+			"profile":         nil,
 		})
 	}
 	profile, snap := s.buildProfile(cfg)
 	data := map[string]any{
-		"bridgeReady": true,
-		"connected":   true,
-		"bound":       true,
-		"status":      "active",
-		"profile":     profile,
+		"bridgeReady":     true,
+		"connected":       true,
+		"bound":           true,
+		"status":          "active",
+		"authMode":        "session_configured",
+		"sessionVerified": false,
+		"profile":         profile,
 	}
 	if snap.BackoffUntil != nil && snap.BackoffUntil.After(s.now()) {
 		data["backoffReason"] = string(snap.BackoffReason)
@@ -242,12 +290,17 @@ func (s *Service) handleMe(cfg config, cfgErr error) ActionResponse {
 	}
 	profile, snap := s.buildProfile(cfg)
 	data := map[string]any{
-		"id":           profile.ID,
-		"username":     profile.Username,
-		"nickname":     profile.Nickname,
-		"points":       profile.Points,
-		"queriesToday": snap.Queries,
-		"quotaDay":     snap.Day,
+		"id":              profile.ID,
+		"username":        profile.Username,
+		"nickname":        profile.Nickname,
+		"avatarUrl":       profile.AvatarURL,
+		"points":          profile.Points,
+		"level":           profile.Level,
+		"checkedInToday":  profile.CheckedInToday,
+		"authMode":        "session_configured",
+		"sessionVerified": false,
+		"queriesToday":    snap.Queries,
+		"quotaDay":        snap.Day,
 	}
 	if snap.BackoffUntil != nil && snap.BackoffUntil.After(s.now()) {
 		data["backoffReason"] = string(snap.BackoffReason)
@@ -268,7 +321,7 @@ type searchPayload struct {
 	ReadOnly  bool    `json:"readOnly"`
 }
 
-func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actionRequest, cfg config, cfgErr error) ActionResponse {
+func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actionRequest, noNetwork bool) ActionResponse {
 	var payload searchPayload
 	if len(req.Payload) > 0 && json.Unmarshal(req.Payload, &payload) != nil {
 		return errResponse("invalid_argument", "搜索参数格式无效")
@@ -278,7 +331,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		return errResponse("invalid_argument", "mediaType 必须为 movie 或 tv，且 tmdbId 必须为正整数")
 	}
 
-	if in.DryRun || in.ReadOnly || req.DryRun || req.ReadOnly || payload.DryRun || payload.ReadOnly {
+	if noNetwork || payload.DryRun || payload.ReadOnly {
 		return okResponse(map[string]any{
 			"dryRun":    true,
 			"mediaType": mediaType,
@@ -289,8 +342,17 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		})
 	}
 
+	cfg, cfgErr, fetchErr := s.loadConfig(ctx, in, false)
+	if fetchErr != nil {
+		return errResponse("configuration_error", "无法读取插件配置")
+	}
 	if cfgErr != nil {
 		return errResponse("unauthorized", cfgErr.Error())
+	}
+
+	tgCfg, err := cfg.telegram(ctx)
+	if err != nil {
+		return s.mapSearchError(resources.Reason(err))
 	}
 
 	limit := int(payload.Limit)
@@ -308,7 +370,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		Limit:           limit,
 	}
 
-	candidates, err := s.search.Search(ctx, cfg.telegram(), q)
+	candidates, err := s.search.Search(ctx, tgCfg, q)
 	if err != nil {
 		code := resources.Reason(err)
 		if code == resources.NoMatch {
@@ -324,6 +386,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 	}
 
 	now := s.now()
+	nowRFC3339 := now.UTC().Format(time.RFC3339)
 	expiresAt := now.Add(store.DefaultCacheTTL)
 	botHandle := "@" + cfg.botName()
 
@@ -340,34 +403,53 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		slug := makeSlug(mediaType, int(payload.TMDBID), c)
 		fullURL := buildFullURL(meta.PanType, c.URL, c.Password)
 		tags := extractTags(c, mediaType)
-		title := strings.TrimSpace(c.Title)
+		score := scoreItem(meta.PanType, tags)
+		title := aiying.CleanDisplayTitle(c.Title)
 		if title == "" {
 			title = fmt.Sprintf("爱影资源 #%d", int(payload.TMDBID))
 		}
 		sizeText := strings.TrimSpace(c.Size)
+		var shareSize *string
+		if sizeText != "" {
+			sz := sizeText
+			shareSize = &sz
+		}
+		createdStr := nowRFC3339
+		updatedStr := nowRFC3339
 
 		item := SearchItem{
 			Slug:                   slug,
 			Title:                  title,
+			ShareSize:              shareSize,
+			Size:                   sizeText,
+			SizeText:               sizeText,
 			PanType:                meta.PanType,
 			PanLabel:               meta.PanLabel,
 			PanTone:                meta.PanTone,
+			PanHint:                meta.PanHint,
 			SupportedByFbz:         meta.SupportedByFbz,
 			SupportedDeliveryModes: meta.SupportedDeliveryModes,
 			CanPreviewFiles:        meta.CanPreviewFiles,
-			Size:                   sizeText,
-			SizeText:               sizeText,
 			Tags:                   tags,
+			Score:                  score,
+			IsOfficial:             false,
 			UnlockPoints:           0,
 			EffectivePoints:        0,
 			IsUnlocked:             true,
 			PointsLabel:            "免费 · 0 积分",
 			PointsTone:             "success",
-			ValidateStatus:         "valid",
+			ValidateStatus:         "pending",
 			StatusBadge: StatusBadge{
-				Label: "有效",
-				Tone:  "success",
+				Label: "待检测",
+				Tone:  "subtle",
 			},
+			ValidateMessage:    nil,
+			LastValidatedAt:    nil,
+			UnlockedUsersCount: 0,
+			Remark:             nil,
+			MediaURL:           nil,
+			CreatedAt:          &createdStr,
+			UpdatedAt:          &updatedStr,
 			Sharer: SharerInfo{
 				ID:        nil,
 				Nickname:  botHandle,
@@ -380,7 +462,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 
 		scored = append(scored, scoredItem{
 			item:  item,
-			score: scoreItem(meta.PanType, tags),
+			score: score,
 		})
 		panCounts[meta.PanType]++
 
@@ -457,9 +539,10 @@ func (s *Service) mapSearchError(code resources.Code) ActionResponse {
 }
 
 type previewPayload struct {
-	Slug            string `json:"slug"`
-	ResourceSlug    string `json:"resourceSlug"`
-	MissingEpisodes []int  `json:"missingEpisodes"`
+	Slug            string          `json:"slug"`
+	ResourceSlug    string          `json:"resourceSlug"`
+	Season          flexInt         `json:"season"`
+	MissingEpisodes json.RawMessage `json:"missingEpisodes"`
 }
 
 func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) ActionResponse {
@@ -475,6 +558,11 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) A
 		return errResponse("invalid_argument", "缺少资源标识 slug")
 	}
 
+	missingSet, err := parseMissingEpisodes(payload.MissingEpisodes, int(payload.Season))
+	if err != nil {
+		return errResponse("invalid_argument", err.Error())
+	}
+
 	res, found, err := s.db.GetResource(ctx, slug, s.now())
 	if err != nil {
 		return errResponse("internal_error", "读取资源缓存失败")
@@ -486,7 +574,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) A
 		return errResponse("preview_unsupported", "请直接选择转存或免转存分享，由 FBZ 115 适配器自动拆包缺失集")
 	}
 
-	return okResponse(previewED2K(res.Slug, res.URL, payload.MissingEpisodes))
+	return okResponse(previewED2K(aiying.CleanDisplayTitle(res.Title), res.URL, missingSet, int(payload.Season)))
 }
 
 type unlockPayload struct {

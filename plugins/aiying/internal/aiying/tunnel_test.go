@@ -238,3 +238,46 @@ func TestTunnelConnectLimitAndAuthKey404(t *testing.T) {
 		t.Fatalf("openClient on -404 got err=%v (want resources.Unauthorized)", err)
 	}
 }
+
+func TestHTTPProxyPasswordOnlyAndNoAuthHeaders(t *testing.T) {
+	const target = "192.0.2.123:443"
+	var seenAuth []string
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = append(seenAuth, r.Header.Get("Proxy-Authorization"))
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	}))
+	defer proxyServer.Close()
+
+	// 1. Password-only proxy (http://:secretpass@host) must send Proxy-Authorization: Basic OnNlY3JldHBhc3M=
+	pwURL, err := url.Parse(proxyServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pwURL.User = url.UserPassword("", "secretpass")
+	conn1, err := dialHTTP(context.Background(), &net.Dialer{Timeout: 2 * time.Second}, pwURL, target)
+	if err != nil {
+		t.Fatalf("password-only dialHTTP failed: %v", err)
+	}
+	_ = conn1.Close()
+
+	// 2. No-auth proxy (http://host) must NOT send Proxy-Authorization
+	noAuthURL, err := url.Parse(proxyServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn2, err := dialHTTP(context.Background(), &net.Dialer{Timeout: 2 * time.Second}, noAuthURL, target)
+	if err != nil {
+		t.Fatalf("no-auth dialHTTP failed: %v", err)
+	}
+	_ = conn2.Close()
+
+	wantPassOnly := "Basic " + base64.StdEncoding.EncodeToString([]byte(":secretpass"))
+	if len(seenAuth) != 2 || seenAuth[0] != wantPassOnly || seenAuth[1] != "" {
+		t.Fatalf("unexpected Proxy-Authorization headers: got %#v, want [%q, \"\"]", seenAuth, wantPassOnly)
+	}
+}

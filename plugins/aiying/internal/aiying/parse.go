@@ -43,24 +43,58 @@ type Candidate struct {
 }
 
 var (
-	shareLink      = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:\?[^\s<>"'\x60，。；【】]*)?`)
-	ed2kLink       = regexp.MustCompile(`(?i)ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}(?:\|h=[a-z2-7]{32})?\|/[^\s<>\x60，。；【】]*`)
-	magnetLink     = regexp.MustCompile(`(?i)magnet:\?[^\s<>"'\x60，。；【】]+`)
-	resourceLinks  = regexp.MustCompile(shareLink.String() + "|" + ed2kLink.String() + "|" + magnetLink.String())
-	passcode       = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|password)\s*[:：=]?\s*([a-z0-9]{3,12})`)
-	tmdbLabel      = regexp.MustCompile(`(?i)(?:tmdb(?:[ _-]*id)?[\s_:#=-]*|themoviedb\.org/(?:tv|movie)/)([0-9]+)`)
-	seasonLabel    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})(?:\b|E|[^a-z0-9])|第\s*([0-9]{1,2}|[一二两三四五六七八九十]+)\s*季`)
-	episodeTail    = regexp.MustCompile(`(?i)^E(?:P)?[0-9]|^[0-9]`)
-	episodeLabel   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S[0-9]{1,2}[ ._-]*)?E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?|第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
-	packTotalLabel = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
-	packLabel      = regexp.MustCompile(`(?i)全集|全季|整季|完结|complete(?:\s+season)?|全\s*[0-9]+\s*集`)
-	ongoingLabel   = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集|热更`)
-	qualityLabel   = regexp.MustCompile(`(?i)2160p|1080p|720p|4K|8K|remux`)
-	sizeLabel      = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:[TGM](?:i?B)?)\b`)
-	unsafeSearch   = regexp.MustCompile(`(?i)://|(?:115\.com|115cdn\.com|anxia\.com)\s*/|^[/!@]`)
-	movieLabel     = regexp.MustCompile(`(?i)[\[【]\s*(?:[^\s\]】]{0,12}电影|movie|film)\s*[\]】]`)
-	tvLabel        = regexp.MustCompile(`(?i)[\[【]\s*(?:电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|动漫|综艺|tv)\s*[\]】]`)
+	shareLink       = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:\?[^\s<>"'\x60，。；【】]*)?`)
+	ed2kLink        = regexp.MustCompile(`(?i)ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}(?:\|h=[a-z2-7]{32})?\|/[^\s<>\x60，。；【】]*`)
+	magnetLink      = regexp.MustCompile(`(?i)magnet:\?[^\s<>"'\x60，。；【】]+`)
+	resourceLinks   = regexp.MustCompile(shareLink.String() + "|" + ed2kLink.String() + "|" + magnetLink.String())
+	passcode        = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|password)\s*[:：=]?\s*([a-z0-9_-]{1,32})`)
+	passcodeStrip   = regexp.MustCompile(`(?i)[\s(（\[【,，;；|/-]*(?:提取码|访问码|密码|password)\s*[:：=]?\s*[a-z0-9_-]{1,32}[)）\]】]*`)
+	tmdbLabel       = regexp.MustCompile(`(?i)(?:tmdb(?:[ _-]*id)?[\s_:#=-]*|themoviedb\.org/(?:tv|movie)/)([0-9]+)`)
+	seasonLabel     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})(?:\b|E|[^a-z0-9])|第\s*([0-9]{1,2}|[一二两三四五六七八九十]+)\s*季`)
+	episodeTail     = regexp.MustCompile(`(?i)^E(?:P)?[0-9]|^[0-9]`)
+	episodeLabel    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S[0-9]{1,2}[ ._-]*)?E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?|第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
+	packTotalLabel  = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
+	packLabel       = regexp.MustCompile(`(?i)全集|全季|整季|完结|complete(?:\s+season)?|全\s*[0-9]+\s*集`)
+	ongoingLabel    = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集|热更`)
+	tvSeriesFeature = regexp.MustCompile(`(?i)全\s*[0-9]+\s*集|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*集|全集|全季|整季|热更|complete\s+season`)
+	qualityLabel    = regexp.MustCompile(`(?i)2160p|1080p|720p|4K|8K|remux`)
+	sizeLabel       = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:[TGM](?:i?B)?)\b`)
+	unsafeSearch    = regexp.MustCompile(`(?i)://|(?:115\.com|115cdn\.com|anxia\.com)\s*/|^[/!@]`)
+	movieLabel      = regexp.MustCompile(`(?i)[\[【]\s*(?:[^\s\]】]{0,12}电影|movie|film)\s*[\]】]`)
+	tvLabel         = regexp.MustCompile(`(?i)[\[【]\s*(?:电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|动漫|综艺|tv)\s*[\]】]`)
 )
+
+// CleanDisplayTitle strips any embedded passcode snippets from a display title
+// so share passwords are never exposed in search card headings.
+func CleanDisplayTitle(title string) string {
+	cleaned := passcodeStrip.ReplaceAllString(title, " ")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	return strings.Trim(cleaned, " -|/:：,，;；")
+}
+
+func extractPasscode(text string) string {
+	code := firstMatch(passcode, text)
+	if code == "" || !publicSharePasscode.MatchString(code) {
+		return ""
+	}
+	return code
+}
+
+func isPasscodeOnlyLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || hasResourceLink(trimmed) || !passcode.MatchString(trimmed) {
+		return false
+	}
+	rest := passcodeStrip.ReplaceAllString(trimmed, "")
+	return strings.TrimFunc(rest, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	}) == ""
+}
+
+func is115Link(link string) bool {
+	lower := strings.ToLower(strings.TrimSpace(link))
+	return !strings.HasPrefix(lower, "ed2k://") && !strings.HasPrefix(lower, "magnet:") && shareLink.MatchString(link)
+}
 
 func isFullTVQuery(q resources.Query) bool {
 	return q.MediaType == "tv" && !q.SeasonSpecified && q.Season == 0 && len(q.Episodes) == 0
@@ -111,6 +145,20 @@ func formatBytesSize(size uint64) string {
 	}
 }
 
+func buildContextText(label, title, extra string) string {
+	parts := make([]string, 0, 3)
+	if label != "" {
+		parts = append(parts, label)
+	}
+	if title != "" && title != label {
+		parts = append(parts, title)
+	}
+	if extra != "" {
+		parts = append(parts, extra)
+	}
+	return strings.Join(parts, " ")
+}
+
 func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candidate {
 	type located struct {
 		candidate Candidate
@@ -118,6 +166,25 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 	}
 	fullTV := isFullTVQuery(q)
 	enableMagnet := len(magnet) > 0 && magnet[0]
+
+	lines := strings.Split(m.Text, "\n")
+	lineStarts := make([]int, len(lines))
+	lineEnds := make([]int, len(lines))
+	pos := 0
+	for i, line := range lines {
+		lineStarts[i] = pos
+		lineEnds[i] = pos + len(line)
+		pos += len(line) + 1
+	}
+	lineIndexAt := func(off int) int {
+		for i := range lines {
+			if off >= lineStarts[i] && off <= lineEnds[i] {
+				return i
+			}
+		}
+		return -1
+	}
+	consumedPasscodeLines := make([]bool, len(lines))
 
 	var found []located
 	buildCandidate := func(label, link, extra string) (Candidate, uint64, string, bool) {
@@ -145,7 +212,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				c.Title = extractMagnetDN(link)
 			}
 			if c.Title == "" && extra != "" {
-				c.Title = strings.TrimSpace(passcode.ReplaceAllString(extra, ""))
+				c.Title = CleanDisplayTitle(extra)
 			}
 			c.RawText = strings.TrimSpace(label + " " + c.Title + " " + extra)
 		} else {
@@ -159,32 +226,27 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			u, _ := url.Parse(link)
 			c.Kind, c.URL, c.Password = "115", "https://"+strings.TrimPrefix(strings.ToLower(u.Host), "www.")+"/s/"+code, password
 			if c.Password == "" {
-				c.Password = firstMatch(passcode, label+" "+extra)
+				c.Password = extractPasscode(label + " " + extra)
 			}
 			if c.Title == "" && extra != "" {
-				c.Title = strings.TrimSpace(passcode.ReplaceAllString(extra, ""))
+				c.Title = CleanDisplayTitle(extra)
+			} else if c.Title != "" && passcode.MatchString(c.Title) {
+				c.Title = CleanDisplayTitle(c.Title)
 			}
 			c.RawText = strings.TrimSpace(label + " " + extra)
 		}
-		identity := c.Title
-		if c.Kind == "ed2k" && label != "" {
-			identity += " " + label
-		} else if extra != "" {
-			identity += " " + extra
-		}
-		if !matchesTitle(identity, q) {
+
+		// Uniformly evaluate media type and conflicting TMDB IDs across heading, title, and trailing context.
+		contextText := buildContextText(label, c.Title, extra)
+		if !matchesTitle(contextText, q) {
 			return Candidate{}, 0, "", false
 		}
-		scopeText := c.Title
-		if fullTV && extra != "" {
-			scopeText = strings.TrimSpace(c.Title + " " + extra)
-		}
-		if !matchScope(&c, scopeText, q, allowPack) || (!fullTV && c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
+		if !matchScope(&c, contextText, q, allowPack) || (!fullTV && c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
 			return Candidate{}, 0, "", false
 		}
-		c.Quality = qualityLabel.FindString(c.Title + " " + extra)
+		c.Quality = qualityLabel.FindString(contextText)
 		if c.Size == "" {
-			c.Size = sizeLabel.FindString(c.Title + " " + extra)
+			c.Size = sizeLabel.FindString(contextText)
 		}
 		return c, ed2kBytes, ed2kHash, true
 	}
@@ -195,23 +257,41 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		}
 	}
 
+	// Precompute last entity offset per line so next-line passcode belongs only to the last link on that line.
+	lastEntityEndOnLine := map[int]int{}
+	for _, e := range m.Entities {
+		if e.Label != "" && e.Label != e.URL && e.Offset >= 0 && e.Offset+len(e.Label) <= len(m.Text) && m.Text[e.Offset:e.Offset+len(e.Label)] == e.Label {
+			if li := lineIndexAt(e.Offset); li >= 0 {
+				if end := e.Offset + len(e.Label); end > lastEntityEndOnLine[li] {
+					lastEntityEndOnLine[li] = end
+				}
+			}
+		}
+	}
+
 	for _, e := range m.Entities {
 		if e.Label != "" && e.Label != e.URL {
 			extra := ""
+			lineIdx := -1
 			if e.Offset >= 0 && e.Offset+len(e.Label) <= len(m.Text) && m.Text[e.Offset:e.Offset+len(e.Label)] == e.Label {
-				rest := m.Text[e.Offset+len(e.Label):]
-				if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-					rest = rest[:nl]
-				}
-				if !hasResourceLink(rest) {
-					extra = strings.TrimSpace(rest)
+				lineIdx = lineIndexAt(e.Offset)
+				if lineIdx >= 0 {
+					tail := m.Text[e.Offset+len(e.Label) : lineEnds[lineIdx]]
+					if !hasResourceLink(tail) {
+						extra = strings.TrimSpace(tail)
+					}
+					isLastOnLine := (e.Offset+len(e.Label) == lastEntityEndOnLine[lineIdx]) && !hasResourceLink(tail)
+					if isLastOnLine && is115Link(e.URL) && lineIdx+1 < len(lines) && !consumedPasscodeLines[lineIdx+1] &&
+						passcode.MatchString(strings.TrimSpace(lines[lineIdx+1])) && !hasResourceLink(lines[lineIdx+1]) {
+						extra = strings.TrimSpace(extra + " " + lines[lineIdx+1])
+						consumedPasscodeLines[lineIdx+1] = true
+					}
 				}
 			}
 			add(e.Label, e.URL, extra, e.Offset)
 		}
 	}
 
-	lines := strings.Split(m.Text, "\n")
 	offset := 0
 	var ed2kGroup []parsedED2K
 	var ed2kHeading string
@@ -269,7 +349,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		if seasonMixed {
 			commonSeason = 0
 		}
-		title := strings.TrimSpace(ed2kHeading)
+		title := CleanDisplayTitle(ed2kHeading)
 		if title == "" || hasResourceLink(title) {
 			title = fmt.Sprintf("%s 等 %d 个文件", ed2kGroup[0].candidate.Title, len(urls))
 		} else {
@@ -330,7 +410,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if label == "" {
 				if isED2K && len(ed2kGroup) > 0 {
 					label = ed2kHeading
-				} else if i > 0 {
+				} else if i > 0 && !consumedPasscodeLines[i-1] && !isPasscodeOnlyLine(lines[i-1]) {
 					prev := strings.TrimSpace(lines[i-1])
 					if !hasResourceLink(prev) {
 						label = prev
@@ -342,12 +422,13 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				end = links[j+1][0]
 			}
 			extra := line[span[1]:end]
-			if j == len(links)-1 && i+1 < len(lines) && passcode.MatchString(strings.TrimSpace(lines[i+1])) && !hasResourceLink(lines[i+1]) {
+			if j == len(links)-1 && is115Link(rawLink) && i+1 < len(lines) && !consumedPasscodeLines[i+1] &&
+				passcode.MatchString(strings.TrimSpace(lines[i+1])) && !hasResourceLink(lines[i+1]) {
 				extra += " " + lines[i+1]
+				consumedPasscodeLines[i+1] = true
 			}
 
 			if isED2K && lineHasOnlyED2K {
-				// If a new non-empty label appears on a new line while an ED2K group is open, start a new group.
 				if j == 0 && strings.TrimSpace(line[start:span[0]]) != "" && len(ed2kGroup) > 0 {
 					flushED2KGroup()
 				}
@@ -552,7 +633,8 @@ func matchScope(c *Candidate, label string, q resources.Query, allowPack bool) b
 		}
 	}
 	if q.MediaType == "movie" {
-		return !explicitSeason && !multiSeason && len(episodes) == 0 && !tvLabel.MatchString(label)
+		return !explicitSeason && !multiSeason && len(episodes) == 0 &&
+			!tvLabel.MatchString(label) && !tvSeriesFeature.MatchString(label)
 	}
 	if q.MediaType == "tv" && movieLabel.MatchString(label) {
 		return false

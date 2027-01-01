@@ -14,6 +14,17 @@ const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
  * @param {string} name
  * @returns {string}
  */
+function hasHeader(headers, name) {
+  if (!headers || typeof headers !== "object") return false;
+  const target = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) {
+      return headers[key] !== undefined;
+    }
+  }
+  return false;
+}
+
 function getHeader(headers, name) {
   if (!headers || typeof headers !== "object") return "";
   const target = name.toLowerCase();
@@ -156,19 +167,24 @@ function readRequestBody(req, maxBodyBytes) {
   });
 }
 
-function verifySha256SignatureHeader(secret, payloadBuffer, signatureHeader) {
+function verifySha256SignatureHeader(secret, payloadBuffer, signatureHeader, { allowRawHex = false } = {}) {
   if (typeof secret !== "string" || secret.length === 0) return false;
   if (typeof signatureHeader !== "string" || signatureHeader.length === 0) return false;
+  const trimmed = signatureHeader.trim();
   const prefix = "sha256=";
-  if (!signatureHeader.toLowerCase().startsWith(prefix)) return false;
-  const providedHex = signatureHeader.slice(prefix.length);
+  let providedHex = trimmed;
+  if (trimmed.toLowerCase().startsWith(prefix)) {
+    providedHex = trimmed.slice(prefix.length);
+  } else if (!allowRawHex) {
+    return false;
+  }
   if (!/^[0-9a-f]{64}$/i.test(providedHex)) return false;
-  const expected = `${prefix}${hmacSha256Hex(secret, payloadBuffer)}`;
-  return safeEqualStrings(expected, `${prefix}${providedHex.toLowerCase()}`);
+  const expectedHex = hmacSha256Hex(secret, payloadBuffer);
+  return safeEqualStrings(expectedHex, providedHex.toLowerCase());
 }
 
 /**
- * Verifies FBZ v1 HMAC dispatch signatures.
+ * Verifies FBZ v1 HMAC dispatch signatures (supports both sha256=<64hex> and raw <64hex>).
  */
 export function verifyDispatchSignature(secret, rawBodyBuffer, headers, maxSkewSeconds = DEFAULT_MAX_SKEW_SECONDS) {
   if (typeof secret !== "string" || secret.length === 0) return false;
@@ -194,7 +210,7 @@ export function verifyDispatchSignature(secret, rawBodyBuffer, headers, maxSkewS
   const idempotencyKey = getHeader(headers, "x-fbz-plugin-idempotency-key");
   const canonical = ["v1", tsStr, pluginId, idempotencyKey, bodySha256].join("\n");
   const signatureHeader = getHeader(headers, "x-fbz-plugin-signature");
-  return verifySha256SignatureHeader(secret, Buffer.from(canonical, "utf8"), signatureHeader);
+  return verifySha256SignatureHeader(secret, Buffer.from(canonical, "utf8"), signatureHeader, { allowRawHex: true });
 }
 
 /**
@@ -448,8 +464,9 @@ export function createPluginServer({
   }
 
   const hookPath = typeof path === "string" && path.startsWith("/") ? path : `/${path || "hook"}`;
-  const resolvedSecret = secret ?? process.env.FBZ_PLUGIN_SECRET ?? "";
-  const resolvedSignatureSecret = signatureSecret ?? process.env.PLUGIN_SECRET_KEY ?? "";
+  const resolvedSecret = String(secret ?? process.env.FBZ_PLUGIN_SECRET ?? "").trim();
+  const explicitSigSecret = String(signatureSecret ?? process.env.PLUGIN_SECRET_KEY ?? "").trim();
+  const resolvedSignatureSecret = explicitSigSecret || resolvedSecret;
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -487,22 +504,42 @@ export function createPluginServer({
         throw err;
       }
 
-      if (resolvedSecret) {
-        const providedSecret = getHeader(req.headers, "x-fbz-plugin-secret");
-        if (!providedSecret || !safeEqualSecret(resolvedSecret, providedSecret)) {
-          sendJson(res, 401, { ok: false, error: "unauthorized" });
-          return;
-        }
-      }
+      const hasSigHeader =
+        hasHeader(req.headers, "x-fbz-plugin-signature") ||
+        hasHeader(req.headers, "x-fbz-plugin-signature-version") ||
+        hasHeader(req.headers, "x-fbz-plugin-signature-timestamp") ||
+        hasHeader(req.headers, "x-fbz-plugin-body-sha256");
+      const hasSecretHeader = hasHeader(req.headers, "x-fbz-plugin-secret");
 
-      const hasSignatureHeader = Boolean(getHeader(req.headers, "x-fbz-plugin-signature"));
-      if ((resolvedSignatureSecret && hasSignatureHeader) || requireSignature) {
-        const validSig = resolvedSignatureSecret
+      if (hasSigHeader) {
+        let validSig = resolvedSignatureSecret
           ? verifyDispatchSignature(resolvedSignatureSecret, rawBody, req.headers)
           : false;
+        if (!validSig && resolvedSecret && resolvedSecret !== resolvedSignatureSecret) {
+          validSig = verifyDispatchSignature(resolvedSecret, rawBody, req.headers);
+        }
         if (!validSig) {
           sendJson(res, 401, { ok: false, error: "invalid_signature" });
           return;
+        }
+        if (resolvedSecret && hasSecretHeader) {
+          const providedSecret = getHeader(req.headers, "x-fbz-plugin-secret");
+          if (!providedSecret || !safeEqualSecret(resolvedSecret, providedSecret)) {
+            sendJson(res, 401, { ok: false, error: "unauthorized" });
+            return;
+          }
+        }
+      } else {
+        if (requireSignature || explicitSigSecret) {
+          sendJson(res, 401, { ok: false, error: "invalid_signature" });
+          return;
+        }
+        if (resolvedSecret) {
+          const providedSecret = getHeader(req.headers, "x-fbz-plugin-secret");
+          if (!providedSecret || !safeEqualSecret(resolvedSecret, providedSecret)) {
+            sendJson(res, 401, { ok: false, error: "unauthorized" });
+            return;
+          }
         }
       }
 
@@ -519,15 +556,24 @@ export function createPluginServer({
         return;
       }
 
+      const topEvent = typeof envelope.event === "string" ? envelope.event : "";
+      const topHookEvent = typeof envelope.hookEvent === "string" ? envelope.hookEvent : "";
+      if (topEvent && topHookEvent && topEvent !== topHookEvent) {
+        sendJson(res, 400, { ok: false, error: "conflicting_event" });
+        return;
+      }
+
       const request = isPlainObject(envelope.request)
         ? envelope.request
-        : (isPlainObject(envelope.source?.payload) ? envelope.source.payload : {});
+        : (isPlainObject(envelope.source?.payload)
+          ? envelope.source.payload
+          : (isPlainObject(envelope.payload) ? envelope.payload : {}));
 
       const ctx = {
         pluginId: envelope.pluginId || getHeader(req.headers, "x-fbz-plugin-id") || "",
         packageId: envelope.packageId || null,
         hookId: envelope.hookId ?? null,
-        hookEvent: envelope.hookEvent || "",
+        hookEvent: topHookEvent || topEvent || "",
         handler: envelope.handler || "",
         invocation: envelope.invocation || getHeader(req.headers, "x-fbz-plugin-invocation") || "async",
         idempotencyKey: envelope.idempotencyKey || getHeader(req.headers, "x-fbz-plugin-idempotency-key") || "",
@@ -536,8 +582,8 @@ export function createPluginServer({
         config: isPlainObject(envelope.config) ? envelope.config : {},
         request,
         rawEnvelope: envelope,
-        dryRun: Boolean(envelope.dryRun ?? request?.dryRun ?? false),
-        readOnly: Boolean(envelope.readOnly ?? request?.readOnly ?? false),
+        dryRun: Boolean(envelope.dryRun ?? request?.dryRun ?? request?.payload?.dryRun ?? false),
+        readOnly: Boolean(envelope.readOnly ?? request?.readOnly ?? request?.payload?.readOnly ?? false),
       };
 
       let result;
