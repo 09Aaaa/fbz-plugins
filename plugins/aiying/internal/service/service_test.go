@@ -562,8 +562,18 @@ func TestSearchContractTaggingRankingBudgetAndUnlock(t *testing.T) {
 		t.Fatalf("expected invalid_argument for malformed missingEpisodes, got %+v", badMissing)
 	}
 
-	// 3. unlock on 115 survives restart and appends ?password=ab12
+	// 3. preview_files on 115 -> preview_unsupported (restored regression)
 	slug115 := first["slug"].(string)
+	prev115 := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slug115},
+	}, false, false)
+	if prev115["ok"] != false || prev115["errorCode"] != "preview_unsupported" {
+		t.Fatalf("expected preview_unsupported for 115, got %+v", prev115)
+	}
+
+	// 4. unlock on 115 survives restart and appends ?password=ab12
 	if err := svc.db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -585,6 +595,127 @@ func TestSearchContractTaggingRankingBudgetAndUnlock(t *testing.T) {
 		uData["alreadyOwned"] != true || uData["pointsCost"] != float64(0) {
 		t.Fatalf("unexpected unlock 115 data: %+v", unlock115)
 	}
+
+	// 5. unlock on multi-line ED2K returns exact newline-joined url/fullUrl (restored regression)
+	unlockED2K := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": ed2kSlug},
+	}, false, false)
+	uED2K := unlockED2K["data"].(map[string]any)
+	if unlockED2K["ok"] != true || uED2K["url"] != ed2kMulti || uED2K["fullUrl"] != ed2kMulti ||
+		uED2K["alreadyOwned"] != true || uED2K["pointsCost"] != float64(0) {
+		t.Fatalf("unexpected unlock ED2K data: %+v", unlockED2K)
+	}
+
+	// 6. Expired cached slug returns not_found (restored regression)
+	svc.now = func() time.Time { return time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC) }
+	expired := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slug115},
+	}, false, false)
+	if expired["ok"] != false || expired["errorCode"] != "not_found" {
+		t.Fatalf("expected not_found for expired slug, got %+v", expired)
+	}
+
+	// 7. Monthly quota exhausted maps to structured rate_limited error (restored regression)
+	fs.err = resources.MonthlyQuotaExhausted
+	until := time.Date(2026, 8, 1, 0, 5, 0, 0, chinaTZ)
+	fs.snapshot = aiying.Snapshot{BackoffReason: resources.MonthlyQuotaExhausted, BackoffUntil: &until}
+	quotaErr := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 693134},
+	}, false, false)
+	if quotaErr["ok"] != false || quotaErr["errorCode"] != "rate_limited" || !strings.Contains(quotaErr["error"].(string), "本月") {
+		t.Fatalf("expected rate_limited for monthly quota, got %+v", quotaErr)
+	}
+
+	// 8. NoMatch returns ok:true with total:0 and empty items (restored regression)
+	fs.err = resources.NoMatch
+	noMatch := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 693134},
+	}, false, false)
+	nmData := noMatch["data"].(map[string]any)
+	if noMatch["ok"] != true || nmData["total"] != float64(0) || len(nmData["items"].([]any)) != 0 {
+		t.Fatalf("expected ok:true total:0 on NoMatch, got %+v", noMatch)
+	}
+}
+
+func TestPreviewBoundsSeasonZeroAndChineseCrossSeason(t *testing.T) {
+	// 1. Bounds & overflow protection (MaxInt, negative, >999, range >24, >2000 items) never hang or OOM.
+	tooMany := make([]int, maxMissingEpisodeEntries+1)
+	for i := range tooMany {
+		tooMany[i] = 1
+	}
+	tooManyJSON, _ := json.Marshal(tooMany)
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"max int", `[9223372036854775807]`},
+		{"max int string", `["9223372036854775807"]`},
+		{"max int object", `[{"season":1,"episode":9223372036854775807}]`},
+		{"episode > 999 int", `[1000]`},
+		{"episode > 999 string", `["1000"]`},
+		{"episode > 999 object", `[{"season":1,"episode":1000}]`},
+		{"negative episode", `[-1]`},
+		{"negative season object", `[{"season":-1,"episode":1}]`},
+		{"season > 99 object", `[{"season":100,"episode":1}]`},
+		{"range span > 24", `["S01E01-E25"]`},
+		{"range span > 24 NxM", `["1x01-25"]`},
+		{"too many items", string(tooManyJSON)},
+	}
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := parseMissingEpisodes(json.RawMessage(tc.raw), nil); err == nil {
+				t.Fatalf("expected error for %s (%s)", tc.name, tc.raw)
+			}
+		})
+	}
+
+	// Exact max range span 24 (E01-E24) succeeds.
+	okSpan, err := parseMissingEpisodes(json.RawMessage(`["S01E01-E24"]`), nil)
+	if err != nil || len(okSpan) != 24 || !okSpan["S01E01"] || !okSpan["S01E24"] {
+		t.Fatalf("expected 24-episode span to succeed, got len=%d err=%v", len(okSpan), err)
+	}
+
+	// 2. Explicit season: 0 vs omitted season, plus Chinese cross-season filenames (第2季第3集).
+	fromStr, err := parseMissingEpisodes(json.RawMessage(`["S00E03", "S02E03"]`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromObj, err := parseMissingEpisodes(json.RawMessage(`[{"season":0,"episode":3},{"seasonNumber":2,"episodeNumber":3}]`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fromStr, fromObj) || !fromObj["S00E03"] || !fromObj["S02E03"] || fromObj["S01E03"] {
+		t.Fatalf("explicit season:0 mismatch: str=%v obj=%v", fromStr, fromObj)
+	}
+	// Omitted season defaults to S01.
+	fromOmitted, err := parseMissingEpisodes(json.RawMessage(`[{"episode":3}]`), nil)
+	if err != nil || !fromOmitted["S01E03"] || fromOmitted["S00E03"] {
+		t.Fatalf("omitted season should default to S01E03, got %v err=%v", fromOmitted, err)
+	}
+
+	raw := strings.Join([]string{
+		"ed2k://|file|剧名.第0季第3集.mkv|1000000|0123456789abcdef0123456789abcdef|/",
+		"ed2k://|file|剧名.第1季第3集.mkv|1000000|11111111111111111111111111111111|/",
+		"ed2k://|file|剧名.第2季第3集.mkv|1000000|22222222222222222222222222222222|/",
+		"ed2k://|file|Show.Season 2.EP05.mkv|1000000|33333333333333333333333333333333|/",
+	}, "\n")
+	res := previewED2K("跨季测试", raw, fromObj, 1)
+	if !reflect.DeepEqual(res.AllDetectedEpisodes, []string{"S00E03", "S01E03", "S02E03", "S02E05"}) {
+		t.Fatalf("unexpected allDetectedEpisodes: %v", res.AllDetectedEpisodes)
+	}
+	// S00E03 and S02E03 must match; S01E03 and S02E05 must NOT match!
+	if !reflect.DeepEqual(res.MatchedMissingEpisodes, []string{"S00E03", "S02E03"}) || res.MatchedMissingCount != 2 {
+		t.Fatalf("unexpected matchedMissingEpisodes: %v", res.MatchedMissingEpisodes)
+	}
 }
 
 func TestPreviewED2KEpisodeFormats(t *testing.T) {
@@ -594,7 +725,8 @@ func TestPreviewED2KEpisodeFormats(t *testing.T) {
 		"ed2k://|file|剧名.第06集.mkv|1800000000|22222222222222222222222222222222|/",
 		"ed2k://|file|Show.S02E04.1920x1080.ass|50000|33333333333333333333333333333333|/",
 	}, "\n")
-	missing, err := parseMissingEpisodes(json.RawMessage(`[4, 6]`), 1)
+	defaultS1 := flexInt(1)
+	missing, err := parseMissingEpisodes(json.RawMessage(`[4, 6]`), &defaultS1)
 	if err != nil {
 		t.Fatal(err)
 	}

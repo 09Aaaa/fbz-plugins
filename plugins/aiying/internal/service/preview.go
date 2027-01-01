@@ -13,6 +13,13 @@ import (
 	"strings"
 )
 
+const (
+	maxPreviewSeason         = 99
+	maxPreviewEpisode        = 999
+	maxPreviewRangeSpan      = 24
+	maxMissingEpisodeEntries = 2000
+)
+
 type PreviewFile struct {
 	Index          int      `json:"index"`
 	FileID         *string  `json:"fileId"`
@@ -57,13 +64,14 @@ var subtitleExtensions = map[string]bool{
 }
 
 var (
-	rePreviewSxxExx  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?(?:$|[^0-9])`)
-	rePreviewNxM     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?(?:$|[^a-z0-9])`)
-	rePreviewEP      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])EP?([0-9]{1,3})(?:\s*[-~–—]\s*EP?([0-9]{1,3}))?(?:$|[^0-9])`)
-	rePreviewCN      = regexp.MustCompile(`第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
-	reStrictSxxExx   = regexp.MustCompile(`(?i)^S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?$`)
-	reStrictNxM      = regexp.MustCompile(`(?i)^([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?$`)
-	reEpisodeKeySort = regexp.MustCompile(`^S([0-9]+)E([0-9]+)$`)
+	rePreviewSxxExx         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?(?:$|[^0-9])`)
+	rePreviewNxM            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?(?:$|[^a-z0-9])`)
+	rePreviewExplicitSeason = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S([0-9]{1,2})(?:$|[^a-z0-9])|Season\s*([0-9]{1,2})(?:$|[^a-z0-9]))|第\s*([0-9]{1,2}|[零一二两三四五六七八九十]+)\s*季`)
+	rePreviewEP             = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])EP?([0-9]{1,3})(?:\s*[-~–—]\s*EP?([0-9]{1,3}))?(?:$|[^0-9])`)
+	rePreviewCN             = regexp.MustCompile(`第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
+	reStrictSxxExx          = regexp.MustCompile(`(?i)^S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?$`)
+	reStrictNxM             = regexp.MustCompile(`(?i)^([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?$`)
+	reEpisodeKeySort        = regexp.MustCompile(`^S([0-9]+)E([0-9]+)$`)
 )
 
 func formatEpisodeKey(season, episode int) string {
@@ -97,11 +105,66 @@ func sortEpisodeKeys(keys []string) []string {
 	return slices.Compact(keys)
 }
 
-// parseMissingEpisodes accepts all three FBZ missingEpisodes shapes:
-// 1. string array ("S01E03", "s1e3", "1x03", "S01E03-E05")
-// 2. object array ({ season, episode } / { seasonNumber, episodeNumber })
-// 3. integer array ([3, 5] -> defaults to season 1 or payload.season)
-func parseMissingEpisodes(raw json.RawMessage, defaultSeason int) (map[string]bool, error) {
+func parseChineseSeasonNumber(s string) (int, bool) {
+	if n, err := strconv.Atoi(s); err == nil {
+		if n >= 0 && n <= maxPreviewSeason {
+			return n, true
+		}
+		return 0, false
+	}
+	if s == "" {
+		return 0, false
+	}
+	if s == "零" {
+		return 0, true
+	}
+	n := 0
+	for _, r := range strings.ReplaceAll(s, "两", "二") {
+		if r == '十' {
+			if n == 0 {
+				n = 10
+			} else {
+				n *= 10
+			}
+			continue
+		}
+		idx := strings.IndexRune("零一二三四五六七八九", r)
+		if idx < 0 {
+			return 0, false
+		}
+		n += idx / 3
+	}
+	if n < 0 || n > maxPreviewSeason {
+		return 0, false
+	}
+	return n, true
+}
+
+func extractExplicitFilenameSeason(name string) (int, bool) {
+	m := rePreviewExplicitSeason.FindStringSubmatch(name)
+	if len(m) == 0 {
+		return 0, false
+	}
+	if m[1] != "" {
+		n, err := strconv.Atoi(m[1])
+		return n, err == nil && n >= 0 && n <= maxPreviewSeason
+	}
+	if m[2] != "" {
+		n, err := strconv.Atoi(m[2])
+		return n, err == nil && n >= 0 && n <= maxPreviewSeason
+	}
+	if m[3] != "" {
+		return parseChineseSeasonNumber(m[3])
+	}
+	return 0, false
+}
+
+// parseMissingEpisodes accepts all three FBZ missingEpisodes shapes with strict
+// season/episode bounds (0<=season<=99, 1<=episode<=999, range<=24, total<=2000):
+// 1. string array ("S01E03", "S00E03", "s1e3", "1x03", "S01E03-E05")
+// 2. object array ({ season, episode } / { seasonNumber, episodeNumber }, honoring explicit season: 0)
+// 3. integer array ([3, 5] -> defaults to season 1 or explicit payload.season)
+func parseMissingEpisodes(raw json.RawMessage, defaultSeason *flexInt) (map[string]bool, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return map[string]bool{}, nil
@@ -110,19 +173,34 @@ func parseMissingEpisodes(raw json.RawMessage, defaultSeason int) (map[string]bo
 	if err := json.Unmarshal(trimmed, &elems); err != nil {
 		return nil, errors.New("missingEpisodes 必须为数组")
 	}
-	if defaultSeason <= 0 {
-		defaultSeason = 1
+	if len(elems) > maxMissingEpisodeEntries {
+		return nil, errors.New("missingEpisodes 条目数超过上限")
 	}
+	fallbackSeason := 1
+	if defaultSeason != nil {
+		fallbackSeason = int(*defaultSeason)
+		if fallbackSeason < 0 || fallbackSeason > maxPreviewSeason {
+			return nil, errors.New("season 参数超出有效范围")
+		}
+	}
+
 	result := make(map[string]bool, len(elems))
 	addRange := func(season, first, last int) error {
 		if last == 0 {
 			last = first
 		}
-		if season < 0 || season > 99 || first <= 0 || last < first || last-first > 100 {
+		if season < 0 || season > maxPreviewSeason || first < 1 || first > maxPreviewEpisode || last < first || last > maxPreviewEpisode {
 			return errors.New("missingEpisodes 包含无效季集范围")
 		}
-		for ep := first; ep <= last; ep++ {
-			result[formatEpisodeKey(season, ep)] = true
+		count := last - first + 1
+		if count < 1 || count > maxPreviewRangeSpan {
+			return errors.New("missingEpisodes 单次集号区间跨度超过上限")
+		}
+		if len(result)+count > maxMissingEpisodeEntries {
+			return errors.New("missingEpisodes 展开后条目数超过上限")
+		}
+		for i := 0; i < count; i++ {
+			result[formatEpisodeKey(season, first+i)] = true
 		}
 		return nil
 	}
@@ -140,21 +218,35 @@ func parseMissingEpisodes(raw json.RawMessage, defaultSeason int) (map[string]bo
 			}
 			s = strings.TrimSpace(s)
 			if m := reStrictSxxExx.FindStringSubmatch(s); len(m) > 0 {
-				sn, _ := strconv.Atoi(m[1])
-				first, _ := strconv.Atoi(m[2])
-				last, _ := strconv.Atoi(m[3])
+				sn, err1 := strconv.Atoi(m[1])
+				first, err2 := strconv.Atoi(m[2])
+				last := 0
+				var err3 error
+				if m[3] != "" {
+					last, err3 = strconv.Atoi(m[3])
+				}
+				if err1 != nil || err2 != nil || err3 != nil {
+					return nil, errors.New("missingEpisodes 季集数值无效")
+				}
 				if err := addRange(sn, first, last); err != nil {
 					return nil, err
 				}
 			} else if m := reStrictNxM.FindStringSubmatch(s); len(m) > 0 {
-				sn, _ := strconv.Atoi(m[1])
-				first, _ := strconv.Atoi(m[2])
-				last, _ := strconv.Atoi(m[3])
+				sn, err1 := strconv.Atoi(m[1])
+				first, err2 := strconv.Atoi(m[2])
+				last := 0
+				var err3 error
+				if m[3] != "" {
+					last, err3 = strconv.Atoi(m[3])
+				}
+				if err1 != nil || err2 != nil || err3 != nil {
+					return nil, errors.New("missingEpisodes 季集数值无效")
+				}
 				if err := addRange(sn, first, last); err != nil {
 					return nil, err
 				}
-			} else if ep, err := strconv.Atoi(s); err == nil && ep > 0 {
-				if err := addRange(defaultSeason, ep, ep); err != nil {
+			} else if ep, err := strconv.Atoi(s); err == nil && ep >= 1 && ep <= maxPreviewEpisode {
+				if err := addRange(fallbackSeason, ep, ep); err != nil {
 					return nil, err
 				}
 			} else {
@@ -162,26 +254,32 @@ func parseMissingEpisodes(raw json.RawMessage, defaultSeason int) (map[string]bo
 			}
 		case '{':
 			var obj struct {
-				Season        flexInt `json:"season"`
-				Episode       flexInt `json:"episode"`
-				SeasonNumber  flexInt `json:"seasonNumber"`
-				EpisodeNumber flexInt `json:"episodeNumber"`
+				Season        *flexInt `json:"season"`
+				Episode       *flexInt `json:"episode"`
+				SeasonNumber  *flexInt `json:"seasonNumber"`
+				EpisodeNumber *flexInt `json:"episodeNumber"`
 			}
 			if err := json.Unmarshal(et, &obj); err != nil {
 				return nil, errors.New("missingEpisodes 对象格式无效")
 			}
-			sn := int(obj.Season)
-			if sn == 0 {
-				sn = int(obj.SeasonNumber)
+			if obj.Season != nil && obj.SeasonNumber != nil && *obj.Season != *obj.SeasonNumber {
+				return nil, errors.New("missingEpisodes 对象 season 与 seasonNumber 不一致")
 			}
-			if sn == 0 {
-				sn = defaultSeason
+			if obj.Episode != nil && obj.EpisodeNumber != nil && *obj.Episode != *obj.EpisodeNumber {
+				return nil, errors.New("missingEpisodes 对象 episode 与 episodeNumber 不一致")
 			}
-			ep := int(obj.Episode)
-			if ep == 0 {
-				ep = int(obj.EpisodeNumber)
+			sn := fallbackSeason
+			if obj.Season != nil {
+				sn = int(*obj.Season)
+			} else if obj.SeasonNumber != nil {
+				sn = int(*obj.SeasonNumber)
 			}
-			if ep <= 0 {
+			var ep int
+			if obj.Episode != nil {
+				ep = int(*obj.Episode)
+			} else if obj.EpisodeNumber != nil {
+				ep = int(*obj.EpisodeNumber)
+			} else {
 				return nil, errors.New("missingEpisodes 对象缺少有效 episode")
 			}
 			if err := addRange(sn, ep, ep); err != nil {
@@ -189,10 +287,10 @@ func parseMissingEpisodes(raw json.RawMessage, defaultSeason int) (map[string]bo
 			}
 		default:
 			var ep int
-			if err := json.Unmarshal(et, &ep); err != nil || ep <= 0 {
+			if err := json.Unmarshal(et, &ep); err != nil || ep < 1 || ep > maxPreviewEpisode {
 				return nil, errors.New("missingEpisodes 包含无效元素")
 			}
-			if err := addRange(defaultSeason, ep, ep); err != nil {
+			if err := addRange(fallbackSeason, ep, ep); err != nil {
 				return nil, err
 			}
 		}
@@ -201,7 +299,7 @@ func parseMissingEpisodes(raw json.RawMessage, defaultSeason int) (map[string]bo
 }
 
 func detectFilenameEpisodeKeys(name string, defaultSeason int) []string {
-	if defaultSeason <= 0 {
+	if defaultSeason < 0 || defaultSeason > maxPreviewSeason {
 		defaultSeason = 1
 	}
 	var keys []string
@@ -209,29 +307,43 @@ func detectFilenameEpisodeKeys(name string, defaultSeason int) []string {
 		if last == 0 {
 			last = first
 		}
-		if season < 0 || season > 99 || first <= 0 || last < first || last-first > 100 {
+		if season < 0 || season > maxPreviewSeason || first < 1 || first > maxPreviewEpisode || last < first || last > maxPreviewEpisode {
 			return
 		}
-		for ep := first; ep <= last; ep++ {
-			keys = append(keys, formatEpisodeKey(season, ep))
+		count := last - first + 1
+		if count < 1 || count > maxPreviewRangeSpan {
+			return
+		}
+		for i := 0; i < count; i++ {
+			keys = append(keys, formatEpisodeKey(season, first+i))
 		}
 	}
 
 	if matches := rePreviewSxxExx.FindAllStringSubmatch(name, -1); len(matches) > 0 {
 		for _, m := range matches {
-			sn, _ := strconv.Atoi(m[1])
-			first, _ := strconv.Atoi(m[2])
-			last, _ := strconv.Atoi(m[3])
-			addRange(sn, first, last)
+			sn, err1 := strconv.Atoi(m[1])
+			first, err2 := strconv.Atoi(m[2])
+			last := 0
+			var err3 error
+			if m[3] != "" {
+				last, err3 = strconv.Atoi(m[3])
+			}
+			if err1 == nil && err2 == nil && err3 == nil {
+				addRange(sn, first, last)
+			}
 		}
 	}
 	if len(keys) == 0 {
 		if matches := rePreviewNxM.FindAllStringSubmatch(name, -1); len(matches) > 0 {
 			for _, m := range matches {
-				sn, _ := strconv.Atoi(m[1])
-				first, _ := strconv.Atoi(m[2])
-				last, _ := strconv.Atoi(m[3])
-				if sn < 1 || sn > 50 || first < 1 || first > 999 {
+				sn, err1 := strconv.Atoi(m[1])
+				first, err2 := strconv.Atoi(m[2])
+				last := 0
+				var err3 error
+				if m[3] != "" {
+					last, err3 = strconv.Atoi(m[3])
+				}
+				if err1 != nil || err2 != nil || err3 != nil || sn < 0 || sn > 50 || first < 1 || first > maxPreviewEpisode {
 					continue
 				}
 				addRange(sn, first, last)
@@ -239,20 +351,36 @@ func detectFilenameEpisodeKeys(name string, defaultSeason int) []string {
 		}
 	}
 	if len(keys) == 0 {
+		epSeason := defaultSeason
+		if explicitSeason, ok := extractExplicitFilenameSeason(name); ok {
+			epSeason = explicitSeason
+		}
 		if matches := rePreviewCN.FindAllStringSubmatch(name, -1); len(matches) > 0 {
 			for _, m := range matches {
-				first, _ := strconv.Atoi(m[1])
-				last, _ := strconv.Atoi(m[2])
-				addRange(defaultSeason, first, last)
+				first, err1 := strconv.Atoi(m[1])
+				last := 0
+				var err2 error
+				if m[2] != "" {
+					last, err2 = strconv.Atoi(m[2])
+				}
+				if err1 == nil && err2 == nil {
+					addRange(epSeason, first, last)
+				}
 			}
 		}
-	}
-	if len(keys) == 0 {
-		if matches := rePreviewEP.FindAllStringSubmatch(name, -1); len(matches) > 0 {
-			for _, m := range matches {
-				first, _ := strconv.Atoi(m[1])
-				last, _ := strconv.Atoi(m[2])
-				addRange(defaultSeason, first, last)
+		if len(keys) == 0 {
+			if matches := rePreviewEP.FindAllStringSubmatch(name, -1); len(matches) > 0 {
+				for _, m := range matches {
+					first, err1 := strconv.Atoi(m[1])
+					last := 0
+					var err2 error
+					if m[2] != "" {
+						last, err2 = strconv.Atoi(m[2])
+					}
+					if err1 == nil && err2 == nil {
+						addRange(epSeason, first, last)
+					}
+				}
 			}
 		}
 	}

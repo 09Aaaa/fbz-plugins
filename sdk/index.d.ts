@@ -39,6 +39,7 @@ export interface PluginServerOptions {
   secret?: string;
   signatureSecret?: string;
   requireSignature?: boolean;
+  allowUnauthenticated?: boolean;
   allowNonLoopback?: boolean;
   maxBodyBytes?: number;
   handlers?: Record<string, PluginHandler>;

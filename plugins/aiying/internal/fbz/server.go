@@ -158,6 +158,14 @@ func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
 				return
 			}
 		} else {
+			// Whenever X-FBZ-Plugin-Secret is present, validate it unconditionally
+			// (even when valid HMAC headers are present or only SigSecret is configured).
+			if hasSecretHeader {
+				if pluginSecret == "" || !secretHdrValid || !equalSecret(pluginSecret, secretVal) {
+					writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+			}
 			if hasSigHeader {
 				if !sigHeadersWellFormed || (hasHeaderID && !headerIDValid) {
 					writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -172,15 +180,9 @@ func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
 					writeError(w, http.StatusUnauthorized, "unauthorized")
 					return
 				}
-			} else if pluginSecret == "" {
+			} else if !hasSecretHeader {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
-			}
-			if pluginSecret != "" && (!hasSigHeader || hasSecretHeader) {
-				if !hasSecretHeader || !secretHdrValid || !equalSecret(pluginSecret, secretVal) {
-					writeError(w, http.StatusUnauthorized, "unauthorized")
-					return
-				}
 			}
 		}
 

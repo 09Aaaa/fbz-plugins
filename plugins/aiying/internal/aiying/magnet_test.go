@@ -163,3 +163,81 @@ func TestParseUnifiedMediaTypeConflictTMDBAndPasscodeConsumption(t *testing.T) {
 		t.Fatalf("CleanDisplayTitle unexpected: %q", got)
 	}
 }
+
+func TestParseMultiLineEntityBlockContextAndSameLinePasscodes(t *testing.T) {
+	// 1. Multi-line TextURL entity (spanning 2 lines + tail on end line + next-line passcode) must NOT panic!
+	multiLabel := "三体 (2023)\nS01 4K 杜比视界"
+	multiText := multiLabel + " 45.2GB\n提取码：ml_99\n"
+	multiMsg := Message{
+		Text: multiText,
+		Entities: []Entity{
+			{Label: multiLabel, URL: "https://115cdn.com/s/multiline", Offset: 0},
+		},
+	}
+	multiRows := Parse(multiMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(multiRows) != 1 || multiRows[0].Password != "ml_99" || multiRows[0].Size != "45.2GB" {
+		t.Fatalf("multi-line TextURL entity failed: %+v", multiRows)
+	}
+
+	// 2. Block context retention: [电影] or conflicting TMDB heading above TWO bare ED2K links rejects BOTH!
+	ed2kA := "ed2k://|file|Dune.CD1.2160p.mkv|1073741824|0123456789abcdef0123456789abcdef|/"
+	ed2kB := "ed2k://|file|Dune.CD2.2160p.mkv|1073741824|fedcba9876543210fedcba9876543210|/"
+	blockMovieMsg := Message{
+		Text: "[电影] 沙丘2 2160p\n" + ed2kA + "\n" + ed2kB + "\n",
+	}
+	if rows := Parse(blockMovieMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true); len(rows) != 0 {
+		t.Fatalf("second bare ED2K under [电影] leaked into TV search: %+v", rows)
+	}
+
+	blockConflictTMDB := Message{
+		Text: "三体 TMDB:99999\n" + ed2kA + "\n" + ed2kB + "\n",
+	}
+	if rows := Parse(blockConflictTMDB, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true); len(rows) != 0 {
+		t.Fatalf("second bare ED2K under conflicting TMDB leaked: %+v", rows)
+	}
+
+	// 3. Hidden entity with [电影] prefix on same line AND labeled magnet whose dn= has [电影] / conflicting TMDB.
+	hash := "2222222222222222222222222222222222222222"
+	prefixText := "[电影] 三体电影版 4K"
+	entityStart := len("[电影] ")
+	prefixMsg := Message{
+		Text: prefixText + "\n" +
+			"三体 4K magnet:?xt=urn:btih:" + hash + "&dn=%5B%E7%94%B5%E5%BD%B1%5D+Three+Body\n" +
+			"三体 S01 4K magnet:?xt=urn:btih:" + hash + "&dn=Show+TMDB%3A99999\n",
+		Entities: []Entity{
+			{Label: "三体电影版 4K", URL: "https://115.com/s/entmovie", Offset: entityStart},
+		},
+	}
+	if rows := Parse(prefixMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true); len(rows) != 0 {
+		t.Fatalf("prefixed [电影] entity or conflicting magnet dn leaked: %+v", rows)
+	}
+
+	// 4. Same-line two links: passcode after link 1 belongs ONLY to link 1, never stolen by link 2.
+	sameLineMsg := Message{
+		Text: "三体 S01 4K https://115.com/s/first115 提取码：aa11 三体 S02 4K https://115.com/s/second115\n",
+	}
+	sameRows := Parse(sameLineMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(sameRows) != 2 || sameRows[0].Password != "aa11" || sameRows[1].Password != "" || strings.Contains(sameRows[1].Title, "提取码") {
+		t.Fatalf("same-line passcode leaked into second link: %+v", sameRows)
+	}
+
+	// 5. Next line containing a new title + passcode is NOT swallowed by previous 115 link.
+	nextTitleMsg := Message{
+		Text: "三体 S01 4K https://115.com/s/s1only\n" +
+			"三体 S02 4K 提取码：bb22\n" +
+			"https://115.com/s/s2next\n",
+	}
+	nextRows := Parse(nextTitleMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(nextRows) != 2 || nextRows[0].Password != "" || nextRows[1].Password != "bb22" {
+		t.Fatalf("next line with new title+passcode was wrongly swallowed by first link: %+v", nextRows)
+	}
+
+	// 6. Passcode resembling TV tag (提取码：s1e2) is stripped BEFORE classification so movie is NOT rejected!
+	moviePassMsg := Message{
+		Text: "沙丘2 2160p https://115.com/s/dunepass 提取码：s1e2\n",
+	}
+	moviePassRows := Parse(moviePassMsg, resources.Query{MediaType: "movie", TMDBID: 693134}, true, true)
+	if len(moviePassRows) != 1 || moviePassRows[0].Password != "s1e2" || strings.Contains(moviePassRows[0].Title, "s1e2") {
+		t.Fatalf("passcode s1e2 polluted movie classification or title: %+v", moviePassRows)
+	}
+}

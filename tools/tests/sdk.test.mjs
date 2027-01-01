@@ -92,6 +92,7 @@ test("X-FBZ-Plugin-Secret validates matching and rejects missing/wrong secrets",
 
 test("enforces maxBodyBytes and responds 413 payload_too_large", async () => {
   await withServer({
+    allowUnauthenticated: true,
     maxBodyBytes: 64,
     handlers: { echo: async (ctx) => ctx.request },
   }, async (baseUrl) => {
@@ -162,6 +163,7 @@ test("v1 HMAC dispatch signature verification: valid, tampered, expired, missing
 
 test("propagates dryRun and readOnly from both top-level envelope and request", async () => {
   await withServer({
+    allowUnauthenticated: true,
     handlers: {
       inspect: async (ctx) => ({ dryRun: ctx.dryRun, readOnly: ctx.readOnly }),
     },

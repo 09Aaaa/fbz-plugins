@@ -658,7 +658,7 @@ test("SDK createPluginServer aligns with Go sidecar: raw/prefixed HMAC, sync wit
     await s1.close();
   }
 
-  // 2. Server with `signatureSecret` configured (default requireSignature omitted) fails closed on unsigned requests.
+  // 2. Server with `signatureSecret` only fails closed on unsigned requests AND rejects any X-FBZ-Plugin-Secret header even with valid HMAC.
   const s2 = createPluginServer({
     host: "127.0.0.1",
     port: 0,
@@ -681,8 +681,135 @@ test("SDK createPluginServer aligns with Go sidecar: raw/prefixed HMAC, sync wit
       body: bodyBuf,
     });
     assert.equal(signedRes.status, 200);
+
+    // Unexpected X-FBZ-Plugin-Secret header must be rejected even with valid HMAC
+    const extraSecretRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { ...signHeaders(sigSecret, bodyBuf, { rawHex: true }), "X-FBZ-Plugin-Secret": "anything" },
+      body: bodyBuf,
+    });
+    assert.equal(extraSecretRes.status, 401);
+
+    const emptySecretRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { ...signHeaders(sigSecret, bodyBuf, { rawHex: true }), "X-FBZ-Plugin-Secret": "" },
+      body: bodyBuf,
+    });
+    assert.equal(emptySecretRes.status, 401);
   } finally {
     await s2.close();
+  }
+
+  // 3. Default Fail-Closed when both secret and signatureSecret are empty (unless allowUnauthenticated: true)
+  const sClosed = createPluginServer({
+    host: "127.0.0.1",
+    port: 0,
+    handlers: { "source.action": async () => ({ ok: true }) },
+  });
+  const addrClosed = await sClosed.listen();
+  try {
+    const res = await fetch(`http://127.0.0.1:${addrClosed.port}/hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: bodyBuf,
+    });
+    assert.equal(res.status, 401);
+  } finally {
+    await sClosed.close();
+  }
+
+  // 4. Dual-secret matrix matches Go sidecar: valid pure secret, pure v1 HMAC, or dual pass; any invalid header rejected; requireSignature demands HMAC.
+  const dualSecret = "shared-secret";
+  const dualSig = "separate-hmac";
+  const sDual = createPluginServer({
+    host: "127.0.0.1",
+    port: 0,
+    secret: dualSecret,
+    signatureSecret: dualSig,
+    handlers: {
+      "source.action": async (ctx) => ({ ok: true, dryRun: ctx.dryRun, readOnly: ctx.readOnly }),
+    },
+  });
+  const addrDual = await sDual.listen();
+  try {
+    const base = `http://127.0.0.1:${addrDual.port}`;
+    // Pure secret passes
+    const pureSecretRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-FBZ-Plugin-Secret": dualSecret },
+      body: bodyBuf,
+    });
+    assert.equal(pureSecretRes.status, 200);
+
+    // Pure v1 HMAC (with sig key OR plugin secret) passes
+    const pureHmacRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: signHeaders(dualSig, bodyBuf, { rawHex: true }),
+      body: bodyBuf,
+    });
+    assert.equal(pureHmacRes.status, 200);
+
+    // Both valid pass
+    const bothValidRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { ...signHeaders(dualSig, bodyBuf, { rawHex: false }), "X-FBZ-Plugin-Secret": dualSecret },
+      body: bodyBuf,
+    });
+    assert.equal(bothValidRes.status, 200);
+
+    // Valid secret + invalid HMAC rejected
+    const badHmacRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-FBZ-Plugin-Secret": dualSecret, "X-FBZ-Plugin-Signature": "deadbeef" },
+      body: bodyBuf,
+    });
+    assert.equal(badHmacRes.status, 401);
+
+    // Valid HMAC + wrong secret rejected
+    const wrongSecretRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { ...signHeaders(dualSig, bodyBuf, { rawHex: true }), "X-FBZ-Plugin-Secret": "wrong" },
+      body: bodyBuf,
+    });
+    assert.equal(wrongSecretRes.status, 401);
+
+    // Outer dryRun:false / readOnly:false MUST NOT mask inner true!
+    const nestedFlagsBody = Buffer.from(JSON.stringify({
+      handler: "source.action",
+      dryRun: false,
+      readOnly: false,
+      request: { dryRun: false, readOnly: true, payload: { dryRun: true, readOnly: false } },
+    }), "utf8");
+    const nestedFlagsRes = await fetch(`${base}/hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-FBZ-Plugin-Secret": dualSecret },
+      body: nestedFlagsBody,
+    });
+    assert.equal(nestedFlagsRes.status, 200);
+    assert.deepEqual(await nestedFlagsRes.json(), { ok: true, dryRun: true, readOnly: true });
+  } finally {
+    await sDual.close();
+  }
+
+  // requireSignature: true rejects pure secret even when secret is configured
+  const sReqSig = createPluginServer({
+    host: "127.0.0.1",
+    port: 0,
+    secret: dualSecret,
+    signatureSecret: dualSig,
+    requireSignature: true,
+    handlers: { "source.action": async () => ({ ok: true }) },
+  });
+  const addrReqSig = await sReqSig.listen();
+  try {
+    const pureSecretDenied = await fetch(`http://127.0.0.1:${addrReqSig.port}/hook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-FBZ-Plugin-Secret": dualSecret },
+      body: bodyBuf,
+    });
+    assert.equal(pureSecretDenied.status, 401);
+  } finally {
+    await sReqSig.close();
   }
 });
 

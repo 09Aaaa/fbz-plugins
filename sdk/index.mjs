@@ -14,30 +14,32 @@ const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
  * @param {string} name
  * @returns {string}
  */
-function hasHeader(headers, name) {
-  if (!headers || typeof headers !== "object") return false;
+function singleHeaderInfo(headers, name) {
+  if (!headers || typeof headers !== "object") {
+    return { value: "", present: false, valid: true };
+  }
   const target = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === target) {
-      return headers[key] !== undefined;
+  for (const [key, raw] of Object.entries(headers)) {
+    if (key.toLowerCase() === target && raw !== undefined) {
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        return { value: trimmed, present: true, valid: trimmed.length > 0 };
+      }
+      if (Array.isArray(raw)) {
+        if (raw.length !== 1 || typeof raw[0] !== "string") {
+          return { value: "", present: true, valid: false };
+        }
+        const trimmed = raw[0].trim();
+        return { value: trimmed, present: true, valid: trimmed.length > 0 };
+      }
+      return { value: "", present: true, valid: false };
     }
   }
-  return false;
+  return { value: "", present: false, valid: true };
 }
 
 function getHeader(headers, name) {
-  if (!headers || typeof headers !== "object") return "";
-  const target = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === target) {
-      if (typeof value === "string") return value;
-      if (Array.isArray(value) && value.length === 1 && typeof value[0] === "string") {
-        return value[0];
-      }
-      return "";
-    }
-  }
-  return "";
+  return singleHeaderInfo(headers, name).value;
 }
 
 function toBuffer(rawBody) {
@@ -440,6 +442,7 @@ export function createPluginServer({
   secret,
   signatureSecret,
   requireSignature = false,
+  allowUnauthenticated = false,
   allowNonLoopback = false,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   handlers = {},
@@ -504,39 +507,51 @@ export function createPluginServer({
         throw err;
       }
 
-      const hasSigHeader =
-        hasHeader(req.headers, "x-fbz-plugin-signature") ||
-        hasHeader(req.headers, "x-fbz-plugin-signature-version") ||
-        hasHeader(req.headers, "x-fbz-plugin-signature-timestamp") ||
-        hasHeader(req.headers, "x-fbz-plugin-body-sha256");
-      const hasSecretHeader = hasHeader(req.headers, "x-fbz-plugin-secret");
+      const sigInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-signature");
+      const verInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-signature-version");
+      const tsInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-signature-timestamp");
+      const bodyShaInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-body-sha256");
+      const secretInfo = singleHeaderInfo(req.headers, "x-fbz-plugin-secret");
 
-      if (hasSigHeader) {
-        let validSig = resolvedSignatureSecret
-          ? verifyDispatchSignature(resolvedSignatureSecret, rawBody, req.headers)
-          : false;
-        if (!validSig && resolvedSecret && resolvedSecret !== resolvedSignatureSecret) {
-          validSig = verifyDispatchSignature(resolvedSecret, rawBody, req.headers);
-        }
-        if (!validSig) {
-          sendJson(res, 401, { ok: false, error: "invalid_signature" });
+      const hasSigHeader = sigInfo.present || verInfo.present || tsInfo.present || bodyShaInfo.present;
+      const sigHeadersWellFormed = sigInfo.valid && verInfo.valid && tsInfo.valid && bodyShaInfo.valid;
+      const hasSecretHeader = secretInfo.present;
+
+      if (!resolvedSecret && !resolvedSignatureSecret) {
+        if (!allowUnauthenticated || hasSigHeader || hasSecretHeader) {
+          sendJson(res, 401, { ok: false, error: "unauthorized" });
           return;
         }
-        if (resolvedSecret && hasSecretHeader) {
-          const providedSecret = getHeader(req.headers, "x-fbz-plugin-secret");
-          if (!providedSecret || !safeEqualSecret(resolvedSecret, providedSecret)) {
+      } else {
+        // Whenever X-FBZ-Plugin-Secret is present, validate it unconditionally
+        // (even alongside valid HMAC or when only signatureSecret is configured).
+        if (hasSecretHeader) {
+          if (!resolvedSecret || !secretInfo.valid || !safeEqualSecret(resolvedSecret, secretInfo.value)) {
             sendJson(res, 401, { ok: false, error: "unauthorized" });
             return;
           }
         }
-      } else {
-        if (requireSignature || explicitSigSecret) {
-          sendJson(res, 401, { ok: false, error: "invalid_signature" });
-          return;
-        }
-        if (resolvedSecret) {
-          const providedSecret = getHeader(req.headers, "x-fbz-plugin-secret");
-          if (!providedSecret || !safeEqualSecret(resolvedSecret, providedSecret)) {
+        if (hasSigHeader) {
+          if (!sigHeadersWellFormed) {
+            sendJson(res, 401, { ok: false, error: "invalid_signature" });
+            return;
+          }
+          let validSig = resolvedSignatureSecret
+            ? verifyDispatchSignature(resolvedSignatureSecret, rawBody, req.headers)
+            : false;
+          if (!validSig && resolvedSecret && resolvedSecret !== resolvedSignatureSecret) {
+            validSig = verifyDispatchSignature(resolvedSecret, rawBody, req.headers);
+          }
+          if (!validSig) {
+            sendJson(res, 401, { ok: false, error: "invalid_signature" });
+            return;
+          }
+        } else {
+          if (requireSignature || !resolvedSecret) {
+            sendJson(res, 401, { ok: false, error: "invalid_signature" });
+            return;
+          }
+          if (!hasSecretHeader) {
             sendJson(res, 401, { ok: false, error: "unauthorized" });
             return;
           }
@@ -582,8 +597,8 @@ export function createPluginServer({
         config: isPlainObject(envelope.config) ? envelope.config : {},
         request,
         rawEnvelope: envelope,
-        dryRun: Boolean(envelope.dryRun ?? request?.dryRun ?? request?.payload?.dryRun ?? false),
-        readOnly: Boolean(envelope.readOnly ?? request?.readOnly ?? request?.payload?.readOnly ?? false),
+        dryRun: Boolean(envelope.dryRun) || Boolean(request?.dryRun) || Boolean(request?.payload?.dryRun),
+        readOnly: Boolean(envelope.readOnly) || Boolean(request?.readOnly) || Boolean(request?.payload?.readOnly),
       };
 
       let result;

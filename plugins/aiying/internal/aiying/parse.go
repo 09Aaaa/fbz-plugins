@@ -65,7 +65,7 @@ var (
 )
 
 // CleanDisplayTitle strips any embedded passcode snippets from a display title
-// so share passwords are never exposed in search card headings.
+// so share passwords are never exposed in search card headings or classification.
 func CleanDisplayTitle(title string) string {
 	cleaned := passcodeStrip.ReplaceAllString(title, " ")
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
@@ -89,6 +89,32 @@ func isPasscodeOnlyLine(line string) bool {
 	return strings.TrimFunc(rest, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	}) == ""
+}
+
+// splitLeadingPasscode splits a passcode that immediately follows link j in the
+// gap before link j+1, returning the consumed passcode slice for link j and the
+// remaining label text for link j+1.
+func splitLeadingPasscode(gap string) (consumed string, rest string, ok bool) {
+	loc := passcode.FindStringSubmatchIndex(gap)
+	if loc == nil {
+		return "", gap, false
+	}
+	before := gap[:loc[0]]
+	if strings.TrimFunc(before, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	}) != "" {
+		return "", gap, false
+	}
+	splitAt := loc[1]
+	for splitAt < len(gap) {
+		r, size := utf8.DecodeRuneInString(gap[splitAt:])
+		if r == ')' || r == '）' || r == ']' || r == '】' {
+			splitAt += size
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(gap[:splitAt]), strings.TrimSpace(strings.TrimLeft(gap[splitAt:], " ,，;；|-/")), true
 }
 
 func is115Link(link string) bool {
@@ -145,18 +171,18 @@ func formatBytesSize(size uint64) string {
 	}
 }
 
-func buildContextText(label, title, extra string) string {
-	parts := make([]string, 0, 3)
-	if label != "" {
-		parts = append(parts, label)
+func buildContextText(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
 	}
-	if title != "" && title != label {
-		parts = append(parts, title)
-	}
-	if extra != "" {
-		parts = append(parts, extra)
-	}
-	return strings.Join(parts, " ")
+	return strings.Join(out, " ")
 }
 
 func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candidate {
@@ -177,6 +203,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		pos += len(line) + 1
 	}
 	lineIndexAt := func(off int) int {
+		if off < 0 || off > len(m.Text) {
+			return -1
+		}
 		for i := range lines {
 			if off >= lineStarts[i] && off <= lineEnds[i] {
 				return i
@@ -187,13 +216,16 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 	consumedPasscodeLines := make([]bool, len(lines))
 
 	var found []located
-	buildCandidate := func(label, link, extra string) (Candidate, uint64, string, bool) {
+	buildCandidate := func(blockPrefix, label, link, extra string) (Candidate, uint64, string, bool) {
+		blockPrefix = strings.TrimSpace(blockPrefix)
 		label = strings.TrimSpace(label)
 		extra = strings.TrimSpace(extra)
-		c := Candidate{Title: label}
+		c := Candidate{}
 		var ed2kBytes uint64
 		var ed2kHash string
+		var magnetDN string
 		lowerLink := strings.ToLower(link)
+
 		if strings.HasPrefix(lowerLink, "ed2k://") {
 			name, size, normURL, hash, ok := parseED2KLink(link)
 			if !ok {
@@ -201,20 +233,20 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			}
 			c.Title, c.Kind, c.URL = name, "ed2k", normURL
 			c.Size = fmt.Sprintf("%.2f GB", float64(size)/(1<<30))
-			c.RawText = strings.TrimSpace(label + " " + name + " " + extra)
 			ed2kBytes, ed2kHash = size, hash
 		} else if strings.HasPrefix(lowerLink, "magnet:") {
 			if !enableMagnet || magnetHash(link) == "" {
 				return Candidate{}, 0, "", false
 			}
 			c.Kind, c.URL = "magnet", link
+			magnetDN = extractMagnetDN(link)
+			c.Title = CleanDisplayTitle(label)
 			if c.Title == "" {
-				c.Title = extractMagnetDN(link)
+				c.Title = CleanDisplayTitle(magnetDN)
 			}
 			if c.Title == "" && extra != "" {
 				c.Title = CleanDisplayTitle(extra)
 			}
-			c.RawText = strings.TrimSpace(label + " " + c.Title + " " + extra)
 		} else {
 			if !strings.Contains(link, "://") {
 				link = "https://" + link
@@ -228,16 +260,24 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if c.Password == "" {
 				c.Password = extractPasscode(label + " " + extra)
 			}
+			c.Title = CleanDisplayTitle(label)
 			if c.Title == "" && extra != "" {
 				c.Title = CleanDisplayTitle(extra)
-			} else if c.Title != "" && passcode.MatchString(c.Title) {
-				c.Title = CleanDisplayTitle(c.Title)
 			}
-			c.RawText = strings.TrimSpace(label + " " + extra)
 		}
 
-		// Uniformly evaluate media type and conflicting TMDB IDs across heading, title, and trailing context.
-		contextText := buildContextText(label, c.Title, extra)
+		// Strip passcodes BEFORE media-type, TMDB, quality/size classification and RawText capture.
+		cleanPrefix := CleanDisplayTitle(blockPrefix)
+		cleanLabel := CleanDisplayTitle(label)
+		cleanExtra := CleanDisplayTitle(extra)
+		cleanDN := CleanDisplayTitle(magnetDN)
+		titleForContext := c.Title
+		if c.Kind != "ed2k" {
+			titleForContext = CleanDisplayTitle(c.Title)
+		}
+
+		contextText := buildContextText(cleanPrefix, cleanLabel, titleForContext, cleanDN, cleanExtra)
+		c.RawText = contextText
 		if !matchesTitle(contextText, q) {
 			return Candidate{}, 0, "", false
 		}
@@ -251,51 +291,76 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		return c, ed2kBytes, ed2kHash, true
 	}
 
-	add := func(label, link, extra string, offset int) {
-		if c, _, _, ok := buildCandidate(label, link, extra); ok {
+	add := func(blockPrefix, label, link, extra string, offset int) {
+		if c, _, _, ok := buildCandidate(blockPrefix, label, link, extra); ok {
 			found = append(found, located{c, offset})
 		}
 	}
 
-	// Precompute last entity offset per line so next-line passcode belongs only to the last link on that line.
+	// Precompute last entity end offset per END line (supports multi-line TextURL entities safely).
 	lastEntityEndOnLine := map[int]int{}
+	entityEndsOnLine := map[int]bool{}
 	for _, e := range m.Entities {
-		if e.Label != "" && e.Label != e.URL && e.Offset >= 0 && e.Offset+len(e.Label) <= len(m.Text) && m.Text[e.Offset:e.Offset+len(e.Label)] == e.Label {
-			if li := lineIndexAt(e.Offset); li >= 0 {
-				if end := e.Offset + len(e.Label); end > lastEntityEndOnLine[li] {
-					lastEntityEndOnLine[li] = end
-				}
+		if e.Label == "" || e.Label == e.URL {
+			continue
+		}
+		start := e.Offset
+		end := start + len(e.Label)
+		if start < 0 || end < start || end > len(m.Text) || m.Text[start:end] != e.Label {
+			continue
+		}
+		if endLine := lineIndexAt(end); endLine >= 0 {
+			entityEndsOnLine[endLine] = true
+			if end > lastEntityEndOnLine[endLine] {
+				lastEntityEndOnLine[endLine] = end
 			}
 		}
 	}
 
 	for _, e := range m.Entities {
-		if e.Label != "" && e.Label != e.URL {
-			extra := ""
-			lineIdx := -1
-			if e.Offset >= 0 && e.Offset+len(e.Label) <= len(m.Text) && m.Text[e.Offset:e.Offset+len(e.Label)] == e.Label {
-				lineIdx = lineIndexAt(e.Offset)
-				if lineIdx >= 0 {
-					tail := m.Text[e.Offset+len(e.Label) : lineEnds[lineIdx]]
-					if !hasResourceLink(tail) {
-						extra = strings.TrimSpace(tail)
-					}
-					isLastOnLine := (e.Offset+len(e.Label) == lastEntityEndOnLine[lineIdx]) && !hasResourceLink(tail)
-					if isLastOnLine && is115Link(e.URL) && lineIdx+1 < len(lines) && !consumedPasscodeLines[lineIdx+1] &&
-						passcode.MatchString(strings.TrimSpace(lines[lineIdx+1])) && !hasResourceLink(lines[lineIdx+1]) {
-						extra = strings.TrimSpace(extra + " " + lines[lineIdx+1])
-						consumedPasscodeLines[lineIdx+1] = true
+		if e.Label == "" || e.Label == e.URL {
+			continue
+		}
+		blockPrefix := ""
+		extra := ""
+		start := e.Offset
+		end := start + len(e.Label)
+		if start >= 0 && end >= start && end <= len(m.Text) && m.Text[start:end] == e.Label {
+			startLine := lineIndexAt(start)
+			endLine := lineIndexAt(end)
+			if startLine >= 0 && start >= lineStarts[startLine] && start <= lineEnds[startLine] {
+				sameLinePrefix := strings.TrimSpace(m.Text[lineStarts[startLine]:start])
+				if sameLinePrefix != "" && !hasResourceLink(sameLinePrefix) && !isPasscodeOnlyLine(sameLinePrefix) {
+					blockPrefix = sameLinePrefix
+				} else if sameLinePrefix == "" && startLine > 0 && !entityEndsOnLine[startLine-1] &&
+					!consumedPasscodeLines[startLine-1] && !isPasscodeOnlyLine(lines[startLine-1]) {
+					prev := strings.TrimSpace(lines[startLine-1])
+					if prev != "" && !hasResourceLink(prev) {
+						blockPrefix = prev
 					}
 				}
 			}
-			add(e.Label, e.URL, extra, e.Offset)
+			if endLine >= 0 && end >= lineStarts[endLine] && end <= lineEnds[endLine] {
+				tail := m.Text[end:lineEnds[endLine]]
+				if !hasResourceLink(tail) {
+					extra = strings.TrimSpace(tail)
+				}
+				isLastOnLine := (end == lastEntityEndOnLine[endLine]) && !hasResourceLink(tail)
+				if isLastOnLine && is115Link(e.URL) && endLine+1 < len(lines) && !consumedPasscodeLines[endLine+1] &&
+					isPasscodeOnlyLine(lines[endLine+1]) {
+					extra = strings.TrimSpace(extra + " " + lines[endLine+1])
+					consumedPasscodeLines[endLine+1] = true
+				}
+			}
 		}
+		add(blockPrefix, e.Label, e.URL, extra, e.Offset)
 	}
 
 	offset := 0
 	var ed2kGroup []parsedED2K
 	var ed2kHeading string
 	var ed2kOffset int
+	currentHeading := ""
 
 	flushED2KGroup := func() {
 		if len(ed2kGroup) == 0 {
@@ -363,7 +428,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			Size:     formatBytesSize(totalBytes),
 			Season:   commonSeason,
 			Episodes: allEpisodes,
-			RawText:  strings.TrimSpace(ed2kHeading + "\n" + strings.Join(rawNames, "\n")),
+			RawText:  strings.TrimSpace(CleanDisplayTitle(ed2kHeading) + "\n" + strings.Join(rawNames, "\n")),
 		}
 		if commonSeason > 0 {
 			merged.Scope = fmt.Sprintf("S%02d", commonSeason)
@@ -382,11 +447,33 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		links := resourceLinks.FindAllStringIndex(line, -1)
 		if len(links) == 0 {
 			flushED2KGroup()
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || consumedPasscodeLines[i] || isPasscodeOnlyLine(trimmed) || entityEndsOnLine[i] {
+				currentHeading = ""
+			} else {
+				currentHeading = trimmed
+			}
 			offset += len(line) + 1
 			continue
 		}
-		lineHasOnlyED2K := true
+
+		// Filter out URL matches immediately preceded by identifier chars (e.g., fake115.com/s/...)
+		validSpans := make([][]int, 0, len(links))
 		for _, span := range links {
+			if span[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(line[span[0]-1])) {
+				continue
+			}
+			validSpans = append(validSpans, span)
+		}
+		if len(validSpans) == 0 {
+			flushED2KGroup()
+			currentHeading = ""
+			offset += len(line) + 1
+			continue
+		}
+
+		lineHasOnlyED2K := true
+		for _, span := range validSpans {
 			if !strings.HasPrefix(strings.ToLower(line[span[0]:span[1]]), "ed2k://") {
 				lineHasOnlyED2K = false
 				break
@@ -396,43 +483,57 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			flushED2KGroup()
 		}
 
-		for j, span := range links {
-			if span[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(line[span[0]-1])) {
-				continue
-			}
-			start := 0
-			if j > 0 {
-				start = links[j-1][1]
-			}
-			rawLink := line[span[0]:span[1]]
-			isED2K := strings.HasPrefix(strings.ToLower(rawLink), "ed2k://")
-			label := strings.TrimSpace(line[start:span[0]])
-			if label == "" {
-				if isED2K && len(ed2kGroup) > 0 {
-					label = ed2kHeading
-				} else if i > 0 && !consumedPasscodeLines[i-1] && !isPasscodeOnlyLine(lines[i-1]) {
-					prev := strings.TrimSpace(lines[i-1])
-					if !hasResourceLink(prev) {
-						label = prev
-					}
+		// Pre-split labels and extras across multiple links on the same line so passcodes
+		// between link j and link j+1 belong exclusively to link j and never leak into link j+1.
+		nLinks := len(validSpans)
+		linkLabels := make([]string, nLinks)
+		linkExtras := make([]string, nLinks)
+		linkLabels[0] = strings.TrimSpace(line[:validSpans[0][0]])
+		for j := 0; j < nLinks-1; j++ {
+			rawLink := line[validSpans[j][0]:validSpans[j][1]]
+			gap := line[validSpans[j][1]:validSpans[j+1][0]]
+			if is115Link(rawLink) {
+				if consumed, rest, ok := splitLeadingPasscode(gap); ok {
+					linkExtras[j] = consumed
+					linkLabels[j+1] = rest
+					continue
 				}
 			}
-			end := len(line)
-			if j+1 < len(links) {
-				end = links[j+1][0]
+			linkLabels[j+1] = strings.TrimSpace(gap)
+		}
+		linkExtras[nLinks-1] = strings.TrimSpace(line[validSpans[nLinks-1][1]:])
+
+		lineHadInlineLabel := false
+		for j, span := range validSpans {
+			rawLink := line[span[0]:span[1]]
+			isED2K := strings.HasPrefix(strings.ToLower(rawLink), "ed2k://")
+			inlineLabel := linkLabels[j]
+			if inlineLabel != "" {
+				lineHadInlineLabel = true
 			}
-			extra := line[span[1]:end]
-			if j == len(links)-1 && is115Link(rawLink) && i+1 < len(lines) && !consumedPasscodeLines[i+1] &&
-				passcode.MatchString(strings.TrimSpace(lines[i+1])) && !hasResourceLink(lines[i+1]) {
-				extra += " " + lines[i+1]
+			label := inlineLabel
+			blockPrefix := ""
+			if label == "" {
+				if currentHeading != "" {
+					label = currentHeading
+					blockPrefix = currentHeading
+				}
+			} else if isED2K && currentHeading != "" && len(ed2kGroup) == 0 {
+				blockPrefix = currentHeading
+			}
+
+			extra := linkExtras[j]
+			if j == nLinks-1 && is115Link(rawLink) && i+1 < len(lines) && !consumedPasscodeLines[i+1] &&
+				isPasscodeOnlyLine(lines[i+1]) {
+				extra = strings.TrimSpace(extra + " " + lines[i+1])
 				consumedPasscodeLines[i+1] = true
 			}
 
 			if isED2K && lineHasOnlyED2K {
-				if j == 0 && strings.TrimSpace(line[start:span[0]]) != "" && len(ed2kGroup) > 0 {
+				if j == 0 && inlineLabel != "" && len(ed2kGroup) > 0 {
 					flushED2KGroup()
 				}
-				if c, sz, hash, ok := buildCandidate(label, rawLink, extra); ok {
+				if c, sz, hash, ok := buildCandidate(blockPrefix, label, rawLink, extra); ok {
 					if len(ed2kGroup) == 0 {
 						ed2kHeading = label
 						ed2kOffset = offset + span[0]
@@ -441,7 +542,12 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				}
 				continue
 			}
-			add(label, rawLink, extra, offset+span[0])
+			add(blockPrefix, label, rawLink, extra, offset+span[0])
+		}
+		// Keep currentHeading alive across consecutive bare links in the same block;
+		// clear it only when the line carried its own inline label.
+		if lineHadInlineLabel {
+			currentHeading = ""
 		}
 		offset += len(line) + 1
 	}

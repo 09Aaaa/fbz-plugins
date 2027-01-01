@@ -231,7 +231,7 @@ func TestServerDualSecretsNoBypassAndFailClosed(t *testing.T) {
 	}); rec.Code != 400 {
 		t.Fatalf("mismatched X-FBZ-Plugin-Id header with secret was not rejected: %d %s", rec.Code, rec.Body.String())
 	}
-	// 6. SigSecret-only server rejects unsigned requests
+	// 6. SigSecret-only server rejects unsigned requests and rejects any X-FBZ-Plugin-Secret header even with valid HMAC
 	sigOnly := NewServer(ServerOptions{SigSecret: "only-sig"}, func(_ context.Context, _ Invocation) (any, error) {
 		return map[string]bool{"ok": true}, nil
 	})
@@ -240,6 +240,18 @@ func TestServerDualSecretsNoBypassAndFailClosed(t *testing.T) {
 	}
 	if rec := do(sigOnly, "/hook", func(r *http.Request) { signed(r, body, "only-sig", time.Now()) }); rec.Code != 200 {
 		t.Fatalf("sig-only server rejected valid HMAC on /hook: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(sigOnly, "/dispatch", func(r *http.Request) {
+		signed(r, body, "only-sig", time.Now())
+		r.Header.Set("X-FBZ-Plugin-Secret", "unexpected-secret")
+	}); rec.Code != 401 {
+		t.Fatalf("sig-only server ignored unexpected X-FBZ-Plugin-Secret alongside valid HMAC: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(sigOnly, "/dispatch", func(r *http.Request) {
+		signed(r, body, "only-sig", time.Now())
+		r.Header["X-Fbz-Plugin-Secret"] = []string{""}
+	}); rec.Code != 401 {
+		t.Fatalf("sig-only server ignored empty X-FBZ-Plugin-Secret alongside valid HMAC: %d %s", rec.Code, rec.Body.String())
 	}
 	// 7. Empty secrets fail closed by default
 	failClosed := NewServer(ServerOptions{}, func(_ context.Context, _ Invocation) (any, error) {

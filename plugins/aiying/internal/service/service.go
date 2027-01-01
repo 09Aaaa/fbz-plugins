@@ -541,7 +541,7 @@ func (s *Service) mapSearchError(code resources.Code) ActionResponse {
 type previewPayload struct {
 	Slug            string          `json:"slug"`
 	ResourceSlug    string          `json:"resourceSlug"`
-	Season          flexInt         `json:"season"`
+	Season          *flexInt        `json:"season"`
 	MissingEpisodes json.RawMessage `json:"missingEpisodes"`
 }
 
@@ -558,7 +558,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) A
 		return errResponse("invalid_argument", "缺少资源标识 slug")
 	}
 
-	missingSet, err := parseMissingEpisodes(payload.MissingEpisodes, int(payload.Season))
+	missingSet, err := parseMissingEpisodes(payload.MissingEpisodes, payload.Season)
 	if err != nil {
 		return errResponse("invalid_argument", err.Error())
 	}
@@ -574,7 +574,11 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) A
 		return errResponse("preview_unsupported", "请直接选择转存或免转存分享，由 FBZ 115 适配器自动拆包缺失集")
 	}
 
-	return okResponse(previewED2K(aiying.CleanDisplayTitle(res.Title), res.URL, missingSet, int(payload.Season)))
+	defaultSeason := 1
+	if payload.Season != nil {
+		defaultSeason = int(*payload.Season)
+	}
+	return okResponse(previewED2K(aiying.CleanDisplayTitle(res.Title), res.URL, missingSet, defaultSeason))
 }
 
 type unlockPayload struct {
