@@ -2133,3 +2133,88 @@ func TestRound9TightStandaloneNegationDecoupledDesensitizationAndFixedPointDecor
 		t.Fatalf("contrast decorated multi-TV message failed to match '目标剧 S01 Part 2 4K' for tv 12345: %+v", gotContrast)
 	}
 }
+
+func TestRound10NegatedPasscodeSpecPreservationAndDottedNumberedTitles(t *testing.T) {
+	// 1. P2-①: "片名：影片 无需密码 1080P" + single generic 115 button:
+	//    Password == "" AND both Title and RawText retain "1080P" (and Quality == "1080P")!
+	for _, tc := range []struct {
+		text     string
+		wantSpec string
+	}{
+		{text: "片名：影片 无需密码 1080P", wantSpec: "1080P"},
+		{text: "片名：影片 免提取码 HDR10+", wantSpec: "HDR10+"},
+		{text: "片名：影片 无密码 60帧", wantSpec: "60帧"},
+	} {
+		m := Message{
+			Text:    tc.text,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r10_nopass_spec"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Password != "" {
+			t.Fatalf("text %q expected 1 row with empty Password, got %+v", tc.text, rows)
+		}
+		if !strings.Contains(rows[0].Title, tc.wantSpec) || !strings.Contains(rows[0].RawText, tc.wantSpec) {
+			t.Fatalf("text %q lost spec %q: Title=%q RawText=%q", tc.text, tc.wantSpec, rows[0].Title, rows[0].RawText)
+		}
+	}
+
+	// Non-whitelisted random token ("无需密码 ab12"), explicit delimiter/bracket ("无需密码：1080P", "无需密码=[1080P]"),
+	// and non-negated title ending in 无 ("片名：虚无 提取码 ab12") MUST still strip the token from Title & RawText!
+	for _, tc := range []struct {
+		text          string
+		forbidden     string
+		wantPassAfter string
+	}{
+		{text: "片名：影片 无需密码 ab12", forbidden: "ab12", wantPassAfter: ""},
+		{text: "片名：影片 无需密码：ab12", forbidden: "ab12", wantPassAfter: ""},
+		{text: "片名：影片 无需密码=[ab12]", forbidden: "ab12", wantPassAfter: ""},
+		{text: "片名：影片 无需密码：1080P", forbidden: "1080P", wantPassAfter: ""},
+		{text: "片名：影片 无需密码=[1080P]", forbidden: "1080P", wantPassAfter: ""},
+		{text: "片名：虚无 提取码 ab12", forbidden: "ab12", wantPassAfter: "ab12"},
+	} {
+		m := Message{
+			Text:    tc.text,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r10_strip_guard"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Password != tc.wantPassAfter {
+			t.Fatalf("text %q expected Password=%q, got %+v", tc.text, tc.wantPassAfter, rows)
+		}
+		if strings.Contains(rows[0].Title, tc.forbidden) || strings.Contains(rows[0].RawText, tc.forbidden) {
+			t.Fatalf("text %q leaked %q into Title=%q RawText=%q", tc.text, tc.forbidden, rows[0].Title, rows[0].RawText)
+		}
+	}
+
+	// 2. P2-②: Dotted numeric titles ("12.Monkeys.S01.1080P") in multi-TV messages!
+	//    Both ["12 Monkeys S01 TMDB:12345", "其他剧 S01 TMDB:99999"] and
+	//    ["1. 12 Monkeys S01 TMDB:12345", "2. 其他剧 S01 TMDB:99999"] MUST match ID-less button "12.Monkeys.S01.1080P"!
+	for _, body := range []string{
+		"12 Monkeys S01 TMDB:12345\n其他剧 S01 TMDB:99999\n",
+		"1. 12 Monkeys S01 TMDB:12345\n2. 其他剧 S01 TMDB:99999\n",
+		"1️⃣ 📺 剧名：12 Monkeys S01 TMDB:12345\n2️⃣ 📺 剧名：其他剧 S01 TMDB:99999\n",
+	} {
+		m := Message{
+			Text: body,
+			Buttons: []Button{
+				{Text: "12.Monkeys.S01.1080P", URL: "https://115cdn.com/s/r10_12monkeys_hit"},
+				{Text: "其他剧 S01 1080P", URL: "https://115cdn.com/s/r10_other_drop"},
+			},
+		}
+		got := Parse(m, resources.Query{Title: "12 Monkeys", MediaType: "tv", TMDBID: 12345}, true, true)
+		if len(got) != 1 || got[0].URL != "https://115cdn.com/s/r10_12monkeys_hit" {
+			t.Fatalf("body %q failed to match button '12.Monkeys.S01.1080P' for Title='12 Monkeys': %+v", body, got)
+		}
+	}
+
+	// Anti-regression: decorated split-Part multi-TV blocks MUST still reject Part 2 / Part 3 fallback onto tv 12345!
+	antiRegSplitMsg := Message{
+		Text: "1. 📺 剧名：目标剧 S01 TMDB:12345\n2. 📺 剧名：目标剧 Part 2 S01 TMDB:99999\n",
+		Buttons: []Button{
+			{Text: "目标剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r10_antireg_p2"},
+			{Text: "目标剧 S01 Part 3 4K", URL: "https://115cdn.com/s/r10_antireg_p3"},
+		},
+	}
+	if leak := Parse(antiRegSplitMsg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true); len(leak) != 0 {
+		t.Fatalf("decorated split-Part blocks leaked Part 2/3 button onto tv 12345: %+v", leak)
+	}
+}

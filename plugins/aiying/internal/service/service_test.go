@@ -2315,4 +2315,108 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 			t.Fatalf("text %q expected unlock accessCode=='', got %+v", negText, unlockNeg)
 		}
 	}
+
+	// 10. Round-10 P2-① E2E through Engine + Service + search_cache + tagging/scoring:
+	//     - "片名：影片 无需密码 1080P" retains "1080P" resolution tag, unlocks accessCode == "",
+	//       and scores strictly +20 higher than the equivalent non-1080P item "片名：影片 无需密码"!
+	//     - "片名：影片 无需密码 ab12" still strips "ab12" from response and search_cache.items_json (accessCode == "");
+	//     - "片名：虚无 提取码 ab12" still strips "ab12" from response and search_cache.items_json and unlocks accessCode == "ab12".
+	r10With1080Msg := aiying.Message{
+		ID:      401,
+		Text:    "第 1 页\n片名：影片 无需密码 1080P",
+		Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r10_with_1080p"}},
+	}
+	r10PlainMsg := aiying.Message{
+		ID:      402,
+		Text:    "第 1 页\n片名：影片 无需密码",
+		Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r10_plain_nopass"}},
+	}
+
+	eng1080 := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r10With1080Msg}}, nil
+	})
+	r5Svc.search, r5Svc.engine = eng1080, eng1080
+	res1080 := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 100001},
+	}, false, false)
+
+	engPlain := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r10PlainMsg}}, nil
+	})
+	r5Svc.search, r5Svc.engine = engPlain, engPlain
+	resPlain := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 100002},
+	}, false, false)
+
+	item1080 := res1080["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	itemPlain := resPlain["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	has1080Tag := false
+	for _, rawTag := range item1080["tags"].([]any) {
+		tm := rawTag.(map[string]any)
+		if tm["category"] == "resolution" && tm["label"] == "1080P" {
+			has1080Tag = true
+			break
+		}
+	}
+	if !has1080Tag {
+		t.Fatalf("expected '1080P' resolution tag on '片名：影片 无需密码 1080P', got tags=%+v (item=%+v)", item1080["tags"], item1080)
+	}
+	score1080 := int(item1080["score"].(float64))
+	scorePlain := int(itemPlain["score"].(float64))
+	if score1080-scorePlain != 20 {
+		t.Fatalf("expected 1080P item score (%d) to exceed plain item score (%d) by exactly 20", score1080, scorePlain)
+	}
+
+	r10RandAfterNegMsg := aiying.Message{
+		ID:      403,
+		Text:    "第 1 页\n片名：影片 无需密码 ab12",
+		Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r10_rand_after_neg"}},
+	}
+	engRandNeg := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r10RandAfterNegMsg}}, nil
+	})
+	r5Svc.search, r5Svc.engine = engRandNeg, engRandNeg
+	resRandNeg := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 100003},
+	}, false, false)
+	rawRandNeg, _ := json.Marshal(resRandNeg)
+	scRandNeg, okRandNeg, _ := r5DB.GetSearchCache(ctx, buildSearchCacheKey("movie", 100003, "ayclub_bot", true, 3, 50, 0, nil, ""), now)
+	if !okRandNeg || strings.Contains(string(rawRandNeg), "ab12") || strings.Contains(scRandNeg.ItemsJSON, "ab12") {
+		t.Fatalf("random token after '无需密码' leaked 'ab12': resp=%s items_json=%s", rawRandNeg, scRandNeg.ItemsJSON)
+	}
+
+	r10XuwuMsg := aiying.Message{
+		ID:      404,
+		Text:    "第 1 页\n片名：虚无 提取码 ab12",
+		Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r10_xuwu_verify"}},
+	}
+	engXuwu10 := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r10XuwuMsg}}, nil
+	})
+	r5Svc.search, r5Svc.engine = engXuwu10, engXuwu10
+	resXuwu10 := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 100004},
+	}, false, false)
+	rawXuwu10, _ := json.Marshal(resXuwu10)
+	scXuwu10, okXuwu10, _ := r5DB.GetSearchCache(ctx, buildSearchCacheKey("movie", 100004, "ayclub_bot", true, 3, 50, 0, nil, ""), now)
+	if !okXuwu10 || strings.Contains(string(rawXuwu10), "ab12") || strings.Contains(scXuwu10.ItemsJSON, "ab12") {
+		t.Fatalf("'片名：虚无 提取码 ab12' leaked 'ab12': resp=%s items_json=%s", rawXuwu10, scXuwu10.ItemsJSON)
+	}
+	slugXuwu10 := resXuwu10["data"].(map[string]any)["items"].([]any)[0].(map[string]any)["slug"].(string)
+	unlockXuwu10 := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slugXuwu10},
+	}, false, false)
+	if unlockXuwu10["ok"] != true || unlockXuwu10["data"].(map[string]any)["accessCode"] != "ab12" {
+		t.Fatalf("expected unlock accessCode=='ab12' for '片名：虚无 提取码 ab12', got %+v", unlockXuwu10)
+	}
 }

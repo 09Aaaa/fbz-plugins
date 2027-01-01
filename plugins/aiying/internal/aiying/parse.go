@@ -106,7 +106,7 @@ var (
 	remainingSnippet          = regexp.MustCompile(`(?:本月|今日|今天|当日)剩余(?:搜索)?(?:次数|额度|配额)\s*[：:]\s*[0-9]+(?:\s*次)?`)
 	cardTitleKeyPrefix        = regexp.MustCompile(`(?i)^(?:电影名|影视名|资源名|作品名|番剧名|剧集名|片名|剧名|影名|影片|番名|名称|标题|作品|title|name)\s*[:：=]\s*`)
 	leadingBracketMediaPrefix = regexp.MustCompile(`(?i)^[\[【(（]\s*(?:[^\s\]】)）]{0,12}电影|电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧|动漫|动画|番剧|综艺|纪录片|movie|film|tv|series|anime)\s*[\]】)）]`)
-	leadingTitleNumberPrefix  = regexp.MustCompile(`^(?:[0-9#*]\x{fe0f}?\x{20e3}|\x{1f51f}|[0-9]{1,2}[.、)）]|[\[【(（]\s*[0-9]{1,2}\s*[\]】)）]|#\s*[0-9]{1,2}|[\x{2460}-\x{249b}\x{24ea}-\x{24ff}\x{2776}-\x{2793}\x{3220}-\x{3229}\x{3251}-\x{325f}\x{3280}-\x{3289}\x{32b1}-\x{32bf}])`)
+	leadingTitleNumberPrefix  = regexp.MustCompile(`^(?:[0-9#*]\x{fe0f}?\x{20e3}|\x{1f51f}|[0-9]{1,3}[.、．)）]|[\[【(（]\s*[0-9]{1,2}\s*[\]】)）]|#\s*[0-9]{1,2}|[\x{2460}-\x{249b}\x{24ea}-\x{24ff}\x{2776}-\x{2793}\x{3220}-\x{3229}\x{3251}-\x{325f}\x{3280}-\x{3289}\x{32b1}-\x{32bf}])`)
 	cardSpecKeyPrefix         = regexp.MustCompile(`(?i)^(?:视频规格|资源规格|资源标签|规格|画质|分辨率|清晰度|标签|tags?|质量|格式|编码|视频编码|音频编码|音轨|音频|声道|字幕|语言|配音|状态|更新状态|更新|集数|季数|季集|更至|版本)\s*[:：=]\s*`)
 	cardSizeKeyPrefix      = regexp.MustCompile(`(?i)^(?:文件大小|资源大小|总大小|大小|体积|容量|尺寸|size)\s*[:：=]\s*`)
 	cardMetaKeyPrefix      = regexp.MustCompile(`(?i)^(?:上映日期|上映时间|首播|年份|年代|上映|豆瓣评分|imdb评分|评分|豆瓣|imdb|tmdb(?:[\s_-]*id)?|媒体类型|资源类型|类型|分类|制片国家(?:/地区)?|国家(?:/地区)?|地区|国家|时长|片长|单集片长|外文名|原名|别名|又名|译名|导演|编剧|主演|演员|制片|剧情简介|内容简介|影片简介|故事简介|简介|剧情|故事|梗概|synopsis|plot|overview|summary|链接|网盘|地址|资源|官方频道|频道|群组|讨论组|官网|网站|网址|主页|channel|group|website|分享者|上传者|来源|出处|备注|说明|注意|提示|note|remark|发布时间|发布日期|更新时间|发布|日期|时间)\s*[:：=]\s*`)
@@ -731,14 +731,23 @@ func expandPasscodeMatchBounds(s string, loc []int, eatLeadingSeparators bool) (
 }
 
 var (
-	cnPasscodeKeywords     = []string{"提取码", "访问码", "密码"}
-	tightPasscodeNegations = []string{"不需要", "无需", "不需", "没有", "免", "无"}
+	cnPasscodeKeywords          = []string{"提取码", "访问码", "密码"}
+	tightPasscodeNegations      = []string{"不需要", "无需", "不需", "没有", "免", "无"}
+	negatedPasscodeExemptSpecs  = map[string]bool{
+		"4320p": true, "2160p": true, "1440p": true, "1080p": true, "1080i": true,
+		"720p": true, "576p": true, "480p": true, "4k": true, "8k": true,
+		"hdr": true, "hdr10": true, "hdr10+": true, "hlg": true, "dv": true, "dovi": true,
+		"remux": true, "bluray": true, "blu-ray": true, "bdrip": true, "bdmv": true,
+		"webrip": true, "web-dl": true, "webdl": true, "dvdrip": true, "hdtv": true,
+		"x264": true, "x265": true, "h264": true, "h265": true, "hevc": true, "avc": true, "av1": true,
+		"aac": true, "ac3": true, "ac-3": true, "eac3": true, "e-ac3": true, "e-ac-3": true,
+		"ddp": true, "flac": true, "dts": true, "dts-hd": true, "truehd": true, "atmos": true,
+		"10bit": true, "60fps": true, "60帧": true, "120fps": true, "120帧": true,
+	}
 )
 
 // isRejectedPasscodeSchemeMatch protects URL protocol headers (http://, https://, tg://,
 // ed2k://, ftp://, magnet:?, bare 115 share hosts) from ever being consumed as passcodes.
-// Display/cache desensitization uses ONLY this URL-scheme guard (never skipping passcodes
-// due to Chinese negation words so real codes after titles like "虚无" are always stripped).
 func isRejectedPasscodeSchemeMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
 	if len(loc) < 4 || loc[0] < 0 || loc[2] < 0 || loc[3] <= loc[2] || loc[3] > len(s) {
 		return true
@@ -772,27 +781,34 @@ func isRejectedPasscodeSchemeMatch(s string, loc []int, offset int, rawStart, ra
 	return false
 }
 
-// isTightlyNegatedPasscodeKeyword is used ONLY during passcode extraction (never during
-// display/cache desensitization). It rejects a passcode keyword match if and only if:
-//  1. A negation phrase (无需 / 不需要 / 不需 / 没有 / 免 / 无) is immediately adjacent to
-//     the Chinese passcode keyword (密码 / 提取码 / 访问码) with zero intervening whitespace or punctuation; AND
-//  2. The rune immediately preceding that negation phrase (if any) is NOT a letter or digit
-//     (!(unicode.IsLetter(r) || unicode.IsDigit(r)), so titles like "虚无提取码 ab12" are NOT treated as negated).
-func isTightlyNegatedPasscodeKeyword(s string, matchStart, codeStart int) bool {
+func findCNPasscodeKeywordBounds(s string, matchStart, codeStart int) (kwStart, kwEnd int, ok bool) {
 	if matchStart < 0 || codeStart < matchStart || codeStart > len(s) {
-		return false
+		return 0, 0, false
 	}
 	sub := s[matchStart:codeStart]
 	kwOffset := -1
+	kwLen := 0
 	for _, kw := range cnPasscodeKeywords {
 		if idx := strings.Index(sub, kw); idx >= 0 && (kwOffset < 0 || idx < kwOffset) {
 			kwOffset = idx
+			kwLen = len(kw)
 		}
 	}
 	if kwOffset < 0 {
+		return 0, 0, false
+	}
+	kwStart = matchStart + kwOffset
+	return kwStart, kwStart + kwLen, true
+}
+
+// isStandaloneNegatedPasscode reports whether kwStart is immediately preceded (with zero
+// intervening whitespace or punctuation) by a standalone negation phrase (无需/不需要/不需/没有/免/无)
+// whose own preceding rune (if any) is neither a letter nor a digit.
+func isStandaloneNegatedPasscode(s string, kwStart int) bool {
+	if kwStart < 0 || kwStart > len(s) {
 		return false
 	}
-	beforeKw := s[:matchStart+kwOffset]
+	beforeKw := s[:kwStart]
 	for _, neg := range tightPasscodeNegations {
 		if strings.HasSuffix(beforeKw, neg) {
 			beforeNeg := beforeKw[:len(beforeKw)-len(neg)]
@@ -804,6 +820,54 @@ func isTightlyNegatedPasscodeKeyword(s string, matchStart, codeStart int) bool {
 		}
 	}
 	return false
+}
+
+func isTightlyNegatedPasscodeKeyword(s string, matchStart, codeStart int) bool {
+	kwStart, _, ok := findCNPasscodeKeywordBounds(s, matchStart, codeStart)
+	if !ok {
+		return false
+	}
+	return isStandaloneNegatedPasscode(s, kwStart)
+}
+
+// isExemptNegatedDisplaySpecToken returns true ONLY when a display/cache passcode match is:
+//  1. Preceded by a standalone tight negation phrase (isStandaloneNegatedPasscode == true,
+//     so titles like "虚无 提取码 ab12" or "虚无提取码 ab12" are NEVER exempted);
+//  2. Separated from the keyword strictly by whitespace (no ':', '：', '=', quotes, or brackets); AND
+//  3. Capturing a whitelisted pure technical media specification token (e.g. 1080P, 4K, HDR10+, 60帧),
+//     so random passcodes like "无需密码 ab12" are still stripped completely.
+func isExemptNegatedDisplaySpecToken(s string, loc []int) bool {
+	if len(loc) < 4 || loc[0] < 0 || loc[2] < 0 || loc[3] <= loc[2] || loc[3] > len(s) {
+		return false
+	}
+	kwStart, kwEnd, ok := findCNPasscodeKeywordBounds(s, loc[0], loc[2])
+	if !ok || !isStandaloneNegatedPasscode(s, kwStart) {
+		return false
+	}
+	for _, r := range s[kwEnd:loc[2]] {
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	token := s[loc[2]:loc[3]]
+	if strings.HasPrefix(s[loc[3]:], "+") && (loc[3]+1 == len(s) || !isASCIIAlphaNumByte(s[loc[3]+1])) {
+		if negatedPasscodeExemptSpecs[strings.ToLower(token+"+")] {
+			return true
+		}
+	}
+	if strings.HasPrefix(s[loc[3]:], "帧") {
+		if negatedPasscodeExemptSpecs[strings.ToLower(token)+"帧"] {
+			return true
+		}
+	}
+	return negatedPasscodeExemptSpecs[strings.ToLower(token)]
+}
+
+func isRejectedPasscodeDisplayMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
+	if isRejectedPasscodeSchemeMatch(s, loc, offset, rawStart, rawEnd, schemeSpans) {
+		return true
+	}
+	return isExemptNegatedDisplaySpecToken(s, loc)
 }
 
 func isRejectedPasscodeExtractMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
@@ -843,7 +907,7 @@ func stripDisplayPasscodesPreURL(s string) string {
 		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
 		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc[:], false)
 		schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
-		if isRejectedPasscodeSchemeMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
+		if isRejectedPasscodeDisplayMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -883,7 +947,7 @@ func stripDisplayPasscodesPreURL(s string) string {
 			continue
 		}
 		start, end := expandPasscodeMatchBounds(s, loc[:], true)
-		if isRejectedPasscodeSchemeMatch(s, loc[:], offset, start, end, schemeSpans) {
+		if isRejectedPasscodeDisplayMatch(s, loc[:], offset, start, end, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -920,7 +984,7 @@ func stripPasscodeSnippets(s string) string {
 		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
 		start, end := expandPasscodeMatchBounds(s, loc[:], true)
 		schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
-		if isRejectedPasscodeSchemeMatch(s, loc[:], offset, start, end, schemeSpans) {
+		if isRejectedPasscodeDisplayMatch(s, loc[:], offset, start, end, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -1163,8 +1227,16 @@ func trimLeadingTitleSpaceAndSep(s string) string {
 func stripLeadingTitleNumber(s string) string {
 	if loc := leadingTitleNumberPrefix.FindStringIndex(s); loc != nil && loc[0] == 0 && loc[1] > 0 {
 		end := loc[1]
-		if s[end-1] == '.' && end < len(s) && s[end] >= '0' && s[end] <= '9' {
-			return s
+		if s[end-1] == '.' {
+			if end >= len(s) {
+				return s
+			}
+			nextR, _ := utf8.DecodeRuneInString(s[end:])
+			isListDotFollower := unicode.IsSpace(nextR) || isZeroWidthRune(nextR) || nextR >= 0x80 ||
+				isLeadingDecorativeSymbolRune(nextR) || strings.ContainsRune("[({<\"'`-—–·•|/>", nextR)
+			if !isListDotFollower {
+				return s
+			}
 		}
 		if s[0] == '#' && end < len(s) && isASCIIAlphaNumByte(s[end]) {
 			return s
@@ -1174,18 +1246,34 @@ func stripLeadingTitleNumber(s string) string {
 	return s
 }
 
-func isLeadingDecorativeSymbolRune(r rune) bool {
-	if r == '\uFE0F' || r == '\uFE0E' || r == '\u200D' || r == '\u20E3' || isZeroWidthRune(r) {
+func isLeadingListNumberSymbolRune(r rune) bool {
+	return r == '\u20E3' || r == 0x1F51F ||
+		(r >= 0x2460 && r <= 0x249B) || (r >= 0x24EA && r <= 0x24FF) ||
+		(r >= 0x2776 && r <= 0x2793) || (r >= 0x3220 && r <= 0x3229) ||
+		(r >= 0x3251 && r <= 0x325F) || (r >= 0x3280 && r <= 0x3289) ||
+		(r >= 0x32B1 && r <= 0x32BF)
+}
+
+func isLeadingNonNumberDecorativeSymbolRune(r rune) bool {
+	if isLeadingListNumberSymbolRune(r) {
+		return false
+	}
+	if r == '\uFE0F' || r == '\uFE0E' || r == '\u200D' || isZeroWidthRune(r) {
 		return true
 	}
 	if unicode.Is(unicode.So, r) || unicode.Is(unicode.Sk, r) {
 		return true
 	}
-	if (r >= 0x2460 && r <= 0x24FF) || (r >= 0x2776 && r <= 0x2793) ||
-		(r >= 0x3220 && r <= 0x32FF) || (r >= 0x1F100 && r <= 0x1F2FF) {
+	if (r >= 0x249C && r <= 0x24E9) || (r >= 0x322A && r <= 0x3250) ||
+		(r >= 0x3260 && r <= 0x327F) || (r >= 0x328A && r <= 0x32B0) ||
+		(r >= 0x32C0 && r <= 0x32FF) || (r >= 0x1F100 && r <= 0x1F2FF) {
 		return true
 	}
 	return false
+}
+
+func isLeadingDecorativeSymbolRune(r rune) bool {
+	return isLeadingListNumberSymbolRune(r) || isLeadingNonNumberDecorativeSymbolRune(r)
 }
 
 func hasLeadingItemNumber(s string) bool {
@@ -1197,7 +1285,7 @@ func hasLeadingItemNumber(s string) bool {
 		prev := cur
 		cur = trimLeadingTitleSpaceAndSep(cur)
 		cur = strings.TrimLeftFunc(cur, func(r rune) bool {
-			return unicode.IsSpace(r) || isLeadingDecorativeSymbolRune(r)
+			return unicode.IsSpace(r) || isLeadingNonNumberDecorativeSymbolRune(r)
 		})
 		if loc := leadingBracketMediaPrefix.FindStringIndex(cur); loc != nil && loc[0] == 0 && loc[1] > 0 {
 			cur = cur[loc[1]:]
@@ -1232,19 +1320,28 @@ func hasLeadingTitleKey(s string) bool {
 	return false
 }
 
-// stripLeadingTitleDecorations repeatedly peels leading whitespace/separators,
-// item numbers (1., 2、, (1), （1）, 【1】, [1], #1, 1️⃣/2️⃣, ①..⑳), decorative emojis/symbols
-// (So, Sk, FE0F, ZWJ, circled/boxed alphanumerics), bracketed media-type tags
-// ([剧集], 【剧集】, [电影], 【电影】, [动漫], 【动漫】, etc.), and title field prefixes
-// (片名/剧名/名称/标题/资源名/电影名/番名/Title/Name:) until reaching a fixed point.
-func stripLeadingTitleDecorations(s string) string {
+// stripLeadingTitleDecorationsMode repeatedly peels leading whitespace/separators,
+// optional list numbers (when stripListNumbers == true; dotted "^\d+\." is stripped
+// ONLY when followed by whitespace or non-ASCII/decorative runes so dotted titles
+// like "12.Monkeys" and "24.S01" stay intact), decorative emojis/symbols, bracketed
+// media-type tags ([剧集], 【电影】, 【动漫】), and title field prefixes (片名/剧名/Title/Name:)
+// until reaching a fixed point.
+func stripLeadingTitleDecorationsMode(s string, stripListNumbers bool) string {
 	cur := normalizeHorizontalSpace(s)
 	for cur != "" {
 		prev := cur
 		cur = trimLeadingTitleSpaceAndSep(cur)
-		cur = stripLeadingTitleNumber(cur)
+		if stripListNumbers {
+			cur = stripLeadingTitleNumber(cur)
+		}
 		cur = strings.TrimLeftFunc(cur, func(r rune) bool {
-			return unicode.IsSpace(r) || isLeadingDecorativeSymbolRune(r)
+			if unicode.IsSpace(r) {
+				return true
+			}
+			if stripListNumbers {
+				return isLeadingDecorativeSymbolRune(r)
+			}
+			return isLeadingNonNumberDecorativeSymbolRune(r)
 		})
 		if loc := leadingBracketMediaPrefix.FindStringIndex(cur); loc != nil && loc[0] == 0 && loc[1] > 0 {
 			cur = cur[loc[1]:]
@@ -1258,6 +1355,10 @@ func stripLeadingTitleDecorations(s string) string {
 		}
 	}
 	return strings.TrimSpace(cur)
+}
+
+func stripLeadingTitleDecorations(s string) string {
+	return stripLeadingTitleDecorationsMode(s, true)
 }
 
 func trimNonAlphaNum(s string) string {
@@ -3492,8 +3593,11 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		}
 
 		bodyPrimaryTitles := make(map[string]bool)
+		bodyKeepNumTitles := make(map[string]bool)
+		bodyStripNumTitles := make(map[string]bool)
+		keepNumOwnerStrip := make(map[string]string)
 		baseHasPartVolBlock := make(map[string]bool)
-		recordBodyTVSegmentTitle := func(seg string) {
+		recordBodySegmentTitle := func(seg string) {
 			seg = strings.TrimSpace(seg)
 			if seg == "" || isCardBoilerplateLine(seg) || isPasscodeOnlyLine(seg) {
 				return
@@ -3506,27 +3610,50 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if !isHeading {
 				return
 			}
-			lineForTitle := stripLeadingTitleDecorations(seg)
-			pWith, pWithout := extractButtonWorkTitle(lineForTitle, "tv", false)
-			normPWith := normalizeTitleExact(pWith)
-			normPWithout := normalizeTitleExact(pWithout)
-			if normPWith != "" {
-				bodyPrimaryTitles[normPWith] = true
+			kpWith, kpWithout := extractButtonWorkTitleMode(seg, q.MediaType, false, false)
+			spWith, spWithout := extractButtonWorkTitleMode(seg, q.MediaType, false, true)
+			normKPWith, normKPWithout := normalizeTitleExact(kpWith), normalizeTitleExact(kpWithout)
+			normSPWith, normSPWithout := normalizeTitleExact(spWith), normalizeTitleExact(spWithout)
+			for _, k := range []string{normKPWith, normKPWithout} {
+				if k != "" {
+					bodyPrimaryTitles[k] = true
+					bodyKeepNumTitles[k] = true
+				}
 			}
-			if normPWithout != "" {
-				bodyPrimaryTitles[normPWithout] = true
+			for _, k := range []string{normSPWith, normSPWithout} {
+				if k != "" {
+					bodyPrimaryTitles[k] = true
+					bodyStripNumTitles[k] = true
+				}
 			}
-			bWith, bWithout := extractButtonWorkTitle(lineForTitle, "tv", true)
-			normBWith := normalizeTitleExact(bWith)
-			normBWithout := normalizeTitleExact(bWithout)
-			if normBWith != "" && normPWith != "" && normPWith != normBWith {
-				baseHasPartVolBlock[normBWith] = true
+			if normKPWithout != "" && normSPWithout != "" {
+				keepNumOwnerStrip[normKPWithout] = normSPWithout
 			}
-			if normBWithout != "" && normPWithout != "" && normPWithout != normBWithout {
-				baseHasPartVolBlock[normBWithout] = true
+			if normKPWith != "" && normSPWith != "" {
+				keepNumOwnerStrip[normKPWith] = normSPWith
+			}
+			if q.MediaType == "tv" {
+				for _, stripNums := range []bool{false, true} {
+					pWith, pWithout := kpWith, kpWithout
+					normPWith, normPWithout := normKPWith, normKPWithout
+					if stripNums {
+						pWith, pWithout = spWith, spWithout
+						normPWith, normPWithout = normSPWith, normSPWithout
+					}
+					_ = pWith
+					_ = pWithout
+					bWith, bWithout := extractButtonWorkTitleMode(seg, "tv", true, stripNums)
+					normBWith, normBWithout := normalizeTitleExact(bWith), normalizeTitleExact(bWithout)
+					if normBWith != "" && normPWith != "" && normPWith != normBWith {
+						baseHasPartVolBlock[normBWith] = true
+					}
+					if normBWithout != "" && normPWithout != "" && normPWithout != normBWithout {
+						baseHasPartVolBlock[normBWithout] = true
+					}
+				}
 			}
 		}
-		if isMultiBlockBody && q.MediaType == "tv" && strings.TrimSpace(q.Title) != "" {
+		if isMultiBlockBody && strings.TrimSpace(q.Title) != "" {
 			for _, rawLine := range lines {
 				trimmed := strings.TrimSpace(rawLine)
 				if trimmed == "" {
@@ -3536,16 +3663,16 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					prevEnd := 0
 					for _, sp := range resSpans {
 						if sp.start > prevEnd {
-							recordBodyTVSegmentTitle(trimmed[prevEnd:sp.start])
+							recordBodySegmentTitle(trimmed[prevEnd:sp.start])
 						}
 						prevEnd = sp.end
 					}
 					if prevEnd < len(trimmed) {
-						recordBodyTVSegmentTitle(trimmed[prevEnd:])
+						recordBodySegmentTitle(trimmed[prevEnd:])
 					}
 					continue
 				}
-				recordBodyTVSegmentTitle(trimmed)
+				recordBodySegmentTitle(trimmed)
 			}
 		}
 
@@ -3578,30 +3705,84 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				return false
 			}
 			if strings.TrimSpace(q.Title) != "" {
-				wantExact := normalizeTitleExact(stripLeadingTitleDecorations(q.Title))
-				if wantExact == "" {
-					wantExact = normalizeTitleExact(q.Title)
+				wantKeep := normalizeTitleExact(stripLeadingTitleDecorationsMode(q.Title, false))
+				if wantKeep == "" {
+					wantKeep = normalizeTitleExact(q.Title)
 				}
-				if wantExact == "" {
+				wantStrip := normalizeTitleExact(stripLeadingTitleDecorationsMode(q.Title, true))
+				if wantStrip == "" {
+					wantStrip = wantKeep
+				}
+				if wantKeep == "" && wantStrip == "" {
 					return false
 				}
-				withYear, withoutYear := extractButtonWorkTitle(btnText, q.MediaType, false)
-				normWith := normalizeTitleExact(withYear)
-				normWithout := normalizeTitleExact(withoutYear)
-				if (normWith != "" && normWith == wantExact) || (normWithout != "" && normWithout == wantExact) {
+
+				// Level 1 (priority): match number-preserving normalized button title first
+				// (compatible with both number-preserving and list-number-stripped block titles).
+				kpWith, kpWithout := extractButtonWorkTitleMode(btnText, q.MediaType, false, false)
+				normKPWith := normalizeTitleExact(kpWith)
+				normKPWithout := normalizeTitleExact(kpWithout)
+				if (normKPWith != "" && (normKPWith == wantKeep || (wantKeep == wantStrip && normKPWith == wantStrip))) ||
+					(normKPWithout != "" && (normKPWithout == wantKeep || (wantKeep == wantStrip && normKPWithout == wantStrip))) {
 					return true
 				}
-				if q.MediaType == "tv" {
-					matchedAnyBlockTitle := (normWith != "" && bodyPrimaryTitles[normWith]) || (normWithout != "" && bodyPrimaryTitles[normWithout])
-					if !matchedAnyBlockTitle {
-						fbWith, fbWithout := extractButtonWorkTitle(btnText, "tv", true)
-						candBaseWith := normalizeTitleExact(fbWith)
-						candBaseWithout := normalizeTitleExact(fbWithout)
-						if candBaseWith != "" && candBaseWith == wantExact && !baseHasPartVolBlock[candBaseWith] {
+
+				// Do not fall back to stripping a button's leading number if the preserved-number
+				// button title already matches another distinct block (or if two blocks distinguish
+				// works by that leading number, e.g. "12. 猴子" vs "猴子").
+				keepNumConflictsWithTarget := func(normK string) bool {
+					if normK == "" {
+						return false
+					}
+					if ownerStrip, ok := keepNumOwnerStrip[normK]; ok {
+						if ownerStrip != wantStrip {
 							return true
 						}
-						if candBaseWithout != "" && candBaseWithout == wantExact && !baseHasPartVolBlock[candBaseWithout] {
+						if normK != ownerStrip && bodyKeepNumTitles[ownerStrip] {
 							return true
+						}
+					}
+					return false
+				}
+				canFallbackStripNum := !keepNumConflictsWithTarget(normKPWithout) && !keepNumConflictsWithTarget(normKPWith) &&
+					!(wantKeep != wantStrip && bodyKeepNumTitles[wantStrip] && bodyStripNumTitles[wantStrip])
+
+				// Level 2 (fallback): match list-number-stripped normalized button title.
+				spWith, spWithout := extractButtonWorkTitleMode(btnText, q.MediaType, false, true)
+				normSPWith := normalizeTitleExact(spWith)
+				normSPWithout := normalizeTitleExact(spWithout)
+				if canFallbackStripNum && wantStrip != "" {
+					if (normSPWith != "" && normSPWith == wantStrip) || (normSPWithout != "" && normSPWithout == wantStrip) {
+						return true
+					}
+				}
+
+				// TV Part/Pt/Vol/Volume fallback (evaluated per base title at Level 1 first, then Level 2).
+				if q.MediaType == "tv" {
+					matchedKeepBlock := (normKPWith != "" && bodyPrimaryTitles[normKPWith]) || (normKPWithout != "" && bodyPrimaryTitles[normKPWithout])
+					if !matchedKeepBlock {
+						kfbWith, kfbWithout := extractButtonWorkTitleMode(btnText, "tv", true, false)
+						candKWith := normalizeTitleExact(kfbWith)
+						candKWithout := normalizeTitleExact(kfbWithout)
+						if candKWith != "" && candKWith == wantKeep && !baseHasPartVolBlock[candKWith] && !baseHasPartVolBlock[wantStrip] {
+							return true
+						}
+						if candKWithout != "" && candKWithout == wantKeep && !baseHasPartVolBlock[candKWithout] && !baseHasPartVolBlock[wantStrip] {
+							return true
+						}
+					}
+					if canFallbackStripNum && wantStrip != "" {
+						matchedStripBlock := (normSPWith != "" && bodyPrimaryTitles[normSPWith]) || (normSPWithout != "" && bodyPrimaryTitles[normSPWithout])
+						if !matchedKeepBlock && !matchedStripBlock {
+							sfbWith, sfbWithout := extractButtonWorkTitleMode(btnText, "tv", true, true)
+							candSWith := normalizeTitleExact(sfbWith)
+							candSWithout := normalizeTitleExact(sfbWithout)
+							if candSWith != "" && candSWith == wantStrip && !baseHasPartVolBlock[candSWith] {
+								return true
+							}
+							if candSWithout != "" && candSWithout == wantStrip && !baseHasPartVolBlock[candSWithout] {
+								return true
+							}
 						}
 					}
 				}
@@ -3762,10 +3943,10 @@ func magnetHash(raw string) string {
 // In primary normalization (stripTVPartVol == false), movie sequel markers ("Part 2", "Pt. 2",
 // "Vol. 2", "第2部", "第二部", Roman numerals) are strictly preserved; when mediaType == "tv"
 // and stripTVPartVol == true, TV segment markers ("Part/Pt/Vol/Volume <n>") are also stripped.
-func extractButtonWorkTitle(raw string, mediaType string, stripTVPartVol bool) (string, string) {
+func extractButtonWorkTitleMode(raw string, mediaType string, stripTVPartVol bool, stripListNumbers bool) (string, string) {
 	raw = normalizeHorizontalSpace(raw)
-	cleaned := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorations(raw)))
-	cleaned = trimDecorativeEdges(stripLeadingTitleDecorations(cleaned))
+	cleaned := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorationsMode(raw, stripListNumbers)))
+	cleaned = trimDecorativeEdges(stripLeadingTitleDecorationsMode(cleaned, stripListNumbers))
 	if cleaned == "" || isGenericAnchorText(cleaned) {
 		return "", ""
 	}
@@ -3791,10 +3972,14 @@ func extractButtonWorkTitle(raw string, mediaType string, stripTVPartVol bool) (
 		}
 		stripped = next
 	}
-	stripped = stripLeadingTitleDecorations(stripped)
+	stripped = stripLeadingTitleDecorationsMode(stripped, false)
 	withYear := trimDecorativeEdges(SanitizeDisplayText(stripped))
-	withoutYear := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorations(bracketedYearToken.ReplaceAllString(withYear, " "))))
+	withoutYear := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorationsMode(bracketedYearToken.ReplaceAllString(withYear, " "), false)))
 	return withYear, withoutYear
+}
+
+func extractButtonWorkTitle(raw string, mediaType string, stripTVPartVol bool) (string, string) {
+	return extractButtonWorkTitleMode(raw, mediaType, stripTVPartVol, true)
 }
 
 func normalizeTitleExact(s string) string {
