@@ -436,3 +436,72 @@ func TestParseED2KMergedHeadingAndMixedLineLinkSegmentation(t *testing.T) {
 		t.Fatalf("overlapping entity/plain deduplication or non-leading gap passcode failed: %+v", overlapRows)
 	}
 }
+
+func TestParseConsecutiveED2KBlockSplitAndGapPrefixPasscodeOwnership(t *testing.T) {
+	const hexA = "0123456789abcdef0123456789abcdef"
+	const hexB = "fedcba9876543210fedcba9876543210"
+	const hexC = "11111111111111111111111111111111"
+
+	// P1-①: Consecutive 3-line ED2K where line 2 introduces a new inline heading "[电影] 乙 TMDB:99999":
+	// Searching full-TV for "剧甲 TMDB:12345" MUST keep ONLY A, rejecting B AND bare C (never merging C into A).
+	threeLineED2K := Message{
+		Text: "剧甲 TMDB:12345 ed2k://|file|ShowA.S01E01.mkv|1073741824|" + hexA + "|/\n" +
+			"[电影] 乙 TMDB:99999 ed2k://|file|MovieB.mkv|1073741824|" + hexB + "|/\n" +
+			"ed2k://|file|MovieC.mkv|1073741824|" + hexC + "|/",
+	}
+	ed2kRows := Parse(threeLineED2K, resources.Query{Title: "剧甲", MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(ed2kRows) != 1 || strings.Contains(ed2kRows[0].URL, "\n") || !strings.Contains(ed2kRows[0].URL, "ShowA.S01E01.mkv") {
+		t.Fatalf("expected only single ED2K A without B or C merged, got %+v", ed2kRows)
+	}
+	ed2kRowsNoTitle := Parse(threeLineED2K, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(ed2kRowsNoTitle) != 1 || strings.Contains(ed2kRowsNoTitle[0].URL, "\n") || !strings.Contains(ed2kRowsNoTitle[0].URL, "ShowA.S01E01.mkv") {
+		t.Fatalf("expected only single ED2K A in TMDB-only full-TV search, got %+v", ed2kRowsNoTitle)
+	}
+
+	// Reverse consecutive ED2K blocks: rejected inline block followed without blank line by valid inline block + bare line.
+	reverseThreeLineED2K := Message{
+		Text: "[电影] 乙 TMDB:99999 ed2k://|file|MovieA.mkv|1073741824|" + hexA + "|/\n" +
+			"剧甲 S01 TMDB:12345 ed2k://|file|ShowB.S01E01.mkv|1073741824|" + hexB + "|/\n" +
+			"ed2k://|file|ShowB.S01E02.mkv|1073741824|" + hexC + "|/",
+	}
+	revRows := Parse(reverseThreeLineED2K, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(revRows) != 1 || !strings.Contains(revRows[0].URL, "\n") || !reflect.DeepEqual(revRows[0].Episodes, []int{1, 2}) {
+		t.Fatalf("expected valid second inline ED2K block (B+C) to split cleanly from rejected A, got %+v", revRows)
+	}
+
+	// P1-② (1): "剧甲 提取码：aa11 明链A 剧乙 提取码：bb22 明链B" -> A keeps aa11, B gets bb22 and title "剧乙".
+	case1 := Message{
+		Text: "剧甲 提取码：aa11 https://115cdn.com/s/swaaa111 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222",
+	}
+	r1 := Parse(case1, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(r1) != 2 || r1[0].Password != "aa11" || r1[0].Title != "剧甲" ||
+		r1[1].Password != "bb22" || r1[1].Title != "剧乙" {
+		t.Fatalf("case 1 prefix passcodes misassigned: %+v", r1)
+	}
+
+	// P1-② (2): "明链A 12.5GB 提取码：aa11 明链B" -> A gets aa11 (and 12.5GB), B has no password.
+	case2 := Message{
+		Text: "https://115cdn.com/s/swaaa111 12.5GB 提取码：aa11 https://115cdn.com/s/swbbb222",
+	}
+	r2 := Parse(case2, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(r2) != 2 || r2[0].Password != "aa11" || r2[0].Size != "12.5GB" || r2[1].Password != "" {
+		t.Fatalf("case 2 size+passcode gap misassigned: %+v", r2)
+	}
+	// Bracketed quality/spec annotation "[4K] (500MB)" before passcode also belongs to left link A.
+	case2Spec := Message{
+		Text: "https://115cdn.com/s/swaaa111 [4K] (500MB) 提取码：aa11 https://115cdn.com/s/swbbb222",
+	}
+	r2Spec := Parse(case2Spec, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(r2Spec) != 2 || r2Spec[0].Password != "aa11" || r2Spec[0].Quality != "4K" || r2Spec[0].Size != "500MB" || r2Spec[1].Password != "" {
+		t.Fatalf("case 2 bracketed spec+passcode gap misassigned: %+v", r2Spec)
+	}
+
+	// P1-② (3): "明链A 剧乙 提取码：bb22 明链B" -> A has NO password, B gets bb22 and title "剧乙".
+	case3 := Message{
+		Text: "https://115cdn.com/s/swaaa111 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222",
+	}
+	r3 := Parse(case3, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(r3) != 2 || r3[0].Password != "" || r3[1].Password != "bb22" || r3[1].Title != "剧乙" {
+		t.Fatalf("case 3 new title+passcode in gap wrongly given to left link: %+v", r3)
+	}
+}

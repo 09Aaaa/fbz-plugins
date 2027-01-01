@@ -64,10 +64,10 @@ var subtitleExtensions = map[string]bool{
 }
 
 var (
-	reCoreSxxExx         = regexp.MustCompile(`(?i)S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?`)
-	reCoreNxM            = regexp.MustCompile(`(?i)([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?`)
+	reCoreSxxExx         = regexp.MustCompile(`(?i)(S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:v[0-9]+)?)(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3})(?:v[0-9]+)?)?`)
+	reCoreNxM            = regexp.MustCompile(`(?i)(([0-9]{1,2})x([0-9]{1,3}))(?:\s*[-~–—]\s*([0-9]{1,3}))?`)
 	reCoreExplicitSeason = regexp.MustCompile(`(?i)S([0-9]{1,2})|Season\s*([0-9]{1,2})|第\s*([0-9]{1,2}|[零一二两三四五六七八九十]+)\s*季`)
-	reCoreEP             = regexp.MustCompile(`(?i)EP?([0-9]{1,3})(?:\s*[-~–—]\s*EP?([0-9]{1,3}))?`)
+	reCoreEP             = regexp.MustCompile(`(?i)(EP?([0-9]{1,3})(?:v[0-9]+)?)(?:\s*[-~–—]\s*EP?([0-9]{1,3})(?:v[0-9]+)?)?`)
 	reCoreCN             = regexp.MustCompile(`第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
 	reStrictSxxExx       = regexp.MustCompile(`(?i)^S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?$`)
 	reStrictNxM          = regexp.MustCompile(`(?i)^([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?$`)
@@ -380,13 +380,13 @@ func detectFilenameEpisodeKeys(name string, defaultSeason int) []string {
 				pos = start + 1
 				continue
 			}
-			sn, errS := strconv.Atoi(name[pos+loc[2] : pos+loc[3]])
-			first, errF := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
-			baseEnd := pos + loc[5]
+			baseEnd := pos + loc[3]
+			sn, errS := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
+			first, errF := strconv.Atoi(name[pos+loc[6] : pos+loc[7]])
 
-			if loc[6] >= 0 && loc[7] > loc[6] {
+			if loc[8] >= 0 && loc[9] > loc[8] {
 				if hasRightBoundary(name, fullEnd) {
-					last, errL := strconv.Atoi(name[pos+loc[6] : pos+loc[7]])
+					last, errL := strconv.Atoi(name[pos+loc[8] : pos+loc[9]])
 					if errS == nil && errF == nil && errL == nil {
 						addRange(sn, first, last, true)
 					}
@@ -454,12 +454,12 @@ func detectFilenameEpisodeKeys(name string, defaultSeason int) []string {
 					continue
 				}
 				epSeason := seasonBeforePos(markers, start, defaultSeason)
-				first, errF := strconv.Atoi(name[pos+loc[2] : pos+loc[3]])
 				baseEnd := pos + loc[3]
+				first, errF := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
 
-				if loc[4] >= 0 && loc[5] > loc[4] {
+				if loc[6] >= 0 && loc[7] > loc[6] {
 					if hasRightBoundary(name, fullEnd) {
-						last, errL := strconv.Atoi(name[pos+loc[4] : pos+loc[5]])
+						last, errL := strconv.Atoi(name[pos+loc[6] : pos+loc[7]])
 						if errF == nil && errL == nil {
 							addRange(epSeason, first, last, true)
 						}

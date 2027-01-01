@@ -43,25 +43,27 @@ type Candidate struct {
 }
 
 var (
-	shareLink       = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:\?[^\s<>"'\x60，。；【】]*)?`)
-	ed2kLink        = regexp.MustCompile(`(?i)ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}(?:\|h=[a-z2-7]{32})?\|/[^\s<>\x60，。；【】]*`)
-	magnetLink      = regexp.MustCompile(`(?i)magnet:\?[^\s<>"'\x60，。；【】]+`)
-	resourceLinks   = regexp.MustCompile(shareLink.String() + "|" + ed2kLink.String() + "|" + magnetLink.String())
-	passcode        = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|password)\s*[:：=]?\s*([a-z0-9_-]+)`)
-	passcodeStrip   = regexp.MustCompile(`(?i)[\s(（\[【,，;；|/-]*(?:提取码|访问码|密码|password)\s*[:：=]?\s*[a-z0-9_-]+[)）\]】]*`)
-	tmdbLabel       = regexp.MustCompile(`(?i)(?:tmdb(?:[ _-]*id)?[\s_:#=-]*|themoviedb\.org/(?:tv|movie)/)([0-9]+)`)
-	seasonLabel     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})(?:\b|E|[^a-z0-9])|第\s*([0-9]{1,2}|[一二两三四五六七八九十]+)\s*季`)
-	episodeTail     = regexp.MustCompile(`(?i)^E(?:P)?[0-9]|^[0-9]`)
-	episodeLabel    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S[0-9]{1,2}[ ._-]*)?E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?|第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
-	packTotalLabel  = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
-	packLabel       = regexp.MustCompile(`(?i)全集|全季|整季|完结|complete(?:\s+season)?|全\s*[0-9]+\s*集`)
-	ongoingLabel    = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集|热更`)
-	tvSeriesFeature = regexp.MustCompile(`(?i)全\s*[0-9]+\s*集|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*集|全集|全季|整季|热更|complete\s+season`)
-	qualityLabel    = regexp.MustCompile(`(?i)2160p|1080p|720p|4K|8K|remux`)
-	sizeLabel       = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:[TGM](?:i?B)?)\b`)
-	unsafeSearch    = regexp.MustCompile(`(?i)://|(?:115\.com|115cdn\.com|anxia\.com)\s*/|^[/!@]`)
-	movieLabel      = regexp.MustCompile(`(?i)[\[【]\s*(?:[^\s\]】]{0,12}电影|movie|film)\s*[\]】]`)
-	tvLabel         = regexp.MustCompile(`(?i)[\[【]\s*(?:电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|动漫|综艺|tv)\s*[\]】]`)
+	shareLink        = regexp.MustCompile(`(?i)(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:\?[^\s<>"'\x60，。；【】]*)?`)
+	ed2kLink         = regexp.MustCompile(`(?i)ed2k://\|file\|[^|\r\n]+\|[0-9]+\|[a-f0-9]{32}(?:\|h=[a-z2-7]{32})?\|/[^\s<>\x60，。；【】]*`)
+	magnetLink       = regexp.MustCompile(`(?i)magnet:\?[^\s<>"'\x60，。；【】]+`)
+	resourceLinks    = regexp.MustCompile(shareLink.String() + "|" + ed2kLink.String() + "|" + magnetLink.String())
+	passcode         = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|password)\s*[:：=]?\s*([a-z0-9_-]+)`)
+	passcodeStrip    = regexp.MustCompile(`(?i)[\s(（\[【,，;；|/-]*(?:提取码|访问码|密码|password)\s*[:：=]?\s*[a-z0-9_-]+[)）\]】]*`)
+	tmdbLabel        = regexp.MustCompile(`(?i)(?:tmdb(?:[ _-]*id)?[\s_:#=-]*|themoviedb\.org/(?:tv|movie)/)([0-9]+)`)
+	seasonLabel      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S([0-9]{1,2})(?:\b|E|[^a-z0-9])|第\s*([0-9]{1,2}|[一二两三四五六七八九十]+)\s*季`)
+	episodeTail      = regexp.MustCompile(`(?i)^E(?:P)?[0-9]|^[0-9]`)
+	episodeLabel     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S[0-9]{1,2}[ ._-]*)?E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?|第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
+	packTotalLabel   = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
+	packLabel        = regexp.MustCompile(`(?i)全集|全季|整季|完结|complete(?:\s+season)?|全\s*[0-9]+\s*集`)
+	ongoingLabel     = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集|热更`)
+	tvSeriesFeature  = regexp.MustCompile(`(?i)全\s*[0-9]+\s*集|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*集|全集|全季|整季|热更|complete\s+season`)
+	qualityLabel     = regexp.MustCompile(`(?i)2160p|1080p|720p|4K|8K|remux`)
+	sizeLabel        = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:[TGM](?:i?B)?)\b`)
+	unsafeSearch     = regexp.MustCompile(`(?i)://|(?:115\.com|115cdn\.com|anxia\.com)\s*/|^[/!@]`)
+	movieLabel       = regexp.MustCompile(`(?i)[\[【]\s*(?:[^\s\]】]{0,12}电影|movie|film)\s*[\]】]`)
+	tvLabel          = regexp.MustCompile(`(?i)[\[【]\s*(?:电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|动漫|综艺|tv)\s*[\]】]`)
+	gapMetadataToken = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)|(?:BD\s*)?(?:2160p|1080[pi]|720p|480p|[48]K)|[0-9]{2,3}fps|(?:8|10)bit|杜比视界|杜比全景声|蓝光原盘|蓝光|原盘|高码率|高码|臻彩|国粤双语|中英双语|国英双语|双语|多语|国语|粤语|英语|日语|韩语|中英字幕|简繁中字|简繁字幕|简繁|特效字幕|特效|中文字幕|中字|内封|内嵌|外挂|无字|官译|\b(?:HQ|EDR|Dolby\s*Vision|DoVi|HDR10\+|HDR10|HDR|HLG|SDR|REMUX|Blu-?Ray|UHD|BDRip|BDMV|BD|ISO|WEB-?DL|WEBRip|HDTV|DVDRip|H\.?26[45]|x26[45]|HEVC|AVC|AV1|VP9|Dolby\s*Atmos|Atmos|TrueHD|DTS-?HD(?:\s*MA)?|DTS:X|DTS|DDP(?:\s*[0-9]\.[0-9])?|E-?AC-?3|AC-?3|AAC(?:\s*[0-9]\.[0-9])?|FLAC|LPCM|PCM|[57]\.1)\b`)
+	ed2kSubItemToken = regexp.MustCompile(`(?i)\b(?:EP?[0-9]{1,3}(?:\s*[-~–—]\s*EP?[0-9]{1,3})?|CD\s*[0-9]{1,2}|Part\s*[0-9]{1,2}|Disc\s*[0-9]{1,2})\b|第\s*[0-9]{1,3}(?:\s*[-~–—]\s*[0-9]{1,3})?\s*集`)
 )
 
 // CleanDisplayTitle strips any embedded passcode snippets from a display title
@@ -166,6 +168,44 @@ func mergeED2KBlockHeading(standaloneHeading, inlinePrefix string) string {
 		return h1
 	}
 	return h1 + " " + strings.Join(extra, " ")
+}
+
+func hasAlphaNumRune(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsNumber(r)
+	}) >= 0
+}
+
+// isGapMetadataOnly reports whether text preceding a passcode in the gap between
+// link[i] and link[i+1] contains only whitespace, punctuation, file sizes, or
+// pure quality/spec annotations (meaning the passcode belongs to link[i]) rather
+// than a substantive new title heading for link[i+1].
+func isGapMetadataOnly(before string) bool {
+	trimmed := strings.TrimSpace(before)
+	if trimmed == "" {
+		return true
+	}
+	if movieLabel.MatchString(trimmed) || tvLabel.MatchString(trimmed) || tmdbLabel.MatchString(trimmed) {
+		return false
+	}
+	stripped := gapMetadataToken.ReplaceAllString(trimmed, " ")
+	return !hasAlphaNumRune(stripped)
+}
+
+// isNewED2KBlockHeading reports whether an inline prefix on an ED2K line inside
+// an active ED2K block introduces a new resource block heading (explicit title,
+// media-type tag like [电影]/[剧集], or TMDB tag) rather than bare/spec-only continuation.
+func isNewED2KBlockHeading(inlineLabel string) bool {
+	trimmed := strings.TrimSpace(inlineLabel)
+	if trimmed == "" {
+		return false
+	}
+	if movieLabel.MatchString(trimmed) || tvLabel.MatchString(trimmed) || tmdbLabel.MatchString(trimmed) {
+		return true
+	}
+	stripped := ed2kSubItemToken.ReplaceAllString(trimmed, " ")
+	stripped = gapMetadataToken.ReplaceAllString(stripped, " ")
+	return hasAlphaNumRune(stripped)
 }
 
 func is115Link(link string) bool {
@@ -644,11 +684,30 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		localPrefixes := make([]string, n)
 		linkExtras := make([]string, n)
 		linkPasses := make([]string, n)
-		prefixFallbackPass := make([]string, n)
+
+		linkOwnURLOrLabelPass := func(lk lineLink) string {
+			if !is115Link(lk.url) {
+				return ""
+			}
+			raw := lk.url
+			if !strings.Contains(raw, "://") {
+				raw = "https://" + raw
+			}
+			if _, _, urlPass := ParsePublicShareURL(raw); urlPass != "" {
+				return urlPass
+			}
+			if lk.isEntity {
+				return extractPasscode(lk.label)
+			}
+			return ""
+		}
 
 		pre0 := line[:links[0].lineStart]
-		if is115Link(links[0].url) {
-			prefixFallbackPass[0] = extractPasscode(pre0)
+		if !links[0].isMultiStart && is115Link(links[0].url) {
+			linkPasses[0] = linkOwnURLOrLabelPass(links[0])
+			if linkPasses[0] == "" {
+				linkPasses[0] = extractPasscode(pre0)
+			}
 		}
 		localPrefixes[0] = CleanDisplayTitle(pre0)
 
@@ -659,44 +718,36 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			}
 			gap := line[links[k].lineEnd:gapEnd]
 
-			if !links[k].isMultiStart && is115Link(links[k].url) {
-				if code, before, after, ok := consumeFirstPasscode(gap); ok {
-					linkPasses[k] = code
-					if k+1 < n {
+			if k+1 < n {
+				// Only assign gap's passcode to left link[k] when link[k] is a 115 link that does NOT
+				// already have a passcode AND the text before the passcode in gap is empty/metadata-only.
+				// Otherwise, leave the entire gap (e.g. "剧乙 提取码：bb22") to right link[k+1].
+				afterForRight := gap
+				if !links[k].isMultiStart && is115Link(links[k].url) && linkPasses[k] == "" {
+					if code, before, after, ok := consumeFirstPasscode(gap); ok && isGapMetadataOnly(before) {
+						linkPasses[k] = code
 						linkExtras[k] = CleanDisplayTitle(before)
-						if is115Link(links[k+1].url) {
-							prefixFallbackPass[k+1] = extractPasscode(after)
-						}
-						localPrefixes[k+1] = CleanDisplayTitle(after)
-					} else {
-						linkExtras[k] = CleanDisplayTitle(before + " " + after)
+						afterForRight = after
 					}
-				} else if k+1 < n {
-					localPrefixes[k+1] = CleanDisplayTitle(gap)
+				}
+
+				if !links[k+1].isMultiStart && is115Link(links[k+1].url) {
+					linkPasses[k+1] = linkOwnURLOrLabelPass(links[k+1])
+					if linkPasses[k+1] == "" {
+						linkPasses[k+1] = extractPasscode(afterForRight)
+					}
+				}
+				localPrefixes[k+1] = CleanDisplayTitle(afterForRight)
+			} else if !links[k].isMultiStart {
+				if is115Link(links[k].url) && linkPasses[k] == "" {
+					if code, before, after, ok := consumeFirstPasscode(gap); ok {
+						linkPasses[k] = code
+						linkExtras[k] = CleanDisplayTitle(before + " " + after)
+					} else {
+						linkExtras[k] = CleanDisplayTitle(gap)
+					}
 				} else {
 					linkExtras[k] = CleanDisplayTitle(gap)
-				}
-			} else if k+1 < n {
-				if is115Link(links[k+1].url) {
-					if code, before, after, ok := consumeFirstPasscode(gap); ok {
-						prefixFallbackPass[k+1] = code
-						localPrefixes[k+1] = CleanDisplayTitle(before + " " + after)
-					} else {
-						localPrefixes[k+1] = CleanDisplayTitle(gap)
-					}
-				} else {
-					localPrefixes[k+1] = CleanDisplayTitle(gap)
-				}
-			} else if !links[k].isMultiStart {
-				linkExtras[k] = CleanDisplayTitle(gap)
-			}
-
-			if !links[k].isMultiStart && is115Link(links[k].url) && linkPasses[k] == "" {
-				if links[k].isEntity {
-					linkPasses[k] = extractPasscode(links[k].label)
-				}
-				if linkPasses[k] == "" && prefixFallbackPass[k] != "" {
-					linkPasses[k] = prefixFallbackPass[k]
 				}
 			}
 		}
@@ -720,6 +771,14 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					// inline prefix label BEFORE filtering so all subsequent bare ED2K lines inherit both.
 					ed2kBlockActive = true
 					ed2kBlockHeading = mergeED2KBlockHeading(currentHeading, inlineLabel)
+					currentHeading = ""
+					pendingHeadingPasscode = ""
+				} else if isNewED2KBlockHeading(inlineLabel) {
+					// Already in an ED2K block, but this link carries an explicit new inline heading,
+					// media-type tag, or TMDB identifier: close the previous group and switch the
+					// active block heading BEFORE filtering so subsequent bare lines inherit the new block.
+					flushED2KGroup()
+					ed2kBlockHeading = CleanDisplayTitle(inlineLabel)
 					currentHeading = ""
 					pendingHeadingPasscode = ""
 				}
