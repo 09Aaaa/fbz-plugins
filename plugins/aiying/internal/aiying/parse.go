@@ -5,6 +5,8 @@ import (
 	"encoding/base32"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -49,12 +51,14 @@ var (
 	shareHostSlashSPattern   = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/`)
 	sharePrefixPattern       = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+/?`)
 	shareResourcePattern     = regexp.MustCompile(`(?i)^(?:https?://)?(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-]+(?:[/?#].*)?$`)
-	ed2kSpanScanPattern      = regexp.MustCompile(`^[Ee][Dd]2[Kk]://\|[Ff][Ii][Ll][Ee]\|[^|\r\n]+\|[0-9]+\|[0-9A-Fa-f]{32}\|(?:[^|/\s\r\n][^|\s\r\n]*\|)*(?:/\|[Ss][Oo][Uu][Rr][Cc][Ee][Ss],[^|\s\r\n]+\|)?/`)
+	ed2kSpanScanPattern      = regexp.MustCompile(`^[Ee][Dd]2[Kk]://\|[Ff][Ii][Ll][Ee]\|[^|\r\n]+\|[0-9]+\|[0-9A-Fa-f]{32}\|(?:[^|/\s\r\n][^|\s\r\n]*\|)*(?:/\|(?:[^|/\s\r\n][^|\s\r\n]*\|)*)?/`)
 	passcodeOpenWrapChars    = `\[\(\{【「『（《"'“”‘’\x60`
 	passcodeCloseWrapChars   = `\]\)\}】」』）》"'“”‘’\x60`
 	outOfURLPathCNPassHead   = regexp.MustCompile(`^(?:[` + passcodeOpenWrapChars + `]\s*)*(?:提取码|访问码|密码)(?:\s*[:：=]|\s+|[` + passcodeOpenWrapChars + `])`)
 	outOfURLCommaPassHead    = regexp.MustCompile(`(?i)^,\s*(?:[` + passcodeOpenWrapChars + `]\s*)*(?:pwd|password|receive_code|提取码|访问码|密码)(?:\s*[:：=]|\s+|[` + passcodeOpenWrapChars + `])`)
 	outOfURLCommaNextURLHead = regexp.MustCompile(`(?i)^,\s*(?:https?://|ed2k://|magnet:\?|tg://|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-])`)
+	inQueryCNPassHead        = regexp.MustCompile(`^(?:[` + passcodeOpenWrapChars + `]\s*)*(?:提取码|访问码|密码)(?:\s*[:：]|\s+|[` + passcodeOpenWrapChars + `]|=(?:\s|[` + passcodeOpenWrapChars + `]))`)
+	inQueryCommaPassHead     = regexp.MustCompile(`(?i)^,\s*(?:[` + passcodeOpenWrapChars + `]\s*)*(?:pwd|password|receive_code|提取码|访问码|密码)(?:\s*[:：]|\s+|[` + passcodeOpenWrapChars + `]|\s*=(?:\s|[` + passcodeOpenWrapChars + `]))`)
 	passcode                 = regexp.MustCompile(`(?i)(?:(?:提取码|访问码|密码)\s*[:：=]?\s*(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:password|pwd|receive_code)\s*[:：=]\s*(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:^|[^a-z0-9])(?:password|pwd|receive_code)(?:\s+(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:[` + passcodeOpenWrapChars + `]\s*)+))([a-z0-9_-]+)`)
 	passcodeEmptyStrip       = regexp.MustCompile(`(?i)[\s,，;；|/?&=-]*(?:提取码|访问码|密码|(?:^|[^a-z0-9])(?:password|pwd|receive_code))\s*(?:[:：=](?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+)?|(?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+))`)
 	bracketedYearToken       = regexp.MustCompile(`\(\s*(?:19|20)[0-9]{2}\s*\)|（\s*(?:19|20)[0-9]{2}\s*）|\[\s*(?:19|20)[0-9]{2}\s*\]|【\s*(?:19|20)[0-9]{2}\s*】`)
@@ -88,6 +92,9 @@ var (
 	ed2kSubItemCN           = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*[集话期]|全\s*[0-9]+\s*[集话期]|全集|全季|整季|完结|连载`)
 	ed2kSubItemASCII        = regexp.MustCompile(`(?i)S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3}v[0-9]+|[0-9]{1,2}x[0-9]{1,3}|Season\s*[0-9]{1,2}|S[0-9]{1,2}|Episode\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?|EP[0-9]{1,3}v[0-9]+|E[0-9]{1,3}v[0-9]+|EP[0-9]{1,3}|E[0-9]{1,3}|(?:Volume|Vol|Part|Disc|Disk|CD)\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?`)
 	buttonTVScopeASCII      = regexp.MustCompile(`(?i)S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3}v[0-9]+|[0-9]{1,2}x[0-9]{1,3}|Season\s*[0-9]{1,2}|S[0-9]{1,2}|Episode\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?|EP[0-9]{1,3}v[0-9]+|E[0-9]{1,3}v[0-9]+|EP[0-9]{1,3}|E[0-9]{1,3}`)
+	buttonDiscScopeCN       = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*(?:[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*)?[碟盘]|全\s*[0-9]+\s*[碟盘]`)
+	buttonDiscScopeASCII    = regexp.MustCompile(`(?i)(?:Disc|Disk|CD)\s*[._#-]?\s*(?:[0-9]{1,3}(?:v[0-9]+)?|[IVX]{1,4})`)
+	buttonTVPartVolASCII    = regexp.MustCompile(`(?i)(?:Volume|Vol\.?|Part|Pt\.?)\s*[._#-]?\s*(?:[0-9]{1,3}(?:v[0-9]+)?|One|Two|Three|Four|[IVX]{1,4})`)
 	ed2kIndexTokenASCII     = regexp.MustCompile(`(?i)[0-9]{1,3}v[0-9]+|[0-9]{1,3}`)
 	emptyBracketsStrip      = regexp.MustCompile(`\(\s*\)|（\s*）|\[\s*\]|【\s*】|\{\s*\}|「\s*」|『\s*』|《\s*》|"\s*"|'\s*'|“\s*”|‘\s*’`)
 	openBracketSpaceStrip   = regexp.MustCompile(`([(\[{（【「『《])\s+`)
@@ -122,6 +129,9 @@ func init() {
 	ed2kSubItemCN.Longest()
 	ed2kSubItemASCII.Longest()
 	buttonTVScopeASCII.Longest()
+	buttonDiscScopeCN.Longest()
+	buttonDiscScopeASCII.Longest()
+	buttonTVPartVolASCII.Longest()
 	ed2kIndexTokenASCII.Longest()
 	negTechTokenStartRe.Longest()
 }
@@ -352,20 +362,48 @@ func isAdjacentURLBoundaryAt(s string, start int, i int) bool {
 	return false
 }
 
+func prevNonOpenWrapRune(s string, start int, i int) rune {
+	pos := i
+	for pos > start {
+		r, sz := utf8.DecodeLastRuneInString(s[start:pos])
+		if strings.ContainsRune("[(【「『（《\"'“‘`{", r) {
+			pos -= sz
+			continue
+		}
+		return r
+	}
+	return 0
+}
+
 // isOutOfURLPasscodeOrCommaBoundaryAt distinguishes host/path (!inQuery) from query string (inQuery):
 //   - When !inQuery: breaks before Chinese passcode labels (提取码/访问码/密码 followed by :, ：, =,
 //     whitespace, or opening brackets) AND before ASCII ',' followed immediately by an out-of-URL
 //     passcode pattern (pwd/password/receive_code/提取码/访问码/密码) or a new URL protocol header.
-//   - When inQuery (after '?'): NEVER breaks on query parameters (提取码=, pwd=, password=, receive_code=, etc.).
+//   - When inQuery (after '?'): breaks before out-of-URL Chinese passcode labels whose preceding
+//     non-wrapper rune is NOT '?', '&', or '=' and whose follower is NOT '=' + adjacent URL-safe char
+//     (e.g. "?ref=1提取码 ab12"), and before ',' + passcode followed by whitespace/bracket or '=' +
+//     whitespace/open-bracket, while keeping in-query parameters like "?note=提取码=ab12" and "?note=pwd=ab12" intact.
 func isOutOfURLPasscodeOrCommaBoundaryAt(s string, start int, i int, inQuery bool) bool {
-	if inQuery || i <= start || i >= len(s) {
+	if i <= start || i >= len(s) {
 		return false
 	}
 	tail := s[i:]
-	if outOfURLPathCNPassHead.MatchString(tail) {
-		return true
+	if !inQuery {
+		if outOfURLPathCNPassHead.MatchString(tail) {
+			return true
+		}
+		if tail[0] == ',' && (outOfURLCommaPassHead.MatchString(tail) || outOfURLCommaNextURLHead.MatchString(tail)) {
+			return true
+		}
+		return false
 	}
-	if tail[0] == ',' && (outOfURLCommaPassHead.MatchString(tail) || outOfURLCommaNextURLHead.MatchString(tail)) {
+	if inQueryCNPassHead.MatchString(tail) {
+		prev := prevNonOpenWrapRune(s, start, i)
+		if prev != '?' && prev != '&' && prev != '=' {
+			return true
+		}
+	}
+	if tail[0] == ',' && inQueryCommaPassHead.MatchString(tail) {
 		return true
 	}
 	return false
@@ -515,13 +553,22 @@ func findURLSpans(s string, resourceOnly bool) []urlSpan {
 			if eloc := ed2kSpanScanPattern.FindStringIndex(s[start:]); eloc != nil && eloc[0] == 0 {
 				end := start + eloc[1]
 				candidateED2K := s[start:end]
+				hasUnclosedTrailingPipe := end < len(s) && s[end] == '|'
 				if !resourceOnly {
-					spans = append(spans, urlSpan{start: start, end: end, url: candidateED2K})
-				} else if _, _, _, _, ok := parseED2KLink(candidateED2K); ok {
-					spans = append(spans, urlSpan{start: start, end: end, url: candidateED2K})
+					if !hasUnclosedTrailingPipe {
+						spans = append(spans, urlSpan{start: start, end: end, url: candidateED2K})
+						pos = end
+						continue
+					}
+				} else {
+					if !hasUnclosedTrailingPipe {
+						if _, _, _, _, ok := parseED2KLink(candidateED2K); ok {
+							spans = append(spans, urlSpan{start: start, end: end, url: candidateED2K})
+						}
+					}
+					pos = end
+					continue
 				}
-				pos = end
-				continue
 			}
 			if resourceOnly {
 				pos = start + len(matchPrefix)
@@ -681,6 +728,72 @@ func expandPasscodeMatchBounds(s string, loc []int, eatLeadingSeparators bool) (
 	return start, end
 }
 
+// stripDisplayPasscodesPreURL runs ONLY during display/cache sanitization (never prior
+// to URL/passcode extraction). It strips passcode snippets before stripAllURLs so
+// unencoded spaces/brackets inside URL query strings (such as "?note=pwd=[ ab12 ]" or
+// "?note=提取码=[ ab12 ]") never leave trailing code tokens or broken URL fragments behind.
+func stripDisplayPasscodesPreURL(s string) string {
+	s = normalizeHorizontalSpace(s)
+	if s == "" {
+		return ""
+	}
+	for {
+		loc := passcode.FindStringSubmatchIndex(s)
+		if loc == nil {
+			break
+		}
+		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc, false)
+		codeStart := loc[2]
+		if codeStart > len(s) {
+			codeStart = rawEnd
+		}
+		checkStart := rawStart
+		for checkStart < codeStart && s[checkStart] == ' ' {
+			checkStart++
+		}
+		tokStart := checkStart
+		for tokStart > 0 {
+			r, sz := utf8.DecodeLastRuneInString(s[:tokStart])
+			if unicode.IsSpace(r) {
+				break
+			}
+			tokStart -= sz
+		}
+		if tokStart < checkStart && urlStartPattern.MatchString(s[tokStart:checkStart]) {
+			start, end := checkStart, rawEnd
+			atTokenEnd := end >= len(s)
+			if !atTokenEnd {
+				nextR, _ := utf8.DecodeRuneInString(s[end:])
+				atTokenEnd = unicode.IsSpace(nextR)
+			}
+			if atTokenEnd {
+				for start > tokStart && (s[start-1] == '=' || s[start-1] == '&' || s[start-1] == ',') {
+					start--
+				}
+				if start > tokStart && s[start-1] == '?' && !strings.EqualFold(s[tokStart:start], "magnet:?") {
+					start--
+				}
+			}
+			s = s[:start] + s[end:]
+			continue
+		}
+		start, end := expandPasscodeMatchBounds(s, loc, true)
+		if start > 0 && end < len(s) && s[start-1] == '.' && s[end] == '.' {
+			s = s[:start-1] + s[end:]
+		} else {
+			s = s[:start] + " " + s[end:]
+		}
+	}
+	return s
+}
+
+func stripURLsAndPasscodesForDisplay(text string) string {
+	text = normalizeHorizontalSpace(text)
+	cleaned := stripDisplayPasscodesPreURL(text)
+	cleaned = stripAllURLs(cleaned)
+	return stripPasscodeSnippets(cleaned)
+}
+
 func stripPasscodeSnippets(s string) string {
 	s = normalizeHorizontalSpace(s)
 	if s == "" {
@@ -740,9 +853,7 @@ func trimUnmatchedEdgeBrackets(s string) string {
 // passcodes like pwd=[ ab12 ] or pwd=[　ab12　]) from display fields before populating
 // Title, Remark, RawText, or persisting search_cache.items_json.
 func SanitizeDisplayText(text string) string {
-	text = normalizeHorizontalSpace(text)
-	cleaned := stripAllURLs(text)
-	cleaned = stripPasscodeSnippets(cleaned)
+	cleaned := stripURLsAndPasscodesForDisplay(text)
 	for {
 		next := emptyBracketsStrip.ReplaceAllString(cleaned, " ")
 		if next == cleaned {
@@ -1063,7 +1174,9 @@ func stripSharedSpecTokens(stripped string, includeSubItems bool, includeButtonN
 	stripped = gapPrefixedSize.ReplaceAllString(stripped, " ")
 	if includeSubItems {
 		stripped = ed2kSubItemCN.ReplaceAllString(stripped, " ")
+		stripped = buttonDiscScopeCN.ReplaceAllString(stripped, " ")
 		stripped = stripMixedBounded(stripped, ed2kSubItemASCII)
+		stripped = stripMixedBounded(stripped, buttonDiscScopeASCII)
 	}
 	stripped = gapMetadataCN.ReplaceAllString(stripped, " ")
 	stripped = specEditionSuffixCN.ReplaceAllString(stripped, " ")
@@ -1131,7 +1244,7 @@ func isCardContinuationLine(line string) bool {
 		return true
 	}
 	if hasAnyURL(rawDecorTrimmed) || hasResourceLink(rawDecorTrimmed) {
-		withoutURL := strings.TrimSpace(stripPasscodeSnippets(stripAllURLs(rawDecorTrimmed)))
+		withoutURL := strings.TrimSpace(stripURLsAndPasscodesForDisplay(rawDecorTrimmed))
 		if withoutURL == "" || keyOnlyLinePattern.MatchString(withoutURL) {
 			return true
 		}
@@ -1173,7 +1286,7 @@ func summarizeCardLines(cardLines []string) (displayTitle, rawContext, validatio
 			continue
 		}
 		if (hasAnyURL(rawDecor) || hasResourceLink(rawDecor)) &&
-			keyOnlyLinePattern.MatchString(strings.TrimSpace(stripPasscodeSnippets(stripAllURLs(rawDecor)))) {
+			keyOnlyLinePattern.MatchString(strings.TrimSpace(stripURLsAndPasscodesForDisplay(rawDecor))) {
 			continue
 		}
 		cleaned := trimDecorativeEdges(SanitizeDisplayText(rawLine))
@@ -1700,12 +1813,120 @@ func isValidED2KPartHashList(val string) bool {
 	return true
 }
 
-func isValidED2KSourceValue(val string) bool {
-	if val == "" {
+func isValidED2KPort(port string) bool {
+	if len(port) == 0 || len(port) > 5 || port[0] == '0' {
 		return false
 	}
-	for _, r := range val {
-		if unicode.IsSpace(r) || unicode.Is(unicode.C, r) || isZeroWidthRune(r) {
+	n := 0
+	for i := 0; i < len(port); i++ {
+		b := port[i]
+		if b < '0' || b > '9' {
+			return false
+		}
+		n = n*10 + int(b-'0')
+	}
+	return n >= 1 && n <= 65535
+}
+
+func isValidED2KHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 || strings.Contains(host, ":") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if !isASCIIAlphaNumByte(label[0]) || !isASCIIAlphaNumByte(label[len(label)-1]) {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			if !isASCIIAlphaNumByte(b) && b != '-' {
+				return false
+			}
+		}
+	}
+	last := labels[len(labels)-1]
+	for i := 0; i < len(last); i++ {
+		b := last[i]
+		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidED2KHostOrIP(host string) bool {
+	if host == "" || strings.Contains(host, "%") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsValid() && addr.Zone() == ""
+	}
+	return isValidED2KHostname(host)
+}
+
+func isValidED2KWebSeedURL(raw string) bool {
+	if raw == "" || (!hasASCIIPrefixFold(raw, "http://") && !hasASCIIPrefixFold(raw, "https://")) {
+		return false
+	}
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.Is(unicode.C, r) || isZeroWidthRune(r) || strings.ContainsRune("|<>\"`\\", r) {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Opaque != "" || u.Host == "" {
+		return false
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		if strings.HasSuffix(u.Host, "]") {
+			inner := u.Host[1 : len(u.Host)-1]
+			addr, ipErr := netip.ParseAddr(inner)
+			if ipErr != nil || !addr.IsValid() || !addr.Is6() || addr.Zone() != "" {
+				return false
+			}
+		} else {
+			h, p, splitErr := net.SplitHostPort(u.Host)
+			if splitErr != nil || !isValidED2KPort(p) {
+				return false
+			}
+			addr, ipErr := netip.ParseAddr(h)
+			if ipErr != nil || !addr.IsValid() || !addr.Is6() || addr.Zone() != "" {
+				return false
+			}
+		}
+	} else if strings.Contains(u.Host, ":") {
+		h, p, splitErr := net.SplitHostPort(u.Host)
+		if splitErr != nil || !isValidED2KHostOrIP(h) || !isValidED2KPort(p) {
+			return false
+		}
+	} else if !isValidED2KHostOrIP(u.Host) {
+		return false
+	}
+	return strings.HasPrefix(u.Path, "/") && strings.Trim(u.Path, "/") != ""
+}
+
+func isValidED2KSourcesList(list string) bool {
+	if list == "" {
+		return false
+	}
+	for _, r := range list {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.Is(unicode.C, r) || isZeroWidthRune(r) {
+			return false
+		}
+	}
+	items := strings.Split(list, ",")
+	if len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if item == "" {
+			return false
+		}
+		h, p, err := net.SplitHostPort(item)
+		if err != nil || !isValidED2KHostOrIP(h) || !isValidED2KPort(p) {
 			return false
 		}
 	}
@@ -1767,21 +1988,21 @@ func parseED2KLink(link string) (name string, size uint64, normalizedURL string,
 			}
 		case hasASCIIPrefixFold(ext, "s="):
 			val := ext[2:]
-			if !isValidED2KSourceValue(val) {
+			if !isValidED2KWebSeedURL(val) {
 				return "", 0, "", "", false
 			}
 			extBuilder.WriteString("|s=")
 			extBuilder.WriteString(val)
 		case hasASCIIPrefixFold(ext, "sources,"):
 			val := ext[len("sources,"):]
-			if !isValidED2KSourceValue(val) {
+			if !isValidED2KSourcesList(val) {
 				return "", 0, "", "", false
 			}
 			extBuilder.WriteString("|sources,")
 			extBuilder.WriteString(val)
 		case ext == "/" && idx+1 == len(extraFields)-1 && hasASCIIPrefixFold(extraFields[idx+1], "sources,"):
 			val := extraFields[idx+1][len("sources,"):]
-			if !isValidED2KSourceValue(val) {
+			if !isValidED2KSourcesList(val) {
 				return "", 0, "", "", false
 			}
 			extBuilder.WriteString("|/|sources,")
@@ -2999,6 +3220,40 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			singleCardPasscode = bodyPasscodes[0]
 		}
 
+		bodyPrimaryTitles := make(map[string]bool)
+		bodyDistinguishesByPartVol := false
+		if isMultiBlockBody && q.MediaType == "tv" && strings.TrimSpace(q.Title) != "" {
+			for _, rawLine := range lines {
+				trimmed := strings.TrimSpace(rawLine)
+				if trimmed == "" || isCardBoilerplateLine(trimmed) || isPasscodeOnlyLine(trimmed) {
+					continue
+				}
+				cleaned := trimDecorativeEdges(SanitizeDisplayText(trimmed))
+				if cleaned == "" {
+					continue
+				}
+				isHeading := (!isCardContinuationLine(trimmed) && !isCardSpecOrSubItem(trimmed)) || cardTitleKeyPrefix.MatchString(cleaned)
+				if !isHeading {
+					continue
+				}
+				lineForTitle := numberedItemPrefix.ReplaceAllString(trimmed, "")
+				lineForTitle = cardTitleKeyPrefix.ReplaceAllString(lineForTitle, "")
+				pWith, pWithout := extractButtonWorkTitle(lineForTitle, "tv", false)
+				normWith := normalizeTitleExact(pWith)
+				normWithout := normalizeTitleExact(pWithout)
+				if normWith != "" {
+					bodyPrimaryTitles[normWith] = true
+				}
+				if normWithout != "" {
+					bodyPrimaryTitles[normWithout] = true
+				}
+				_, sWithout := extractButtonWorkTitle(lineForTitle, "tv", true)
+				if normWithout != "" && normWithout != normalizeTitleExact(sWithout) {
+					bodyDistinguishesByPartVol = true
+				}
+			}
+		}
+
 		buttonHasPositiveMultiWorkAttribution := func(btnText string, btnLacksWorkTitle bool) bool {
 			if q.MediaType == "movie" && hasTVMarker(btnText) {
 				return false
@@ -3032,12 +3287,21 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				if wantExact == "" {
 					return false
 				}
-				withYear, withoutYear := extractButtonWorkTitle(btnText)
-				if withYear != "" && normalizeTitleExact(withYear) == wantExact {
+				withYear, withoutYear := extractButtonWorkTitle(btnText, q.MediaType, false)
+				normWith := normalizeTitleExact(withYear)
+				normWithout := normalizeTitleExact(withoutYear)
+				if (normWith != "" && normWith == wantExact) || (normWithout != "" && normWithout == wantExact) {
 					return true
 				}
-				if withoutYear != "" && normalizeTitleExact(withoutYear) == wantExact {
-					return true
+				if q.MediaType == "tv" && !bodyDistinguishesByPartVol {
+					matchedAnyBlockTitle := (normWith != "" && bodyPrimaryTitles[normWith]) || (normWithout != "" && bodyPrimaryTitles[normWithout])
+					if !matchedAnyBlockTitle {
+						fbWith, fbWithout := extractButtonWorkTitle(btnText, "tv", true)
+						if (fbWith != "" && normalizeTitleExact(fbWith) == wantExact) ||
+							(fbWithout != "" && normalizeTitleExact(fbWithout) == wantExact) {
+							return true
+						}
+					}
 				}
 				return false
 			}
@@ -3191,10 +3455,12 @@ func magnetHash(raw string) string {
 }
 
 // extractButtonWorkTitle strips pure technical specifications (resolution, HDR, frame-rate,
-// bit-depth, codec, audio, subtitle, size, edition suffix, button noise, TV season/episode scope,
-// emoji, punctuation) while strictly preserving movie sequel markers such as "Part 2", "Pt. 2",
-// "Vol. 2", "第2部", "第二部", and Roman numerals ("II", "III", "IV").
-func extractButtonWorkTitle(raw string) (string, string) {
+// bit-depth, codec, audio, subtitle, size, edition suffix, button noise, physical disc markers
+// Disc/Disk/CD/第<n>碟/第<n>盘, TV season/episode scope, emoji, punctuation).
+// In primary normalization (stripTVPartVol == false), movie sequel markers ("Part 2", "Pt. 2",
+// "Vol. 2", "第2部", "第二部", Roman numerals) are strictly preserved; when mediaType == "tv"
+// and stripTVPartVol == true, TV segment markers ("Part/Pt/Vol/Volume <n>") are also stripped.
+func extractButtonWorkTitle(raw string, mediaType string, stripTVPartVol bool) (string, string) {
 	raw = normalizeHorizontalSpace(raw)
 	cleaned := trimDecorativeEdges(SanitizeDisplayText(raw))
 	if cleaned == "" || isGenericAnchorText(cleaned) {
@@ -3208,7 +3474,12 @@ func extractButtonWorkTitle(raw string) (string, string) {
 	stripped = tmdbLabel.ReplaceAllString(stripped, " ")
 	stripped = stripSharedSpecTokens(stripped, false, false)
 	stripped = ed2kSubItemCN.ReplaceAllString(stripped, " ")
+	stripped = buttonDiscScopeCN.ReplaceAllString(stripped, " ")
 	stripped = stripMixedBounded(stripped, buttonTVScopeASCII)
+	stripped = stripMixedBounded(stripped, buttonDiscScopeASCII)
+	if mediaType == "tv" && stripTVPartVol {
+		stripped = stripMixedBounded(stripped, buttonTVPartVolASCII)
+	}
 	stripped = genericButtonNoise.ReplaceAllString(stripped, " ")
 	for {
 		next := orphanEditionTokenCN.ReplaceAllString(stripped, " ")

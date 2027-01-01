@@ -1808,3 +1808,155 @@ func TestRound6InQueryPasscodeGateMoviePartSequelButtonsStrictASCIIBase32AndED2K
 		t.Fatalf("ED2K with h= + p= + s= failed to parse or lost extensions: %+v", hpRows)
 	}
 }
+
+func TestRound7PostQueryOutOfURLPasscodeDiscAndTVPartButtonsAndStrictED2KSources(t *testing.T) {
+	// 1. P1: Out-of-URL passcode glued right after a '?' query value ("?ref=1提取码 ab12",
+	//    "?ref=1密码【　ab12　】", "?ref=1,pwd=[ ab12 ]") breaks URL scanning before the passcode
+	//    keyword and removes "ab12" completely from Title and RawText!
+	for _, cardText := range []string{
+		"片名：影片 https://example.test/x?ref=1提取码 ab12",
+		"片名：影片 https://example.test/x?ref=1密码【　ab12　】",
+		"片名：影片 https://example.test/x?ref=1,pwd=[ ab12 ]",
+	} {
+		m := Message{
+			Text:    cardText,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r7_postquery_out"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Title != "影片" || rows[0].Password != "ab12" {
+			t.Fatalf("card %q unexpected parse result: %+v", cardText, rows)
+		}
+		for _, secret := range []string{"ab12", "提取码", "密码", "pwd", "example.test", "https://", "ref=1"} {
+			if strings.Contains(rows[0].Title, secret) || strings.Contains(rows[0].RawText, secret) {
+				t.Fatalf("card %q leaked %q into Title=%q RawText=%q", cardText, secret, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+
+	// 2. P1 anti-regression: In-query values ("?note=提取码=ab12", "?note=pwd=ab12",
+	//    "?note=pwd=[ ab12 ]", "?note=提取码=[ ab12 ]") with a single 115 button MUST have
+	//    Password == "" (never bound to the 115 button) AND zero "ab12" in Title / RawText!
+	for _, inQueryCard := range []string{
+		"片名：影片 https://example.test/x?note=提取码=ab12",
+		"片名：影片 https://example.test/x?note=pwd=ab12",
+		"片名：影片 https://example.test/x?note=pwd=[ ab12 ]",
+		"片名：影片 https://example.test/x?note=提取码=[ ab12 ]",
+		"片名：影片 https://example.test/x?note=pwd=[ ab12 ]&tag=v1",
+	} {
+		m := Message{
+			Text:    inQueryCard,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r7_inquery_safe"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Title != "影片" || rows[0].Password != "" {
+			t.Fatalf("in-query card %q bound passcode or mangled title: %+v", inQueryCard, rows)
+		}
+		for _, secret := range []string{"ab12", "提取码", "pwd", "example.test", "https://", "tag=v1"} {
+			if strings.Contains(rows[0].Title, secret) || strings.Contains(rows[0].RawText, secret) {
+				t.Fatalf("in-query card %q leaked %q into Title=%q RawText=%q", inQueryCard, secret, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+
+	// 3. P2 (button media-type disc & TV Part/Vol disambiguation):
+	//    (a) Multi-TV body + "目标剧 S01E02 Disc 2 4K" (and "第2碟" / TV fallback "Part 2") matches "目标剧"!
+	multiTVBody := "1. 📺 目标剧 S01 TMDB:12345\n2. 📺 其他剧 S01 TMDB:99999\n"
+	tvDiscMsg := Message{
+		Text: multiTVBody,
+		Buttons: []Button{
+			{Text: "目标剧 S01E02 Disc 2 4K", URL: "https://115cdn.com/s/tv_disc2_hit"},
+			{Text: "目标剧 S01 第2碟 1080P", URL: "https://115cdn.com/s/tv_cndisc2_hit"},
+			{Text: "目标剧 S01 Part 2 4K", URL: "https://115cdn.com/s/tv_part2_fallback_hit"},
+			{Text: "其他剧 S01 Disc 1 4K", URL: "https://115cdn.com/s/tv_other_drop"},
+		},
+	}
+	gotTVDisc := Parse(tvDiscMsg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(gotTVDisc) != 3 ||
+		gotTVDisc[0].URL != "https://115cdn.com/s/tv_disc2_hit" ||
+		gotTVDisc[1].URL != "https://115cdn.com/s/tv_cndisc2_hit" ||
+		gotTVDisc[2].URL != "https://115cdn.com/s/tv_part2_fallback_hit" {
+		t.Fatalf("multi-TV disc/part buttons failed to match '目标剧': %+v", gotTVDisc)
+	}
+
+	//    (b) When multi-TV block titles themselves distinguish works by Part/Vol ("某剧 TMDB:111" vs "某剧 Part 2 TMDB:222"),
+	//        "某剧 Part 2 4K" MUST NOT fall back to match "某剧"!
+	splitCourTV := Message{
+		Text: "1. 📺 某剧 TMDB:111\n2. 📺 某剧 Part 2 TMDB:222\n",
+		Buttons: []Button{
+			{Text: "某剧 Part 2 4K", URL: "https://115cdn.com/s/tv_cour_part2"},
+		},
+	}
+	if leakCour := Parse(splitCourTV, resources.Query{Title: "某剧", MediaType: "tv", TMDBID: 111}, true, true); len(leakCour) != 0 {
+		t.Fatalf("split-cour TV button '某剧 Part 2 4K' wrongly matched '某剧': %+v", leakCour)
+	}
+	if hitCour := Parse(splitCourTV, resources.Query{Title: "某剧 Part 2", MediaType: "tv", TMDBID: 222}, true, true); len(hitCour) != 1 {
+		t.Fatalf("split-cour TV button '某剧 Part 2 4K' failed to match '某剧 Part 2': %+v", hitCour)
+	}
+
+	//    (c) Movie anti-regression: "Dune Part 2 4K" rejects "Dune" and hits "Dune Part 2"!
+	duneMulti := Message{
+		Text:    "1. 🎬 Dune (2021) TMDB:111\n2. 🎬 Dune Part 2 (2024) TMDB:222\n",
+		Buttons: []Button{{Text: "Dune Part 2 4K", URL: "https://115cdn.com/s/r7_dune_p2"}},
+	}
+	if leakDune := Parse(duneMulti, resources.Query{Title: "Dune", MediaType: "movie", TMDBID: 111}, true, true); len(leakDune) != 0 {
+		t.Fatalf("movie button 'Dune Part 2 4K' wrongly matched 'Dune': %+v", leakDune)
+	}
+	if hitDune2 := Parse(duneMulti, resources.Query{Title: "Dune Part 2", MediaType: "movie", TMDBID: 222}, true, true); len(hitDune2) != 1 {
+		t.Fatalf("movie button 'Dune Part 2 4K' failed to match 'Dune Part 2': %+v", hitDune2)
+	}
+
+	// 4. P2 (strict ED2K s= HTTP(S) webseed & sources, host:port validation without prefix truncation):
+	const md4Hex = "0123456789abcdef0123456789abcdef"
+	const p1 = "11111111111111111111111111111111"
+	const p2 = "abcdef0123456789abcdef0123456789"
+	const validH = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+	for _, badExt := range []string{
+		"|sources,,|/",
+		"|sources,|/",
+		"|sources,192.0.2.1:4662,|/",
+		"|sources,:4662|/",
+		"|sources,192.0.2.1:0|/",
+		"|sources,192.0.2.1:70000|/",
+		"|sources,notahost|/",
+		"|/|sources,,|/",
+		"|/|sources,|/",
+		"|/|sources,192.0.2.1:4662,|/",
+		"|/|sources,:4662|/",
+		"|/|sources,192.0.2.1:0|/",
+		"|/|sources,192.0.2.1:70000|/",
+		"|/|sources,notahost|/",
+		"|s=?|/",
+		"|s=http://|/",
+		"|s=https:///a|/",
+		"|s=ftp://example.test/F.mkv|/",
+		"|s=https://example.test:0/F.mkv|/",
+		"|s=https://example.test:70000/F.mkv|/",
+		"|s=https://example..test/F.mkv|/",
+	} {
+		badLink := "ed2k://|file|F.mkv|1024|" + md4Hex + badExt
+		if got := Parse(Message{Text: badLink}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true); len(got) != 0 {
+			t.Fatalf("invalid ED2K link %q was not rejected (or truncated to prefix): %+v", badLink, got)
+		}
+	}
+
+	validWebSeedAndSources := "ed2k://|file|F.mkv|1048576|" + md4Hex +
+		"|p=" + p1 + ":" + p2 +
+		"|h=" + validH +
+		"|s=https://example.test/F.mkv" +
+		"|sources,192.0.2.1:4662,node.example.test:4662|/"
+	gotValid := Parse(Message{Text: validWebSeedAndSources}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(gotValid) != 1 ||
+		!strings.Contains(gotValid[0].URL, "|p="+strings.ToUpper(p1)+":"+strings.ToUpper(p2)) ||
+		!strings.Contains(gotValid[0].URL, "|h="+validH) ||
+		!strings.Contains(gotValid[0].URL, "|s=https://example.test/F.mkv") ||
+		!strings.Contains(gotValid[0].URL, "|sources,192.0.2.1:4662,node.example.test:4662|/") {
+		t.Fatalf("valid ED2K link with p=, h=, s=, and sources, failed to parse intact: %+v", gotValid)
+	}
+
+	validSlashSources := "ed2k://|file|F.mkv|1048576|" + md4Hex + "|h=" + validH + "|/|sources,192.0.2.1:4662,node.example.test:4662|/"
+	gotSlashSources := Parse(Message{Text: validSlashSources}, resources.Query{MediaType: "movie", TMDBID: 222}, true, true)
+	if len(gotSlashSources) != 1 || !strings.HasSuffix(gotSlashSources[0].URL, "|/|sources,192.0.2.1:4662,node.example.test:4662|/") {
+		t.Fatalf("valid ED2K link with |/|sources,...|/ failed to parse intact: %+v", gotSlashSources)
+	}
+}

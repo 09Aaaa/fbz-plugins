@@ -2072,4 +2072,89 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 	if unlockInQ["ok"] != true || unlockInQ["data"].(map[string]any)["accessCode"] != "" {
 		t.Fatalf("in-query ?note=提取码=ab12 wrongly bound to 115 button: %+v", unlockInQ)
 	}
+
+	// 7. Round-7 P1 E2E through Engine + Service + search_cache + unlock:
+	//    (a) "片名：影片 https://example.test/x?ref=1提取码 ab12" + generic 115 button:
+	//        zero "ab12" in Title / response / search_cache.items_json, and unlock returns accessCode == "ab12";
+	//    (b) Anti-regression: "?note=提取码=ab12", "?note=pwd=ab12", "?note=pwd=[ ab12 ]" + single 115 button:
+	//        unlock returns accessCode == "" AND zero "ab12" in Title / response / search_cache.items_json!
+	r7OutMsg := aiying.Message{
+		ID:      330,
+		Text:    "第 1 页\n片名：影片 https://example.test/x?ref=1提取码 ab12",
+		Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r7_e2e_ref_out"}},
+	}
+	r7OutEng := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{r7OutMsg}}, nil
+	})
+	r5Svc.search, r5Svc.engine = r7OutEng, r7OutEng
+	resR7Out := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 70001},
+	}, false, false)
+	rawR7Out, _ := json.Marshal(resR7Out)
+	keyR7Out := buildSearchCacheKey("movie", 70001, "ayclub_bot", true, 3, 50, 0, nil, "")
+	scR7Out, okR7Out, _ := r5DB.GetSearchCache(ctx, keyR7Out, now)
+	if !okR7Out {
+		t.Fatalf("expected search_cache entry for Round-7 post-query passcode case")
+	}
+	for _, secret := range []string{"ab12", "提取码", "example.test", "https://", "ref=1"} {
+		if strings.Contains(string(rawR7Out), secret) || strings.Contains(scR7Out.ItemsJSON, secret) {
+			t.Fatalf("post-query passcode leaked %q into response=%s or items_json=%s", secret, rawR7Out, scR7Out.ItemsJSON)
+		}
+	}
+	slugR7Out := resR7Out["data"].(map[string]any)["items"].([]any)[0].(map[string]any)["slug"].(string)
+	unlockR7Out := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slugR7Out},
+	}, false, false)
+	if unlockR7Out["ok"] != true || unlockR7Out["data"].(map[string]any)["accessCode"] != "ab12" {
+		t.Fatalf("expected post-query out-of-URL passcode 'ab12' on unlock, got %+v", unlockR7Out)
+	}
+
+	for idx, inQueryText := range []string{
+		"第 1 页\n片名：影片 https://example.test/x?note=提取码=ab12",
+		"第 1 页\n片名：影片 https://example.test/x?note=pwd=ab12",
+		"第 1 页\n片名：影片 https://example.test/x?note=pwd=[ ab12 ]",
+	} {
+		msg := aiying.Message{
+			ID:      int32(340 + idx),
+			Text:    inQueryText,
+			Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: fmt.Sprintf("https://115cdn.com/s/r7_inquery_%d", idx)}},
+		}
+		eng := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+			return &e2eConv{pages: []aiying.Message{msg}}, nil
+		})
+		r5Svc.search, r5Svc.engine = eng, eng
+		tmdbID := 70010 + idx
+		resQ := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"mediaType": "movie", "tmdbId": tmdbID},
+		}, false, false)
+		rawQ, _ := json.Marshal(resQ)
+		keyQ := buildSearchCacheKey("movie", tmdbID, "ayclub_bot", true, 3, 50, 0, nil, "")
+		scQ, okQ, _ := r5DB.GetSearchCache(ctx, keyQ, now)
+		if !okQ {
+			t.Fatalf("expected search_cache entry for %q", inQueryText)
+		}
+		for _, secret := range []string{"ab12", "提取码", "pwd", "example.test", "https://"} {
+			if strings.Contains(string(rawQ), secret) || strings.Contains(scQ.ItemsJSON, secret) {
+				t.Fatalf("in-query text %q leaked %q into response=%s or items_json=%s", inQueryText, secret, rawQ, scQ.ItemsJSON)
+			}
+		}
+		itemQ := resQ["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+		if itemQ["title"] != "影片" {
+			t.Fatalf("in-query text %q produced unexpected title=%q", inQueryText, itemQ["title"])
+		}
+		unlockQ := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "unlock",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"slug": itemQ["slug"].(string)},
+		}, false, false)
+		if unlockQ["ok"] != true || unlockQ["data"].(map[string]any)["accessCode"] != "" {
+			t.Fatalf("in-query text %q wrongly bound accessCode to 115 button: %+v", inQueryText, unlockQ)
+		}
+	}
 }
