@@ -2038,3 +2038,98 @@ func TestRound8PasscodeSchemeGuardAndPerBaseTitleTVPartFallback(t *testing.T) {
 		t.Fatalf("expected only '目标剧 S01 Part 2 4K' to match tv 99999 ('目标剧 Part 2'), got %+v", hit99999)
 	}
 }
+
+func TestRound9TightStandaloneNegationDecoupledDesensitizationAndFixedPointDecorations(t *testing.T) {
+	// 1. P1: Titles ending in "无" ("片名：虚无 提取码 ab12", "片名：虚无提取码 ab12", "片名：某片 无 提取码 ab12")
+	//    paired with a single generic 115 button MUST extract Password == "ab12" AND strip "ab12" completely
+	//    from Title and RawText!
+	for _, tc := range []struct {
+		text      string
+		wantTitle string
+	}{
+		{text: "片名：虚无 提取码 ab12", wantTitle: "虚无"},
+		{text: "片名：虚无提取码 ab12", wantTitle: "虚无"},
+		{text: "片名：某片 无 提取码 ab12", wantTitle: "某片 无"},
+	} {
+		m := Message{
+			Text:    tc.text,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r9_xuwu_115"}},
+		}
+		rows := Parse(m, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+		if len(rows) != 1 || rows[0].Password != "ab12" || rows[0].Title != tc.wantTitle {
+			t.Fatalf("text %q unexpected parse result (want Title=%q Password='ab12'): %+v", tc.text, tc.wantTitle, rows)
+		}
+		for _, secret := range []string{"ab12", "提取码"} {
+			if strings.Contains(rows[0].Title, secret) || strings.Contains(rows[0].RawText, secret) {
+				t.Fatalf("text %q leaked %q into Title=%q RawText=%q", tc.text, secret, rows[0].Title, rows[0].RawText)
+			}
+		}
+	}
+
+	// 2. P1 anti-regression:
+	//    - "片名：影片 无需密码 https://example.test/x?key=ab12" -> Password == "", zero URL/domain/ab12 in Title & RawText;
+	//    - "片名：影片 无需密码 1080P" -> extractPasscode == "" and Parse Password == "".
+	noPassURLMsg := Message{
+		Text:    "片名：影片 无需密码 https://example.test/x?key=ab12",
+		Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r9_nopass_url"}},
+	}
+	noPassURLRows := Parse(noPassURLMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(noPassURLRows) != 1 || noPassURLRows[0].Password != "" {
+		t.Fatalf("expected Password=='' for negated-passcode URL card, got %+v", noPassURLRows)
+	}
+	for _, forbidden := range []string{"example.test", "://", "ab12", "https"} {
+		if strings.Contains(strings.ToLower(noPassURLRows[0].Title), forbidden) || strings.Contains(strings.ToLower(noPassURLRows[0].RawText), forbidden) {
+			t.Fatalf("negated-passcode URL card leaked %q into Title=%q RawText=%q", forbidden, noPassURLRows[0].Title, noPassURLRows[0].RawText)
+		}
+	}
+
+	if gotCode := extractPasscode("片名：影片 无需密码 1080P"); gotCode != "" {
+		t.Fatalf("extractPasscode('片名：影片 无需密码 1080P') = %q, want empty", gotCode)
+	}
+	noPassSpecMsg := Message{
+		Text:    "片名：影片 无需密码 1080P",
+		Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/r9_nopass_1080p"}},
+	}
+	noPassSpecRows := Parse(noPassSpecMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(noPassSpecRows) != 1 || noPassSpecRows[0].Password != "" {
+		t.Fatalf("expected Password=='' for '片名：影片 无需密码 1080P', got %+v", noPassSpecRows)
+	}
+
+	// 3. P2: Fixed-point stripping of leading numbering, emojis/symbols, media-type brackets, and title field prefixes
+	//    ("剧名：", "片名：", etc.) before building canonical/conflict keys!
+	for _, secondLine := range []string{
+		"2. 📺 剧名：目标剧 Part 2 S01 TMDB:99999",
+		"📺 2. 片名：目标剧 Part 2 S01 TMDB:99999",
+		"📺 2. 【剧集】片名：目标剧 Part 2 S01 TMDB:99999",
+		"2️⃣ 【剧集】剧名：目标剧 Part 2 S01 TMDB:99999",
+	} {
+		msg := Message{
+			Text: "1. 📺 剧名：目标剧 S01 TMDB:12345\n" + secondLine + "\n",
+			Buttons: []Button{
+				{Text: "目标剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r9_part2"},
+				{Text: "目标剧 S01 Part 3 4K", URL: "https://115cdn.com/s/r9_part3"},
+			},
+		}
+		if leak := Parse(msg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true); len(leak) != 0 {
+			t.Fatalf("decorated block %q failed to block Part 2 / Part 3 fallback onto tv 12345: %+v", secondLine, leak)
+		}
+		hitP2 := Parse(msg, resources.Query{Title: "目标剧 Part 2", MediaType: "tv", TMDBID: 99999}, true, true)
+		if len(hitP2) != 1 || hitP2[0].URL != "https://115cdn.com/s/r9_part2" {
+			t.Fatalf("decorated block %q failed to match '目标剧 Part 2' on tv 99999: %+v", secondLine, hitP2)
+		}
+	}
+
+	// Contrast: when the second decorated block has a different base title ("2. 📺 剧名：其他剧 Part 2 S01 TMDB:99999"),
+	// querying tv 12345 ("目标剧") MUST still hit "目标剧 S01 Part 2 4K"!
+	contrastDecorMsg := Message{
+		Text: "1. 📺 剧名：目标剧 S01 TMDB:12345\n2. 📺 剧名：其他剧 Part 2 S01 TMDB:99999\n",
+		Buttons: []Button{
+			{Text: "目标剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r9_contrast_hit"},
+			{Text: "其他剧 S01 Part 2 4K", URL: "https://115cdn.com/s/r9_contrast_drop"},
+		},
+	}
+	gotContrast := Parse(contrastDecorMsg, resources.Query{Title: "目标剧", MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(gotContrast) != 1 || gotContrast[0].URL != "https://115cdn.com/s/r9_contrast_hit" {
+		t.Fatalf("contrast decorated multi-TV message failed to match '目标剧 S01 Part 2 4K' for tv 12345: %+v", gotContrast)
+	}
+}

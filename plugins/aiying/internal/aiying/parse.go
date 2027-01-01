@@ -60,8 +60,6 @@ var (
 	inQueryCNPassHead        = regexp.MustCompile(`^(?:[` + passcodeOpenWrapChars + `]\s*)*(?:提取码|访问码|密码)(?:\s*[:：]|\s+|[` + passcodeOpenWrapChars + `]|=(?:\s|[` + passcodeOpenWrapChars + `]))`)
 	inQueryCommaPassHead     = regexp.MustCompile(`(?i)^,\s*(?:[` + passcodeOpenWrapChars + `]\s*)*(?:pwd|password|receive_code|提取码|访问码|密码)(?:\s*[:：]|\s+|[` + passcodeOpenWrapChars + `]|\s*=(?:\s|[` + passcodeOpenWrapChars + `]))`)
 	passcode                 = regexp.MustCompile(`(?i)(?:(?:提取码|访问码|密码)\s*[:：=]?\s*(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:password|pwd|receive_code)\s*[:：=]\s*(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:^|[^a-z0-9])(?:password|pwd|receive_code)(?:\s+(?:[` + passcodeOpenWrapChars + `]\s*)*|(?:[` + passcodeOpenWrapChars + `]\s*)+))([a-z0-9_-]+)`)
-	passcodeKeywordRe        = regexp.MustCompile(`(?i)(?:提取码|访问码|密码|password|pwd|receive_code)`)
-	negatedPasscodePrefixRe  = regexp.MustCompile(`(?:无需|不需要|不需|没有|无|免)\s*$`)
 	knownURLSchemePrefixRe   = regexp.MustCompile(`(?i)(?:https?://|ed2k://|magnet:\?|tg://|ftp://|(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/[a-z0-9_-])`)
 	passcodeEmptyStrip       = regexp.MustCompile(`(?i)[\s,，;；|/?&=-]*(?:提取码|访问码|密码|(?:^|[^a-z0-9])(?:password|pwd|receive_code))\s*(?:[:：=](?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+)?|(?:\s*[` + passcodeOpenWrapChars + `]+\s*[` + passcodeCloseWrapChars + `]+))`)
 	bracketedYearToken       = regexp.MustCompile(`\(\s*(?:19|20)[0-9]{2}\s*\)|（\s*(?:19|20)[0-9]{2}\s*）|\[\s*(?:19|20)[0-9]{2}\s*\]|【\s*(?:19|20)[0-9]{2}\s*】`)
@@ -104,17 +102,18 @@ var (
 	closeBracketSpaceStrip  = regexp.MustCompile(`\s+([)\]}）】」』》])`)
 	genericAnchorExact      = regexp.MustCompile(`(?i)^(?:(?:115|阿里云?|夸克|百度|迅雷|天翼|移动|联通|UC)?\s*(?:网盘|云盘|资源|分享|下载|播放|观看)?\s*(?:链接|地址|资源|分享|下载|直链)|(?:备用|主线|高速|极速|专线)+\s*(?:高速|极速|备用)?\s*(?:链接|地址|直链|线路|节点|入口|通道|盘)[0-9一二三四五六七八九十]*|(?:115|ed2k|magnet|磁力|电驴)\s*(?:网盘|云盘|链接|地址|资源|分享|下载)?|(?:线路|节点|入口|通道)\s*[0-9一二三四五六七八九十]*|(?:备用盘|主盘)|(?:点击|点此|立即|马上|一键)?\s*(?:获取|查看|打开|下载|转存|保存|进入|前往|直达)(?:\s*(?:链接|地址|资源|网盘))?|(?:share|download|open|get|view|pan|cloud|resource|magnet|ed2k|115)?\s*link|click\s*here|download|open|view)$`)
 	genericButtonNoise      = regexp.MustCompile(`(?i)115\s*(?:网盘|云盘|链接|地址|资源|分享|下载)?|(?:阿里云?|夸克|百度|迅雷|天翼|移动|联通|UC)\s*(?:网盘|云盘)?|(?:ed2k|magnet|磁力|电驴)\s*(?:链接|地址|资源|下载)?|(?:网盘|云盘|资源|分享|下载|播放|观看)\s*(?:链接|地址|资源|分享|下载|直链|线路|入口|通道)|(?:备用|主线|高速|极速|专线)+\s*(?:高速|极速|备用)?\s*(?:链接|地址|直链|线路|节点|入口|通道|盘|源)[0-9一二三四五六七八九十]*|(?:点击|点此|立即|马上|一键)\s*(?:获取|查看|打开|下载|转存|保存|进入|前往|直达)|(?:线路|节点|地址|链接|入口|通道)\s*[0-9一二三四五六七八九十]+|(?:备用盘|主盘)|\b(?:share|download|open|get|view|pan|cloud|resource|magnet|ed2k|link)\b`)
-	paginationSnippet      = regexp.MustCompile(`(?i)第\s*[0-9]+\s*(?:/\s*[0-9]+\s*)?页|共\s*[0-9]+\s*(?:页|条|个(?:结果|资源)?)|page\s*[0-9]+(?:\s*/\s*[0-9]+)?`)
-	remainingSnippet       = regexp.MustCompile(`(?:本月|今日|今天|当日)剩余(?:搜索)?(?:次数|额度|配额)\s*[：:]\s*[0-9]+(?:\s*次)?`)
-	cardTitleKeyPrefix     = regexp.MustCompile(`(?i)^(?:片名|名称|标题|剧名|影名|影片|资源名|作品名?|title|name)\s*[:：=]\s*`)
-	cardSpecKeyPrefix      = regexp.MustCompile(`(?i)^(?:视频规格|资源规格|资源标签|规格|画质|分辨率|清晰度|标签|tags?|质量|格式|编码|视频编码|音频编码|音轨|音频|声道|字幕|语言|配音|状态|更新状态|更新|集数|季数|季集|更至|版本)\s*[:：=]\s*`)
+	paginationSnippet         = regexp.MustCompile(`(?i)第\s*[0-9]+\s*(?:/\s*[0-9]+\s*)?页|共\s*[0-9]+\s*(?:页|条|个(?:结果|资源)?)|page\s*[0-9]+(?:\s*/\s*[0-9]+)?`)
+	remainingSnippet          = regexp.MustCompile(`(?:本月|今日|今天|当日)剩余(?:搜索)?(?:次数|额度|配额)\s*[：:]\s*[0-9]+(?:\s*次)?`)
+	cardTitleKeyPrefix        = regexp.MustCompile(`(?i)^(?:电影名|影视名|资源名|作品名|番剧名|剧集名|片名|剧名|影名|影片|番名|名称|标题|作品|title|name)\s*[:：=]\s*`)
+	leadingBracketMediaPrefix = regexp.MustCompile(`(?i)^[\[【(（]\s*(?:[^\s\]】)）]{0,12}电影|电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|港剧|台剧|泰剧|英剧|动漫|动画|番剧|综艺|纪录片|movie|film|tv|series|anime)\s*[\]】)）]`)
+	leadingTitleNumberPrefix  = regexp.MustCompile(`^(?:[0-9#*]\x{fe0f}?\x{20e3}|\x{1f51f}|[0-9]{1,2}[.、)）]|[\[【(（]\s*[0-9]{1,2}\s*[\]】)）]|#\s*[0-9]{1,2}|[\x{2460}-\x{249b}\x{24ea}-\x{24ff}\x{2776}-\x{2793}\x{3220}-\x{3229}\x{3251}-\x{325f}\x{3280}-\x{3289}\x{32b1}-\x{32bf}])`)
+	cardSpecKeyPrefix         = regexp.MustCompile(`(?i)^(?:视频规格|资源规格|资源标签|规格|画质|分辨率|清晰度|标签|tags?|质量|格式|编码|视频编码|音频编码|音轨|音频|声道|字幕|语言|配音|状态|更新状态|更新|集数|季数|季集|更至|版本)\s*[:：=]\s*`)
 	cardSizeKeyPrefix      = regexp.MustCompile(`(?i)^(?:文件大小|资源大小|总大小|大小|体积|容量|尺寸|size)\s*[:：=]\s*`)
 	cardMetaKeyPrefix      = regexp.MustCompile(`(?i)^(?:上映日期|上映时间|首播|年份|年代|上映|豆瓣评分|imdb评分|评分|豆瓣|imdb|tmdb(?:[\s_-]*id)?|媒体类型|资源类型|类型|分类|制片国家(?:/地区)?|国家(?:/地区)?|地区|国家|时长|片长|单集片长|外文名|原名|别名|又名|译名|导演|编剧|主演|演员|制片|剧情简介|内容简介|影片简介|故事简介|简介|剧情|故事|梗概|synopsis|plot|overview|summary|链接|网盘|地址|资源|官方频道|频道|群组|讨论组|官网|网站|网址|主页|channel|group|website|分享者|上传者|来源|出处|备注|说明|注意|提示|note|remark|发布时间|发布日期|更新时间|发布|日期|时间)\s*[:：=]\s*`)
 	cardSkipRawPrefix      = regexp.MustCompile(`(?i)^(?:剧情简介|内容简介|影片简介|故事简介|简介|剧情|故事|梗概|synopsis|plot|overview|summary|官方频道|频道|群组|讨论组|官网|网站|网址|主页|channel|group|website|分享者|上传者|来源|出处)\s*[:：=]`)
 	keyOnlyLinePattern     = regexp.MustCompile(`^[^\s:：=]{1,16}\s*[:：=]\s*$`)
 	cardRemarkPrefix       = regexp.MustCompile(`(?i)^(?:备注|说明|注意|提示|note|remark)\s*[:：=]\s*`)
 	inlineSynopsisTail     = regexp.MustCompile(`(?i)(?:^|[\s|｜/;；,，])(?:剧情简介|内容简介|影片简介|故事简介|简介|剧情|故事|梗概|synopsis|plot|overview|summary)\s*[:：=][^\r\n]*`)
-	numberedItemPrefix     = regexp.MustCompile(`^(?:[0-9]{1,2}[.、)）]|[①②③④⑤⑥⑦⑧⑨⑩]|[\[【(（][0-9]{1,2}[\]】)）])\s*`)
 	negTechTokenCore       = `(?:杜比全景声|杜比视界|杜比音效|全景声|蓝光原盘|原盘|国粤双语|中英双语|双语字幕|特效字幕|中文字幕|国语中字|内封字幕|简繁中字|简繁字幕|国粤|粤国|特效|内封|封字|中英|双语|简繁|繁简|中字|简体|繁体|字幕|4320p|2160p|1080p|720p|8k|4k|dolby[\s._-]*vision|dolby[\s._-]*atmos|hdr10plus|hdr10\+|hdr10|hdr|hlg|dovi|dv|remux|blu[\s._-]*ray[\s._-]*disc|blu[\s._-]*ray|uhd[\s._-]*bd|bdrip|bdmv|iso|web[\s._-]*dl|web[\s._-]*rip|true[\s._-]*hd|dts[\s._-]*hd|ddp(?:5\.1|7\.1)|ddp|eac3|dd\+|atmos)`
 	negTechTokenStartRe    = regexp.MustCompile(`(?i)^` + negTechTokenCore)
 	negTriggerCNRe         = regexp.MustCompile(`^(?:不支持|不含|未含|没有|不是|并非|无|非)`)
@@ -731,10 +730,16 @@ func expandPasscodeMatchBounds(s string, loc []int, eatLeadingSeparators bool) (
 	return start, end
 }
 
-// isRejectedPasscodeMatch protects URL protocol headers (http://, https://, tg://,
-// ed2k://, ftp://, magnet:?, bare 115 share hosts) and negated passcode phrases
-// (无需密码 / 免提取码 / 无密码) from ever being mistaken for or consumed as passcodes.
-func isRejectedPasscodeMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
+var (
+	cnPasscodeKeywords     = []string{"提取码", "访问码", "密码"}
+	tightPasscodeNegations = []string{"不需要", "无需", "不需", "没有", "免", "无"}
+)
+
+// isRejectedPasscodeSchemeMatch protects URL protocol headers (http://, https://, tg://,
+// ed2k://, ftp://, magnet:?, bare 115 share hosts) from ever being consumed as passcodes.
+// Display/cache desensitization uses ONLY this URL-scheme guard (never skipping passcodes
+// due to Chinese negation words so real codes after titles like "虚无" are always stripped).
+func isRejectedPasscodeSchemeMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
 	if len(loc) < 4 || loc[0] < 0 || loc[2] < 0 || loc[3] <= loc[2] || loc[3] > len(s) {
 		return true
 	}
@@ -764,19 +769,48 @@ func isRejectedPasscodeMatch(s string, loc []int, offset int, rawStart, rawEnd i
 			return true
 		}
 	}
+	return false
+}
 
-	if kwRel := passcodeKeywordRe.FindStringIndex(s[matchStart:codeStart]); kwRel != nil {
-		kwPos := matchStart + kwRel[0]
-		if negatedPasscodePrefixRe.MatchString(s[:kwPos]) {
-			afterCode := strings.TrimLeftFunc(s[codeStart:], func(r rune) bool {
-				return unicode.IsSpace(r) || strings.ContainsRune("([{\"'`【「『（《“‘", r)
-			})
-			if knownURLSchemePrefixRe.MatchString(afterCode) || !strings.ContainsAny(s[kwPos:codeStart], ":：=") {
+// isTightlyNegatedPasscodeKeyword is used ONLY during passcode extraction (never during
+// display/cache desensitization). It rejects a passcode keyword match if and only if:
+//  1. A negation phrase (无需 / 不需要 / 不需 / 没有 / 免 / 无) is immediately adjacent to
+//     the Chinese passcode keyword (密码 / 提取码 / 访问码) with zero intervening whitespace or punctuation; AND
+//  2. The rune immediately preceding that negation phrase (if any) is NOT a letter or digit
+//     (!(unicode.IsLetter(r) || unicode.IsDigit(r)), so titles like "虚无提取码 ab12" are NOT treated as negated).
+func isTightlyNegatedPasscodeKeyword(s string, matchStart, codeStart int) bool {
+	if matchStart < 0 || codeStart < matchStart || codeStart > len(s) {
+		return false
+	}
+	sub := s[matchStart:codeStart]
+	kwOffset := -1
+	for _, kw := range cnPasscodeKeywords {
+		if idx := strings.Index(sub, kw); idx >= 0 && (kwOffset < 0 || idx < kwOffset) {
+			kwOffset = idx
+		}
+	}
+	if kwOffset < 0 {
+		return false
+	}
+	beforeKw := s[:matchStart+kwOffset]
+	for _, neg := range tightPasscodeNegations {
+		if strings.HasSuffix(beforeKw, neg) {
+			beforeNeg := beforeKw[:len(beforeKw)-len(neg)]
+			if len(beforeNeg) == 0 {
 				return true
 			}
+			prevR, _ := utf8.DecodeLastRuneInString(beforeNeg)
+			return !(unicode.IsLetter(prevR) || unicode.IsDigit(prevR))
 		}
 	}
 	return false
+}
+
+func isRejectedPasscodeExtractMatch(s string, loc []int, offset int, rawStart, rawEnd int, schemeSpans [][]int) bool {
+	if isRejectedPasscodeSchemeMatch(s, loc, offset, rawStart, rawEnd, schemeSpans) {
+		return true
+	}
+	return isTightlyNegatedPasscodeKeyword(s, loc[0], loc[2])
 }
 
 func advancePasscodeOffsetOneRune(s string, pos int) int {
@@ -809,7 +843,7 @@ func stripDisplayPasscodesPreURL(s string) string {
 		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
 		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc[:], false)
 		schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
-		if isRejectedPasscodeMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
+		if isRejectedPasscodeSchemeMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -849,7 +883,7 @@ func stripDisplayPasscodesPreURL(s string) string {
 			continue
 		}
 		start, end := expandPasscodeMatchBounds(s, loc[:], true)
-		if isRejectedPasscodeMatch(s, loc[:], offset, start, end, schemeSpans) {
+		if isRejectedPasscodeSchemeMatch(s, loc[:], offset, start, end, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -886,7 +920,7 @@ func stripPasscodeSnippets(s string) string {
 		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
 		start, end := expandPasscodeMatchBounds(s, loc[:], true)
 		schemeSpans := knownURLSchemePrefixRe.FindAllStringIndex(s, -1)
-		if isRejectedPasscodeMatch(s, loc[:], offset, start, end, schemeSpans) {
+		if isRejectedPasscodeSchemeMatch(s, loc[:], offset, start, end, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -1120,6 +1154,112 @@ func trimDecorativeEdges(s string) string {
 	return strings.TrimFunc(s, isDecorativeEdgeRune)
 }
 
+func trimLeadingTitleSpaceAndSep(s string) string {
+	return strings.TrimLeftFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || isZeroWidthRune(r) || strings.ContainsRune("-—–·•|｜/>:：", r)
+	})
+}
+
+func stripLeadingTitleNumber(s string) string {
+	if loc := leadingTitleNumberPrefix.FindStringIndex(s); loc != nil && loc[0] == 0 && loc[1] > 0 {
+		end := loc[1]
+		if s[end-1] == '.' && end < len(s) && s[end] >= '0' && s[end] <= '9' {
+			return s
+		}
+		if s[0] == '#' && end < len(s) && isASCIIAlphaNumByte(s[end]) {
+			return s
+		}
+		return s[end:]
+	}
+	return s
+}
+
+func isLeadingDecorativeSymbolRune(r rune) bool {
+	if r == '\uFE0F' || r == '\uFE0E' || r == '\u200D' || r == '\u20E3' || isZeroWidthRune(r) {
+		return true
+	}
+	if unicode.Is(unicode.So, r) || unicode.Is(unicode.Sk, r) {
+		return true
+	}
+	if (r >= 0x2460 && r <= 0x24FF) || (r >= 0x2776 && r <= 0x2793) ||
+		(r >= 0x3220 && r <= 0x32FF) || (r >= 0x1F100 && r <= 0x1F2FF) {
+		return true
+	}
+	return false
+}
+
+func hasLeadingItemNumber(s string) bool {
+	cur := normalizeHorizontalSpace(s)
+	for cur != "" {
+		if after := stripLeadingTitleNumber(cur); after != cur {
+			return true
+		}
+		prev := cur
+		cur = trimLeadingTitleSpaceAndSep(cur)
+		cur = strings.TrimLeftFunc(cur, func(r rune) bool {
+			return unicode.IsSpace(r) || isLeadingDecorativeSymbolRune(r)
+		})
+		if loc := leadingBracketMediaPrefix.FindStringIndex(cur); loc != nil && loc[0] == 0 && loc[1] > 0 {
+			cur = cur[loc[1]:]
+		}
+		if cur == prev {
+			break
+		}
+	}
+	return false
+}
+
+func hasLeadingTitleKey(s string) bool {
+	cur := normalizeHorizontalSpace(s)
+	for cur != "" {
+		if cardTitleKeyPrefix.MatchString(cur) {
+			return true
+		}
+		prev := cur
+		cur = trimLeadingTitleSpaceAndSep(cur)
+		cur = stripLeadingTitleNumber(cur)
+		cur = strings.TrimLeftFunc(cur, func(r rune) bool {
+			return unicode.IsSpace(r) || isLeadingDecorativeSymbolRune(r)
+		})
+		if loc := leadingBracketMediaPrefix.FindStringIndex(cur); loc != nil && loc[0] == 0 && loc[1] > 0 {
+			cur = cur[loc[1]:]
+		}
+		cur = strings.TrimLeftFunc(cur, unicode.IsSpace)
+		if cur == prev {
+			break
+		}
+	}
+	return false
+}
+
+// stripLeadingTitleDecorations repeatedly peels leading whitespace/separators,
+// item numbers (1., 2、, (1), （1）, 【1】, [1], #1, 1️⃣/2️⃣, ①..⑳), decorative emojis/symbols
+// (So, Sk, FE0F, ZWJ, circled/boxed alphanumerics), bracketed media-type tags
+// ([剧集], 【剧集】, [电影], 【电影】, [动漫], 【动漫】, etc.), and title field prefixes
+// (片名/剧名/名称/标题/资源名/电影名/番名/Title/Name:) until reaching a fixed point.
+func stripLeadingTitleDecorations(s string) string {
+	cur := normalizeHorizontalSpace(s)
+	for cur != "" {
+		prev := cur
+		cur = trimLeadingTitleSpaceAndSep(cur)
+		cur = stripLeadingTitleNumber(cur)
+		cur = strings.TrimLeftFunc(cur, func(r rune) bool {
+			return unicode.IsSpace(r) || isLeadingDecorativeSymbolRune(r)
+		})
+		if loc := leadingBracketMediaPrefix.FindStringIndex(cur); loc != nil && loc[0] == 0 && loc[1] > 0 {
+			cur = cur[loc[1]:]
+		}
+		cur = strings.TrimLeftFunc(cur, unicode.IsSpace)
+		if loc := cardTitleKeyPrefix.FindStringIndex(cur); loc != nil && loc[0] == 0 && loc[1] > 0 {
+			cur = cur[loc[1]:]
+		}
+		if cur == prev {
+			break
+		}
+	}
+	return strings.TrimSpace(cur)
+}
+
 func trimNonAlphaNum(s string) string {
 	return strings.TrimFunc(s, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
@@ -1286,7 +1426,8 @@ func stripSharedSpecTokens(stripped string, includeSubItems bool, includeButtonN
 
 func hasSubstantiveButtonWorkTitle(raw string) bool {
 	raw = normalizeHorizontalSpace(raw)
-	cleaned := trimDecorativeEdges(SanitizeDisplayText(raw))
+	cleaned := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorations(raw)))
+	cleaned = trimDecorativeEdges(stripLeadingTitleDecorations(cleaned))
 	if cleaned == "" || isGenericAnchorText(cleaned) {
 		return false
 	}
@@ -1300,6 +1441,7 @@ func hasSubstantiveButtonWorkTitle(raw string) bool {
 	stripped = tvFieldLabel.ReplaceAllString(stripped, " ")
 	stripped = tmdbLabel.ReplaceAllString(stripped, " ")
 	stripped = stripSharedSpecTokens(stripped, true, true)
+	stripped = stripLeadingTitleDecorations(stripped)
 	stripped = trimDecorativeEdges(SanitizeDisplayText(stripped))
 	if stripped == "" || isGenericAnchorText(stripped) {
 		return false
@@ -1471,7 +1613,7 @@ func collectValidPasscodes(s string, firstOnly bool) []string {
 		}
 		loc := [4]int{offset + rel[0], offset + rel[1], offset + rel[2], offset + rel[3]}
 		rawStart, rawEnd := expandPasscodeMatchBounds(s, loc[:], false)
-		if isRejectedPasscodeMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
+		if isRejectedPasscodeExtractMatch(s, loc[:], offset, rawStart, rawEnd, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(s, loc[0])
 			continue
 		}
@@ -1583,7 +1725,7 @@ func consumeFirstPasscode(gap string) (code string, before string, after string,
 			continue
 		}
 		start, end := expandPasscodeMatchBounds(gap, loc[:], false)
-		if isRejectedPasscodeMatch(gap, loc[:], offset, start, end, schemeSpans) {
+		if isRejectedPasscodeExtractMatch(gap, loc[:], offset, start, end, schemeSpans) {
 			offset = advancePasscodeOffsetOneRune(gap, loc[0])
 			continue
 		}
@@ -2702,9 +2844,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				startsNewWork := false
 				if sawBlankInCard && !isCardContinuationLine(trimmed) {
 					startsNewWork = true
-				} else if numberedItemPrefix.MatchString(trimmed) && (cardSawNumbered || cardHasWorkTitle) {
+				} else if hasLeadingItemNumber(trimmed) && (cardSawNumbered || cardHasWorkTitle) {
 					startsNewWork = true
-				} else if cardTitleKeyPrefix.MatchString(cleanedTrimmed) && cardHasWorkTitle {
+				} else if (cardTitleKeyPrefix.MatchString(cleanedTrimmed) || hasLeadingTitleKey(trimmed)) && cardHasWorkTitle {
 					startsNewWork = true
 				}
 				if startsNewWork {
@@ -2713,10 +2855,10 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				}
 			}
 			sawBlankInCard = false
-			if numberedItemPrefix.MatchString(trimmed) {
+			if hasLeadingItemNumber(trimmed) {
 				cardSawNumbered = true
 			}
-			if (!isCardContinuationLine(trimmed) && !isCardSpecOrSubItem(trimmed)) || cardTitleKeyPrefix.MatchString(cleanedTrimmed) {
+			if (!isCardContinuationLine(trimmed) && !isCardSpecOrSubItem(trimmed)) || cardTitleKeyPrefix.MatchString(cleanedTrimmed) || hasLeadingTitleKey(trimmed) {
 				cardHasWorkTitle = true
 			}
 			if pass := extractPasscode(trimmed); pass != "" {
@@ -3274,8 +3416,8 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				cleaned := trimDecorativeEdges(SanitizeDisplayText(trimmed))
 				cont := isCardContinuationLine(trimmed)
 				specOnly := isCardSpecOrSubItem(trimmed)
-				numbered := numberedItemPrefix.MatchString(trimmed)
-				explicitTitleKey := cardTitleKeyPrefix.MatchString(cleaned)
+				numbered := hasLeadingItemNumber(trimmed)
+				explicitTitleKey := cardTitleKeyPrefix.MatchString(cleaned) || hasLeadingTitleKey(trimmed)
 				lineHasMediaTag := movieBracketLabel.MatchString(trimmed) || tvBracketLabel.MatchString(trimmed)
 				if lineHasMediaTag {
 					mediaTagLines++
@@ -3360,12 +3502,11 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if cleaned == "" {
 				return
 			}
-			isHeading := (!isCardContinuationLine(seg) && !isCardSpecOrSubItem(seg)) || cardTitleKeyPrefix.MatchString(cleaned)
+			isHeading := (!isCardContinuationLine(seg) && !isCardSpecOrSubItem(seg)) || cardTitleKeyPrefix.MatchString(cleaned) || hasLeadingTitleKey(seg)
 			if !isHeading {
 				return
 			}
-			lineForTitle := numberedItemPrefix.ReplaceAllString(seg, "")
-			lineForTitle = cardTitleKeyPrefix.ReplaceAllString(lineForTitle, "")
+			lineForTitle := stripLeadingTitleDecorations(seg)
 			pWith, pWithout := extractButtonWorkTitle(lineForTitle, "tv", false)
 			normPWith := normalizeTitleExact(pWith)
 			normPWithout := normalizeTitleExact(pWithout)
@@ -3437,7 +3578,10 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				return false
 			}
 			if strings.TrimSpace(q.Title) != "" {
-				wantExact := normalizeTitleExact(q.Title)
+				wantExact := normalizeTitleExact(stripLeadingTitleDecorations(q.Title))
+				if wantExact == "" {
+					wantExact = normalizeTitleExact(q.Title)
+				}
 				if wantExact == "" {
 					return false
 				}
@@ -3620,7 +3764,8 @@ func magnetHash(raw string) string {
 // and stripTVPartVol == true, TV segment markers ("Part/Pt/Vol/Volume <n>") are also stripped.
 func extractButtonWorkTitle(raw string, mediaType string, stripTVPartVol bool) (string, string) {
 	raw = normalizeHorizontalSpace(raw)
-	cleaned := trimDecorativeEdges(SanitizeDisplayText(raw))
+	cleaned := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorations(raw)))
+	cleaned = trimDecorativeEdges(stripLeadingTitleDecorations(cleaned))
 	if cleaned == "" || isGenericAnchorText(cleaned) {
 		return "", ""
 	}
@@ -3646,8 +3791,9 @@ func extractButtonWorkTitle(raw string, mediaType string, stripTVPartVol bool) (
 		}
 		stripped = next
 	}
+	stripped = stripLeadingTitleDecorations(stripped)
 	withYear := trimDecorativeEdges(SanitizeDisplayText(stripped))
-	withoutYear := trimDecorativeEdges(SanitizeDisplayText(bracketedYearToken.ReplaceAllString(withYear, " ")))
+	withoutYear := trimDecorativeEdges(SanitizeDisplayText(stripLeadingTitleDecorations(bracketedYearToken.ReplaceAllString(withYear, " "))))
 	return withYear, withoutYear
 }
 

@@ -2222,4 +2222,97 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 			t.Fatalf("text %q wrongly bound accessCode to 115 button: %+v", schemeText, unlockS)
 		}
 	}
+
+	// 9. Round-9 P1 E2E through Engine + Service + search_cache + unlock:
+	//    (a) "片名：虚无 提取码 ab12" and "片名：虚无提取码 ab12" + single generic 115 button:
+	//        unlock returns accessCode == "ab12" AND zero "ab12" in Title / response JSON / search_cache.items_json;
+	//    (b) Anti-regression: "片名：影片 无需密码 https://example.test/x?key=ab12" and "片名：影片 无需密码 1080P"
+	//        + single generic 115 button: unlock returns accessCode == "" and zero URL/secret leak!
+	for idx, xuwuText := range []string{
+		"第 1 页\n片名：虚无 提取码 ab12",
+		"第 1 页\n片名：虚无提取码 ab12",
+	} {
+		msg := aiying.Message{
+			ID:      int32(380 + idx),
+			Text:    xuwuText,
+			Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: fmt.Sprintf("https://115cdn.com/s/r9_xuwu_%d", idx)}},
+		}
+		eng := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+			return &e2eConv{pages: []aiying.Message{msg}}, nil
+		})
+		r5Svc.search, r5Svc.engine = eng, eng
+		tmdbID := 90001 + idx
+		resXW := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"mediaType": "movie", "tmdbId": tmdbID},
+		}, false, false)
+		if resXW["ok"] != true {
+			t.Fatalf("xuwu search failed for %q: %+v", xuwuText, resXW)
+		}
+		rawXW, _ := json.Marshal(resXW)
+		keyXW := buildSearchCacheKey("movie", tmdbID, "ayclub_bot", true, 3, 50, 0, nil, "")
+		scXW, okXW, _ := r5DB.GetSearchCache(ctx, keyXW, now)
+		if !okXW {
+			t.Fatalf("expected search_cache entry for %q", xuwuText)
+		}
+		for _, secret := range []string{"ab12", "提取码"} {
+			if strings.Contains(string(rawXW), secret) || strings.Contains(scXW.ItemsJSON, secret) {
+				t.Fatalf("text %q leaked %q into response=%s or items_json=%s", xuwuText, secret, rawXW, scXW.ItemsJSON)
+			}
+		}
+		itemXW := resXW["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+		if itemXW["title"] != "虚无" {
+			t.Fatalf("text %q expected title='虚无', got %q", xuwuText, itemXW["title"])
+		}
+		unlockXW := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "unlock",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"slug": itemXW["slug"].(string)},
+		}, false, false)
+		if unlockXW["ok"] != true || unlockXW["data"].(map[string]any)["accessCode"] != "ab12" {
+			t.Fatalf("text %q expected unlock accessCode='ab12', got %+v", xuwuText, unlockXW)
+		}
+	}
+
+	for idx, negText := range []string{
+		"第 1 页\n片名：影片 无需密码 https://example.test/x?key=ab12",
+		"第 1 页\n片名：影片 无需密码 1080P",
+	} {
+		msg := aiying.Message{
+			ID:      int32(390 + idx),
+			Text:    negText,
+			Buttons: []aiying.Button{{Text: "🔗 网盘链接", URL: fmt.Sprintf("https://115cdn.com/s/r9_neg_%d", idx)}},
+		}
+		eng := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+			return &e2eConv{pages: []aiying.Message{msg}}, nil
+		})
+		r5Svc.search, r5Svc.engine = eng, eng
+		tmdbID := 90010 + idx
+		resNeg := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"mediaType": "movie", "tmdbId": tmdbID},
+		}, false, false)
+		rawNeg, _ := json.Marshal(resNeg)
+		keyNeg := buildSearchCacheKey("movie", tmdbID, "ayclub_bot", true, 3, 50, 0, nil, "")
+		scNeg, okNeg, _ := r5DB.GetSearchCache(ctx, keyNeg, now)
+		if !okNeg {
+			t.Fatalf("expected search_cache entry for %q", negText)
+		}
+		for _, forbidden := range []string{"example.test", "://", "ab12"} {
+			if strings.Contains(strings.ToLower(string(rawNeg)), forbidden) || strings.Contains(strings.ToLower(scNeg.ItemsJSON), forbidden) {
+				t.Fatalf("text %q leaked %q into response=%s or items_json=%s", negText, forbidden, rawNeg, scNeg.ItemsJSON)
+			}
+		}
+		itemNeg := resNeg["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+		unlockNeg := invokeJSON(t, r5Svc, validConfigMap(nil), map[string]any{
+			"action":  "unlock",
+			"actor":   map[string]any{"fbzUserId": "u-1"},
+			"payload": map[string]any{"slug": itemNeg["slug"].(string)},
+		}, false, false)
+		if unlockNeg["ok"] != true || unlockNeg["data"].(map[string]any)["accessCode"] != "" {
+			t.Fatalf("text %q expected unlock accessCode=='', got %+v", negText, unlockNeg)
+		}
+	}
 }
