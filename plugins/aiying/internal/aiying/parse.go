@@ -54,20 +54,28 @@ var (
 	episodeTail         = regexp.MustCompile(`(?i)^E(?:P)?[0-9]|^[0-9]`)
 	episodeLabel        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:S[0-9]{1,2}[ ._-]*)?E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?|第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
 	packTotalLabel      = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
-	packLabel           = regexp.MustCompile(`(?i)全集|全季|整季|完结|complete(?:\s+season)?|全\s*[0-9]+\s*集`)
+	packLabel           = regexp.MustCompile(`(?i)全\s*[0-9]+\s*集|complete\s+season|complete|全集|全季|整季|完结`)
 	ongoingLabel        = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集|热更`)
-	tvSeriesFeature     = regexp.MustCompile(`(?i)全\s*[0-9]+\s*集|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*集|全集|全季|整季|热更|complete\s+season`)
-	qualityLabel        = regexp.MustCompile(`(?i)2160p|1080p|720p|4K|8K|remux`)
+	tvSeriesFeature     = regexp.MustCompile(`(?i)全\s*[0-9]+\s*集|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*集|complete\s+season|全集|全季|整季|热更`)
+	qualityLabel        = regexp.MustCompile(`(?i)2160p|1080p|720p|8K|4K|remux`)
 	sizeLabel           = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:[TGM](?:i?B)?)\b`)
 	unsafeSearch        = regexp.MustCompile(`(?i)://|(?:115\.com|115cdn\.com|anxia\.com)\s*/|^[/!@]`)
 	movieLabel          = regexp.MustCompile(`(?i)[\[【]\s*(?:[^\s\]】]{0,12}电影|movie|film)\s*[\]】]`)
 	tvLabel             = regexp.MustCompile(`(?i)[\[【]\s*(?:电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|动漫|综艺|tv)\s*[\]】]`)
-	gapMetadataCN       = regexp.MustCompile(`杜比视界|杜比全景声|杜比音效|高码率|高码|臻彩|蓝光原盘|蓝光|原盘|超清|高清|国粤双语|中英双语|国英双语|双语|多语|国语|粤语|英语|日语|韩语|中英字幕|简繁中字|简繁字幕|简繁|简体|繁体|特效字幕|特效|中文字幕|中字|双字|内封|内嵌|外挂|无字|官译`)
-	gapMetadataASCII    = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)|[0-9]{3,4}x[0-9]{3,4}|(?:BD\s*)?(?:4320p|2160p|1440p|1080[pi]|720p|576p|480p|[248]K)|[0-9]{2,3}(?:\.[0-9]+)?\s*fps|(?:8|10|12)-?bit|HQ|EDR|Dolby\s*Vision|DoVi|DV|HDR10|HDR|HLG|SDR|IMAX|REMUX|Blu-?Ray|UHD|BDRip|BDMV|BD|ISO|WEB-?DL|WEBRip|HDTV|DVDRip|DVD|H\.?26[45]|x26[45]|HEVC|AVC|AV1|VP9|MPEG-?[24]|VC-?1|Dolby\s*Atmos|Atmos|TrueHD|DTS-?HD(?:\s*MA)?|DTS-?X|DTS:X|DTS|DDP(?:[ ._-]*[0-9]\.[0-9])?|DD(?:[ ._-]*[0-9]\.[0-9])?|E-?AC-?3|AC-?3|AAC(?:[ ._-]*[0-9]\.[0-9])?|FLAC|ALAC|LPCM|PCM|MP3|Opus|[257]\.[01](?:\.[24])?`)
-	ed2kSubItemCN       = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*(?:[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*)?[季集话期]|全\s*[0-9]+\s*[集话期]|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*[集话期]|全集|全季|整季|完结`)
-	ed2kSubItemASCII    = regexp.MustCompile(`(?i)S[0-9]{1,2}[ ._-]*E(?:P)?[0-9]{1,3}(?:v[0-9]+)?|[0-9]{1,2}x[0-9]{1,3}(?:v[0-9]+)?|(?:S|Season\s*)[0-9]{1,2}|EP?[0-9]{1,3}(?:v[0-9]+)?|(?:CD|Part|Disc|Disk|Vol|Volume|Episode)\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?`)
-	ed2kIndexTokenASCII = regexp.MustCompile(`(?i)[0-9]{1,3}(?:v[0-9]+)?`)
+	gapMetadataCN       = regexp.MustCompile(`杜比全景声|杜比视界|杜比音效|蓝光原盘|国粤双语|中英双语|国英双语|中英字幕|简繁中字|简繁字幕|特效字幕|中文字幕|高码率|高码|臻彩|蓝光|原盘|超清|高清|双语|多语|国语|粤语|英语|日语|韩语|简繁|简体|繁体|特效|中字|双字|内封|内嵌|外挂|无字|官译`)
+	gapMetadataASCII    = regexp.MustCompile(`(?i)[0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|KiB|TB|GB|MB|KB|T|G|M|K)|[0-9]{3,4}x[0-9]{3,4}|(?:(?:UHD[\s._-]*)?BD[\s._-]*)?(?:4320p|2160p|1440p|1080p|1080i|720p|576p|480p|[248]K)|[0-9]{2,3}(?:\.[0-9]+)?\s*fps|(?:12|10|8)[ -]?bit|Dolby[\s._-]*Vision|Dolby[\s._-]*Atmos|DTS[-._\s]*HD[-._\s]*Master(?:\s*Audio)?|DTS[-._\s]*HD[-._\s]*MA|DTS[-._\s]*HD[-._\s]*HRA|DTS[-._\s]*HD|DTS[-:._\s]*X|DTS|DVDRip|DVDScr|DVD[59]|DVD|DoVi|DV|HDR10Plus|HDR10\+|HDR10|HDR|WEB-?DL|WEBRip|WEB|Blu-?Ray|BDRip|BDMV|BD|DD\+[ ._-]*[0-9]\.[0-9]|DD\+|DDP[ ._-]*[0-9]\.[0-9]|DDP|DD[ ._-]*[0-9]\.[0-9]|DD|AAC[ ._-]*[0-9]\.[0-9]|AAC|E-?AC-?3|AC-?3|H\.?26[45]|x26[45]|MPEG-?[24]|VC-?1|TrueHD|REMUX|Atmos|HEVC|HDTV|IMAX|ALAC|FLAC|LPCM|Opus|EDR|HLG|SDR|UHD|ISO|AVC|AV1|VP9|PCM|MP3|HQ|[257]\.[01]\.[24]|[257]\.[01]`)
+	ed2kSubItemCN       = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*[集话期]|全\s*[0-9]+\s*[集话期]|全集|全季|整季|完结`)
+	ed2kSubItemASCII    = regexp.MustCompile(`(?i)S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3}v[0-9]+|[0-9]{1,2}x[0-9]{1,3}|Season\s*[0-9]{1,2}|S[0-9]{1,2}|Episode\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?|EP[0-9]{1,3}v[0-9]+|E[0-9]{1,3}v[0-9]+|EP[0-9]{1,3}|E[0-9]{1,3}|(?:Volume|Vol|Part|Disc|Disk|CD)\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?`)
+	ed2kIndexTokenASCII = regexp.MustCompile(`(?i)[0-9]{1,3}v[0-9]+|[0-9]{1,3}`)
 )
+
+func init() {
+	gapMetadataCN.Longest()
+	gapMetadataASCII.Longest()
+	ed2kSubItemCN.Longest()
+	ed2kSubItemASCII.Longest()
+	ed2kIndexTokenASCII.Longest()
+}
 
 // CleanDisplayTitle strips any embedded passcode snippets from a display title
 // so share passwords are never exposed in search card headings or classification.
@@ -234,6 +242,17 @@ func stripASCIIBounded(s string, re *regexp.Regexp) string {
 		}
 		leftOK := start == 0 || !isASCIIAlphaNumByte(s[start-1])
 		rightOK := end == len(s) || !isASCIIAlphaNumByte(s[end])
+		if leftOK && !rightOK {
+			for end2 := end - 1; end2 > start; end2-- {
+				if !isASCIIAlphaNumByte(s[end2]) {
+					if sub := re.FindStringIndex(s[start:end2]); sub != nil && sub[0] == 0 && sub[1] == end2-start {
+						end = end2
+						rightOK = true
+						break
+					}
+				}
+			}
+		}
 		if leftOK && rightOK {
 			b.WriteString(s[copied:start])
 			b.WriteByte(' ')

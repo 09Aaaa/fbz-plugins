@@ -581,3 +581,59 @@ func TestParseED2KSeasonEpisodeSubItemsAndDecoupledGapPasscode(t *testing.T) {
 		t.Fatalf("row B unexpected: %+v", g2[1])
 	}
 }
+
+func TestParseLongestPrefixMetadataTokensInED2KAndSameLineGap(t *testing.T) {
+	const hexA = "0123456789abcdef0123456789abcdef"
+	const hexB = "fedcba9876543210fedcba9876543210"
+	const hexC = "11111111111111111111111111111111"
+	const hexD = "22222222222222222222222222222222"
+
+	// 1. Conflicting TMDB ED2K block followed by DV, DVD, DVDRip (and other shared-prefix specs)
+	// MUST NOT treat DVD / DVDRip as new block titles when searching another TMDB full-TV.
+	ed2kDVDBlock := Message{
+		Text: "剧乙 TMDB:99999 ed2k://|file|a.mkv|100|" + hexA + "|/\n" +
+			"DV ed2k://|file|b.mkv|100|" + hexB + "|/\n" +
+			"DVD ed2k://|file|c.mkv|100|" + hexC + "|/\n" +
+			"DVDRip ed2k://|file|d.mkv|100|" + hexD + "|/",
+	}
+	if rows := Parse(ed2kDVDBlock, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+		t.Fatalf("expected DV / DVD / DVDRip ED2K lines to inherit conflicting TMDB block and be rejected, got %+v", rows)
+	}
+
+	sharedPrefixSpecs := []string{
+		"DV", "DVD", "DVDRip",
+		"HDR", "HDR10", "HDR10+",
+		"WEB", "WEBRip", "WEB-DL",
+		"BD", "BDMV", "BDRip", "BluRay",
+		"DTS", "DTS:X", "DTS-HD", "DTS-HD MA",
+		"DD", "DDP", "DD+",
+		"1080I", "1080P",
+	}
+	for _, spec := range sharedPrefixSpecs {
+		singleSpecED2K := Message{
+			Text: "剧乙 TMDB:99999 ed2k://|file|a.mkv|100|" + hexA + "|/\n" +
+				spec + " ed2k://|file|b.mkv|100|" + hexB + "|/",
+		}
+		if rows := Parse(singleSpecED2K, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+			t.Fatalf("spec %q split conflicting TMDB ED2K block: %+v", spec, rows)
+		}
+
+		// 2. Same-line multi-link: "明链A <spec> 提取码：aa11 剧乙 提取码：bb22 明链B"
+		// consumes "<spec> + aa11" on left link A and assigns bb22 + pure title "剧乙" to right link B.
+		sameLine := Message{
+			Text: "https://115cdn.com/s/swaaa111 " + spec + " 提取码：aa11 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222",
+		}
+		rows := Parse(sameLine, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+		if len(rows) != 2 {
+			t.Fatalf("spec %q expected 2 rows, got %d: %+v", spec, len(rows), rows)
+		}
+		if rows[0].URL != "https://115cdn.com/s/swaaa111" || rows[0].Password != "aa11" {
+			t.Fatalf("spec %q left link A did not get aa11: %+v", spec, rows[0])
+		}
+		if rows[1].URL != "https://115cdn.com/s/swbbb222" || rows[1].Password != "bb22" || rows[1].Title != "剧乙" ||
+			strings.Contains(rows[1].RawText, "aa11") || strings.Contains(rows[1].RawText, "bb22") ||
+			strings.Contains(strings.ToUpper(rows[1].RawText), strings.ToUpper(spec)) {
+			t.Fatalf("spec %q right link B polluted: %+v", spec, rows[1])
+		}
+	}
+}
