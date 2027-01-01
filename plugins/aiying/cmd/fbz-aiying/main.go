@@ -27,7 +27,7 @@ import (
 	"dev.09a.aiying/internal/store"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

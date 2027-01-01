@@ -44,6 +44,16 @@ type CachedResource struct {
 	ExpiresAt  time.Time
 }
 
+type CachedSearch struct {
+	CacheKey  string
+	MediaType string
+	TMDBID    string
+	ItemsJSON string
+	Total     int
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
 func Open(dir string) (*Store, error) {
 	absolute, err := filepath.Abs(dir)
 	if err != nil {
@@ -118,6 +128,17 @@ CREATE TABLE IF NOT EXISTS resource_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_resource_cache_expires ON resource_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_resource_cache_created ON resource_cache(created_at);
+CREATE TABLE IF NOT EXISTS search_cache (
+  cache_key TEXT PRIMARY KEY,
+  media_type TEXT NOT NULL,
+  tmdb_id TEXT NOT NULL,
+  items_json TEXT NOT NULL,
+  total INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_search_cache_created ON search_cache(created_at);
 `
 
 func (s *Store) LoadQuota(ctx context.Context) (aiying.Snapshot, time.Time, error) {
@@ -259,5 +280,154 @@ func (s *Store) GetResource(ctx context.Context, slug string, now time.Time) (Ca
 func (s *Store) CountResources(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resource_cache`).Scan(&count)
+	return count, err
+}
+
+func (s *Store) HasAllResources(ctx context.Context, slugs []string, now time.Time) (bool, error) {
+	if len(slugs) == 0 {
+		return true, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	unique := make([]string, 0, len(slugs))
+	seen := make(map[string]bool, len(slugs))
+	for _, slug := range slugs {
+		if slug == "" {
+			return false, nil
+		}
+		if !seen[slug] {
+			seen[slug] = true
+			unique = append(unique, slug)
+		}
+	}
+	const chunkSize = 400
+	nowUnix := now.Unix()
+	for start := 0; start < len(unique); start += chunkSize {
+		end := min(start+chunkSize, len(unique))
+		chunk := unique[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		query := "SELECT COUNT(*) FROM resource_cache WHERE slug IN ("
+		for i, slug := range chunk {
+			if i > 0 {
+				query += ","
+			}
+			query += "?"
+			args = append(args, slug)
+		}
+		query += ") AND expires_at > ?"
+		args = append(args, nowUnix)
+
+		var found int
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&found); err != nil {
+			return false, err
+		}
+		if found != len(chunk) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (s *Store) PutSearchCache(ctx context.Context, entry CachedSearch, now time.Time) error {
+	return s.putSearchCacheWithLimit(ctx, entry, now, MaxCacheEntries)
+}
+
+func (s *Store) putSearchCacheWithLimit(ctx context.Context, entry CachedSearch, now time.Time, maxEntries int) error {
+	if entry.CacheKey == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if maxEntries <= 0 {
+		maxEntries = MaxCacheEntries
+	}
+	created := entry.CreatedAt
+	if created.IsZero() {
+		created = now
+	}
+	expires := entry.ExpiresAt
+	if expires.IsZero() {
+		expires = created.Add(DefaultCacheTTL)
+	}
+	itemsJSON := entry.ItemsJSON
+	if itemsJSON == "" {
+		itemsJSON = "[]"
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM search_cache WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return err
+	}
+
+	const upsertSQL = `
+INSERT INTO search_cache (
+  cache_key, media_type, tmdb_id, items_json, total, created_at, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+  media_type=excluded.media_type,
+  tmdb_id=excluded.tmdb_id,
+  items_json=excluded.items_json,
+  total=excluded.total,
+  created_at=excluded.created_at,
+  expires_at=excluded.expires_at`
+
+	if _, err := tx.ExecContext(ctx, upsertSQL,
+		entry.CacheKey, entry.MediaType, entry.TMDBID, itemsJSON, entry.Total,
+		created.Unix(), expires.Unix(),
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM search_cache WHERE cache_key IN (
+		SELECT cache_key FROM search_cache
+		ORDER BY created_at DESC, cache_key DESC
+		LIMIT -1 OFFSET ?
+	)`, maxEntries); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) GetSearchCache(ctx context.Context, cacheKey string, now time.Time) (CachedSearch, bool, error) {
+	if cacheKey == "" {
+		return CachedSearch{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var entry CachedSearch
+	var createdUnix, expiresUnix int64
+	err := s.db.QueryRowContext(ctx, `SELECT
+		cache_key, media_type, tmdb_id, items_json, total, created_at, expires_at
+		FROM search_cache WHERE cache_key = ?`, cacheKey).Scan(
+		&entry.CacheKey, &entry.MediaType, &entry.TMDBID, &entry.ItemsJSON, &entry.Total,
+		&createdUnix, &expiresUnix,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CachedSearch{}, false, nil
+	}
+	if err != nil {
+		return CachedSearch{}, false, err
+	}
+	entry.CreatedAt = time.Unix(createdUnix, 0).UTC()
+	entry.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
+	if expiresUnix <= now.Unix() {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM search_cache WHERE cache_key = ? AND expires_at <= ?`, cacheKey, now.Unix())
+		return CachedSearch{}, false, nil
+	}
+	return entry, true, nil
+}
+
+func (s *Store) CountSearchCache(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM search_cache`).Scan(&count)
 	return count, err
 }

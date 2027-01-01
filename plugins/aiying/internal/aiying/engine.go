@@ -344,7 +344,8 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 			return out, err
 		}
 		if previous != nil && pageNumber.ReplaceAllString(m.Text, "") == pageNumber.ReplaceAllString(previous.Text, "") &&
-			slices.Equal(m.Entities, previous.Entities) {
+			slices.Equal(m.Entities, previous.Entities) &&
+			slices.Equal(resourceButtonURLs(m.Buttons), resourceButtonURLs(previous.Buttons)) {
 			break
 		}
 		if declared := firstMatch(pageNumber, m.Text); declared != "" || previous != nil {
@@ -375,6 +376,16 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 		previous = &m
 	}
 	return out, nil
+}
+
+func resourceButtonURLs(buttons []Button) []string {
+	var out []string
+	for _, b := range buttons {
+		if b.URL != "" && hasResourceLink(b.URL) {
+			out = append(out, b.URL)
+		}
+	}
+	return out
 }
 
 func nextButton(m Message, page int) (Button, string, bool) {

@@ -588,6 +588,19 @@ func TestFindReplyAscendingAndIgnoresURLButtons(t *testing.T) {
 	if !ok || got3.ID != 101 {
 		t.Fatalf("pagination callback button did not match: %+v ok=%v", got3, ok)
 	}
+
+	// 5. Message with a resource KeyboardButtonURL (e.g. 115 link) IS terminal and preserves Button.URL,
+	//    while non-resource URL buttons stay stripped of URL.
+	resButtonMarkup := &tg.ReplyInlineMarkup{
+		Rows: []*tg.KeyboardButtonRow{{Buttons: []tg.KeyboardButton{
+			&tg.KeyboardButtonURL{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/inception115"},
+			&tg.KeyboardButtonURL{Text: "加入频道", URL: "https://t.me/example"},
+		}}},
+	}
+	got4, ok := findReply([]tg.Message{mkMsg(101, "🎬 盗梦空间 (2010)\n📦 大小：18.5GB\n🏷 4K HDR 中字", resButtonMarkup)}, botID, 100, nil)
+	if !ok || got4.ID != 101 || len(got4.Buttons) != 2 || got4.Buttons[0].URL != "https://115cdn.com/s/inception115" || got4.Buttons[1].URL != "" {
+		t.Fatalf("resource URL button snapshot mismatch: got=%+v ok=%v", got4, ok)
+	}
 }
 
 func TestConnectTimeoutBounds(t *testing.T) {

@@ -97,12 +97,21 @@ var (
 	reBilingual  = regexp.MustCompile(`中英双语|双语字幕|中英|双语`)
 	reSimpTrad   = regexp.MustCompile(`简繁|繁简`)
 	reChineseSub = regexp.MustCompile(`中字|中文字幕|国语中字|简体|繁体`)
-	reOngoingTag = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集`)
-	reTotalTag   = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
+	reOngoingTag   = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集`)
+	reTotalTag     = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
+	reStandardSize = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|TB|GB|MB|T|G|M))(?:$|[^a-z0-9])`)
 )
 
+func extractSizeText(text string) string {
+	m := reStandardSize.FindStringSubmatch(text)
+	if len(m) > 1 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
 func extractTags(c aiying.Candidate, mediaType string) []ResourceTag {
-	text := strings.TrimSpace(c.Title + " " + c.RawText + " " + c.Quality)
+	text := strings.TrimSpace(c.Title + " " + c.Size + " " + c.RawText + " " + c.Quality)
 	tags := make([]ResourceTag, 0, 8)
 	seen := map[string]bool{}
 	add := func(category, label, tone string) {

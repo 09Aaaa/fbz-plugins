@@ -20,7 +20,7 @@ type Entity struct {
 	Label, URL string
 	Offset     int
 }
-type Button struct{ Text, Data string }
+type Button struct{ Text, Data, URL string }
 type Message struct {
 	ID       int32
 	Text     string
@@ -67,6 +67,15 @@ var (
 	ed2kSubItemCN       = regexp.MustCompile(`第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[-~–—]\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|第\s*(?:[0-9]{1,3}|[零一二两三四五六七八九十百]+)\s*[季集话期]|更(?:新)?至\s*(?:第\s*)?[0-9]+\s*[集话期]|全\s*[0-9]+\s*[集话期]|全集|全季|整季|完结`)
 	ed2kSubItemASCII    = regexp.MustCompile(`(?i)S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}v[0-9]+|S[0-9]{1,2}[ ._-]*EP[0-9]{1,3}|S[0-9]{1,2}[ ._-]*E[0-9]{1,3}|[0-9]{1,2}x[0-9]{1,3}v[0-9]+|[0-9]{1,2}x[0-9]{1,3}|Season\s*[0-9]{1,2}|S[0-9]{1,2}|Episode\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?|EP[0-9]{1,3}v[0-9]+|E[0-9]{1,3}v[0-9]+|EP[0-9]{1,3}|E[0-9]{1,3}|(?:Volume|Vol|Part|Disc|Disk|CD)\s*[._-]?\s*[0-9]{1,3}(?:v[0-9]+)?`)
 	ed2kIndexTokenASCII = regexp.MustCompile(`(?i)[0-9]{1,3}v[0-9]+|[0-9]{1,3}`)
+	anyURLPattern       = regexp.MustCompile(`(?i)(?:https?://|ed2k://|magnet:\?)[^\s<>"'\x60，。；【】]*`)
+	genericAnchorExact  = regexp.MustCompile(`(?i)^(?:(?:115|阿里云?|夸克|百度|迅雷|天翼|移动|联通|UC)?\s*(?:网盘|云盘|资源|分享|下载|播放|观看)?\s*(?:链接|地址|资源|分享|下载|直链)|(?:115|ed2k|magnet|磁力|电驴)\s*(?:网盘|云盘|链接|地址|资源|分享|下载)?|(?:点击|点此|立即|马上|一键)?\s*(?:获取|查看|打开|下载|转存|保存|进入|前往|直达)(?:\s*(?:链接|地址|资源|网盘))?|(?:share|download|open|get|view|pan|cloud|resource|magnet|ed2k|115)?\s*link|click\s*here|download|open|view)$`)
+	paginationSnippet   = regexp.MustCompile(`(?i)第\s*[0-9]+\s*(?:/\s*[0-9]+\s*)?页|共\s*[0-9]+\s*(?:页|条|个(?:结果|资源)?)|page\s*[0-9]+(?:\s*/\s*[0-9]+)?`)
+	remainingSnippet    = regexp.MustCompile(`(?:本月|今日|今天|当日)剩余(?:搜索)?(?:次数|额度|配额)\s*[：:]\s*[0-9]+(?:\s*次)?`)
+	cardTitleKeyPrefix  = regexp.MustCompile(`(?i)^(?:片名|名称|标题|剧名|影名|影片|资源名|作品名?|title|name)\s*[:：=]\s*`)
+	cardSpecKeyPrefix   = regexp.MustCompile(`(?i)^(?:规格|画质|分辨率|清晰度|标签|tags?|质量|格式|编码|视频编码|音轨|音频|声道|字幕|语言|状态|更新|集数|季数|季集|更至|版本)\s*[:：=]\s*`)
+	cardSizeKeyPrefix   = regexp.MustCompile(`(?i)^(?:大小|体积|文件大小|容量|size)\s*[:：=]\s*`)
+	cardMetaKeyPrefix   = regexp.MustCompile(`(?i)^(?:年份|年代|上映|评分|豆瓣|imdb|tmdb(?:[\s_-]*id)?|类型|分类|地区|国家|时长|片长|简介|剧情|链接|网盘|地址|资源|分享者|来源|备注|说明|发布|日期|时间)\s*[:：=]\s*`)
+	cardSkipRawPrefix   = regexp.MustCompile(`(?i)^(?:简介|剧情)\s*[:：=]`)
 )
 
 func init() {
@@ -77,12 +86,153 @@ func init() {
 	ed2kIndexTokenASCII.Longest()
 }
 
-// CleanDisplayTitle strips any embedded passcode snippets from a display title
-// so share passwords are never exposed in search card headings or classification.
+// CleanDisplayTitle strips any embedded resource/HTTP URLs and passcode snippets
+// from a display title so raw links and share passwords are never exposed in
+// search card headings, RawText, or classification.
 func CleanDisplayTitle(title string) string {
-	cleaned := passcodeStrip.ReplaceAllString(title, " ")
+	cleaned := resourceLinks.ReplaceAllString(title, " ")
+	cleaned = anyURLPattern.ReplaceAllString(cleaned, " ")
+	cleaned = passcodeStrip.ReplaceAllString(cleaned, " ")
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
 	return strings.Trim(cleaned, " -|/:：,，;；")
+}
+
+func isDecorativeEdgeRune(r rune) bool {
+	if unicode.IsSpace(r) || r == '\uFE0F' || r == '\uFE0E' || r == '\u200D' {
+		return true
+	}
+	if unicode.IsLetter(r) || unicode.IsNumber(r) {
+		return false
+	}
+	switch r {
+	case '[', ']', '(', ')', '【', '】', '（', '）', '《', '》', '「', '」', '『', '』', '+':
+		return false
+	}
+	if r > unicode.MaxASCII {
+		return true
+	}
+	return strings.ContainsRune("-|/:,;•·", r)
+}
+
+func trimDecorativeEdges(s string) string {
+	return strings.TrimFunc(s, isDecorativeEdgeRune)
+}
+
+func trimNonAlphaNum(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+}
+
+func isGenericAnchorText(s string) bool {
+	cleaned := trimNonAlphaNum(CleanDisplayTitle(s))
+	if cleaned == "" {
+		return true
+	}
+	return genericAnchorExact.MatchString(cleaned)
+}
+
+func isCardBoilerplateLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || !hasAlphaNumRune(trimmed) {
+		return true
+	}
+	rest := paginationSnippet.ReplaceAllString(trimmed, " ")
+	rest = remainingSnippet.ReplaceAllString(rest, " ")
+	return !hasAlphaNumRune(rest)
+}
+
+func isCardContinuationLine(line string) bool {
+	cleaned := trimDecorativeEdges(CleanDisplayTitle(line))
+	if cleaned == "" {
+		return false
+	}
+	if cardSpecKeyPrefix.MatchString(cleaned) || cardSizeKeyPrefix.MatchString(cleaned) || cardMetaKeyPrefix.MatchString(cleaned) {
+		return true
+	}
+	if isGapMetadataOnly(cleaned) {
+		return true
+	}
+	if tmdbLabel.MatchString(cleaned) {
+		withoutTMDB := tmdbLabel.ReplaceAllString(cleaned, " ")
+		if !hasAlphaNumRune(withoutTMDB) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTMDBValidationTags(raw string) string {
+	matches := tmdbLabel.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(matches))
+	parts := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) > 1 && m[1] != "" && !seen[m[1]] {
+			seen[m[1]] = true
+			parts = append(parts, "TMDB:"+m[1])
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func summarizeCardLines(cardLines []string) (displayTitle, rawContext, validationTMDB string) {
+	if len(cardLines) == 0 {
+		return "", "", ""
+	}
+	tmdbRaw := strings.Join(cardLines, "\n")
+	validationTMDB = extractTMDBValidationTags(tmdbRaw)
+
+	if len(cardLines) == 1 {
+		cleaned := trimDecorativeEdges(CleanDisplayTitle(cardLines[0]))
+		if cleaned == "" || isGenericAnchorText(cleaned) {
+			return "", "", validationTMDB
+		}
+		if loc := cardTitleKeyPrefix.FindStringIndex(cleaned); loc != nil {
+			if val := trimDecorativeEdges(cleaned[loc[1]:]); val != "" {
+				return val, cleaned, validationTMDB
+			}
+		}
+		return cleaned, cleaned, validationTMDB
+	}
+
+	var titleParts []string
+	var rawParts []string
+	for _, rawLine := range cardLines {
+		cleaned := trimDecorativeEdges(CleanDisplayTitle(rawLine))
+		if cleaned == "" || isGenericAnchorText(cleaned) {
+			continue
+		}
+		if !cardSkipRawPrefix.MatchString(cleaned) {
+			rawParts = append(rawParts, cleaned)
+		}
+		switch {
+		case cardTitleKeyPrefix.MatchString(cleaned):
+			if val := trimDecorativeEdges(cardTitleKeyPrefix.ReplaceAllString(cleaned, "")); val != "" && !isGenericAnchorText(val) {
+				titleParts = append(titleParts, val)
+			}
+		case cardSpecKeyPrefix.MatchString(cleaned):
+			if val := trimDecorativeEdges(cardSpecKeyPrefix.ReplaceAllString(cleaned, "")); val != "" && !isGenericAnchorText(val) {
+				titleParts = append(titleParts, val)
+			}
+		case cardSizeKeyPrefix.MatchString(cleaned), cardMetaKeyPrefix.MatchString(cleaned):
+			// Size and auxiliary metadata stay in rawParts for SizeText/TMDB/tag extraction
+			// without cluttering the display title.
+		default:
+			titleParts = append(titleParts, cleaned)
+		}
+	}
+
+	for _, part := range titleParts {
+		displayTitle = mergeED2KBlockHeading(displayTitle, part)
+	}
+	rawContext = buildContextText(rawParts...)
+	if displayTitle == "" {
+		displayTitle = rawContext
+	}
+	return displayTitle, rawContext, validationTMDB
 }
 
 func extractPasscode(text string) string {
@@ -425,8 +575,9 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 	consumedPasscodeLines := make([]bool, len(lines))
 
 	var found []located
-	buildCandidate := func(blockPrefix, label, link, extra, explicitPass string) (Candidate, uint64, string, bool) {
-		blockPrefix = strings.TrimSpace(blockPrefix)
+	buildCandidate := func(blockTitle, blockRaw, label, link, extra, explicitPass, validationExtra string) (Candidate, uint64, string, bool) {
+		blockTitle = strings.TrimSpace(blockTitle)
+		blockRaw = strings.TrimSpace(blockRaw)
 		label = strings.TrimSpace(label)
 		extra = strings.TrimSpace(extra)
 		c := Candidate{}
@@ -434,6 +585,12 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		var ed2kHash string
 		var magnetDN string
 		lowerLink := strings.ToLower(link)
+
+		cleanBlockTitle := CleanDisplayTitle(blockTitle)
+		cleanBlockRaw := CleanDisplayTitle(blockRaw)
+		cleanLabel := trimDecorativeEdges(CleanDisplayTitle(label))
+		cleanExtra := CleanDisplayTitle(extra)
+		labelIsGeneric := cleanLabel == "" || isGenericAnchorText(cleanLabel)
 
 		if strings.HasPrefix(lowerLink, "ed2k://") {
 			name, size, normURL, hash, ok := parseED2KLink(link)
@@ -449,12 +606,16 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			}
 			c.Kind, c.URL = "magnet", link
 			magnetDN = extractMagnetDN(link)
-			c.Title = CleanDisplayTitle(label)
+			if !labelIsGeneric {
+				c.Title = cleanLabel
+			} else if cleanBlockTitle != "" && !isGenericAnchorText(cleanBlockTitle) {
+				c.Title = cleanBlockTitle
+			}
 			if c.Title == "" {
 				c.Title = CleanDisplayTitle(magnetDN)
 			}
-			if c.Title == "" && extra != "" {
-				c.Title = CleanDisplayTitle(extra)
+			if c.Title == "" && cleanExtra != "" && !isGenericAnchorText(cleanExtra) {
+				c.Title = cleanExtra
 			}
 		} else {
 			if !strings.Contains(link, "://") {
@@ -469,28 +630,46 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if c.Password == "" && explicitPass != "" && publicSharePasscode.MatchString(explicitPass) {
 				c.Password = explicitPass
 			}
-			c.Title = CleanDisplayTitle(label)
-			if c.Title == "" && extra != "" {
-				c.Title = CleanDisplayTitle(extra)
+			if !labelIsGeneric {
+				c.Title = cleanLabel
+			} else if cleanBlockTitle != "" && !isGenericAnchorText(cleanBlockTitle) {
+				c.Title = cleanBlockTitle
+			}
+			if c.Title == "" && cleanExtra != "" && !isGenericAnchorText(cleanExtra) {
+				c.Title = cleanExtra
 			}
 		}
 
-		// Strip passcodes BEFORE media-type, TMDB, quality/size classification and RawText capture.
-		cleanPrefix := CleanDisplayTitle(blockPrefix)
-		cleanLabel := CleanDisplayTitle(label)
-		cleanExtra := CleanDisplayTitle(extra)
+		// Strip URLs and passcodes BEFORE media-type, TMDB, quality/size classification and RawText capture.
 		cleanDN := CleanDisplayTitle(magnetDN)
 		titleForContext := c.Title
 		if c.Kind != "ed2k" {
 			titleForContext = CleanDisplayTitle(c.Title)
 		}
 
-		contextText := buildContextText(cleanPrefix, cleanLabel, titleForContext, cleanDN, cleanExtra)
+		var contextText string
+		if !labelIsGeneric {
+			if cleanBlockRaw != "" {
+				contextText = buildContextText(cleanBlockRaw, cleanLabel, titleForContext, cleanDN, cleanExtra)
+			} else {
+				contextText = buildContextText(cleanBlockTitle, cleanLabel, titleForContext, cleanDN, cleanExtra)
+			}
+		} else {
+			if cleanBlockRaw != "" {
+				contextText = buildContextText(cleanBlockRaw, cleanDN, cleanExtra)
+			} else {
+				contextText = buildContextText(cleanBlockTitle, titleForContext, cleanDN, cleanExtra)
+			}
+			if contextText == "" {
+				contextText = buildContextText(cleanLabel)
+			}
+		}
 		c.RawText = contextText
-		if !matchesTitle(contextText, q) {
+		validationText := buildContextText(contextText, validationExtra, extractTMDBValidationTags(label), extractTMDBValidationTags(extra), extractTMDBValidationTags(magnetDN))
+		if !matchesTitle(validationText, q) {
 			return Candidate{}, 0, "", false
 		}
-		if !matchScope(&c, contextText, q, allowPack) || (!fullTV && c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
+		if !matchScope(&c, validationText, q, allowPack) || (!fullTV && c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
 			return Candidate{}, 0, "", false
 		}
 		c.Quality = qualityLabel.FindString(contextText)
@@ -500,8 +679,8 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		return c, ed2kBytes, ed2kHash, true
 	}
 
-	add := func(blockPrefix, label, link, extra, explicitPass string, offset int) {
-		if c, _, _, ok := buildCandidate(blockPrefix, label, link, extra, explicitPass); ok {
+	add := func(blockTitle, blockRaw, label, link, extra, explicitPass, validationExtra string, offset int) {
+		if c, _, _, ok := buildCandidate(blockTitle, blockRaw, label, link, extra, explicitPass, validationExtra); ok {
 			found = append(found, located{c, offset})
 		}
 	}
@@ -547,7 +726,7 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		if is115Link(e.URL) {
 			pass = extractPasscode(e.Label)
 		}
-		add("", CleanDisplayTitle(e.Label), e.URL, "", pass, e.Offset)
+		add("", "", CleanDisplayTitle(e.Label), e.URL, "", pass, extractTMDBValidationTags(e.Label), e.Offset)
 	}
 
 	// 2. Build unified, strictly sorted, non-overlapping lineLinks[i] combining TextURL entities and plain URLs.
@@ -656,9 +835,29 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 	var ed2kOffset int
 	ed2kBlockActive := false
 	ed2kBlockHeading := ""
-	currentHeading := ""
+	ed2kBlockRaw := ""
+	ed2kBlockTMDB := ""
+	var cardLines []string
+	var lastCardLines []string
+	cardConsumed := false
+	sawBlankInCard := false
 	pendingHeadingPasscode := ""
-	multiEntityPrefix := make(map[int]string)
+	bodyHasAnyLinks := len(unanchoredEntities) > 0
+	bodyBlockCount := 0
+	var singleBlockFallbackLines []string
+	type multiEntityCtx struct {
+		title string
+		raw   string
+		tmdb  string
+	}
+	multiEntityPrefix := make(map[int]multiEntityCtx)
+
+	resetCard := func() {
+		cardLines = nil
+		cardConsumed = false
+		sawBlankInCard = false
+		pendingHeadingPasscode = ""
+	}
 
 	flushED2KGroup := func() {
 		if len(ed2kGroup) == 0 {
@@ -745,6 +944,8 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		flushED2KGroup()
 		ed2kBlockActive = false
 		ed2kBlockHeading = ""
+		ed2kBlockRaw = ""
+		ed2kBlockTMDB = ""
 	}
 
 	// 3. Process lines sequentially with exclusive neighbor-to-neighbor gap segmentation.
@@ -756,15 +957,44 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 				continue
 			}
 			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || consumedPasscodeLines[i] || isPasscodeOnlyLine(trimmed) {
-				currentHeading = ""
-				pendingHeadingPasscode = ""
-			} else {
-				pendingHeadingPasscode = extractPasscode(trimmed)
-				currentHeading = CleanDisplayTitle(trimmed)
+			if trimmed == "" {
+				if cardConsumed {
+					resetCard()
+				} else if len(cardLines) > 0 {
+					sawBlankInCard = true
+				}
+				continue
 			}
+			if consumedPasscodeLines[i] {
+				resetCard()
+				continue
+			}
+			if isPasscodeOnlyLine(trimmed) {
+				if !cardConsumed && len(cardLines) > 0 {
+					if pass := extractPasscode(trimmed); pass != "" {
+						pendingHeadingPasscode = pass
+					}
+				} else {
+					resetCard()
+				}
+				continue
+			}
+			if isCardBoilerplateLine(trimmed) {
+				continue
+			}
+			if cardConsumed {
+				resetCard()
+			} else if sawBlankInCard && len(cardLines) > 0 && !isCardContinuationLine(trimmed) {
+				resetCard()
+			}
+			sawBlankInCard = false
+			if pass := extractPasscode(trimmed); pass != "" {
+				pendingHeadingPasscode = pass
+			}
+			cardLines = append(cardLines, trimmed)
 			continue
 		}
+		bodyHasAnyLinks = true
 
 		lineHasOnlyED2K := true
 		for _, lk := range links {
@@ -863,30 +1093,40 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 		}
 
 		if lineHasOnlyED2K {
+			cardTitle, cardRaw, cardTMDB := summarizeCardLines(cardLines)
 			for k, lk := range links {
 				inlineLabel := localPrefixes[k]
 				extra := linkExtras[k]
 				if !ed2kBlockActive {
-					// Merge tightly adjacent standalone currentHeading with the first ED2K link's
+					// Merge tightly adjacent standalone card heading with the first ED2K link's
 					// inline prefix label BEFORE filtering so all subsequent bare ED2K lines inherit both.
 					ed2kBlockActive = true
-					ed2kBlockHeading = mergeED2KBlockHeading(currentHeading, inlineLabel)
-					currentHeading = ""
-					pendingHeadingPasscode = ""
+					ed2kBlockHeading = mergeED2KBlockHeading(cardTitle, inlineLabel)
+					ed2kBlockRaw = buildContextText(cardRaw, inlineLabel)
+					ed2kBlockTMDB = buildContextText(cardTMDB, extractTMDBValidationTags(inlineLabel))
+					if len(cardLines) > 0 {
+						lastCardLines = append([]string(nil), cardLines...)
+					} else if inlineLabel != "" {
+						singleBlockFallbackLines = append(singleBlockFallbackLines, inlineLabel)
+					}
+					bodyBlockCount++
+					resetCard()
 				} else if isNewED2KBlockHeading(inlineLabel) {
 					// Already in an ED2K block, but this link carries an explicit new inline heading,
 					// media-type tag, or TMDB identifier: close the previous group and switch the
 					// active block heading BEFORE filtering so subsequent bare lines inherit the new block.
 					flushED2KGroup()
 					ed2kBlockHeading = CleanDisplayTitle(inlineLabel)
-					currentHeading = ""
-					pendingHeadingPasscode = ""
+					ed2kBlockRaw = ed2kBlockHeading
+					ed2kBlockTMDB = extractTMDBValidationTags(inlineLabel)
+					bodyBlockCount++
+					resetCard()
 				}
 				effLabel := inlineLabel
 				if effLabel == "" {
 					effLabel = ed2kBlockHeading
 				}
-				if c, sz, hash, ok := buildCandidate(ed2kBlockHeading, effLabel, lk.url, extra, ""); ok {
+				if c, sz, hash, ok := buildCandidate(ed2kBlockHeading, ed2kBlockRaw, effLabel, lk.url, extra, "", ed2kBlockTMDB); ok {
 					if len(ed2kGroup) == 0 {
 						ed2kHeading = ed2kBlockHeading
 						ed2kOffset = lk.absOffset
@@ -897,58 +1137,106 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			continue
 		}
 
+		cardTitle, cardRaw, cardTMDB := summarizeCardLines(cardLines)
 		lineHadInlineLabel := false
 		sameLineHeading := ""
+		sameLineRaw := ""
+		sameLineTMDB := ""
 		for k, lk := range links {
-			inlineLabel := localPrefixes[k]
+			rawInlineLabel := localPrefixes[k]
+			inlineLabel := trimDecorativeEdges(rawInlineLabel)
+			inlineSubstantive := inlineLabel != "" && !isGenericAnchorText(inlineLabel)
 			extra := linkExtras[k]
 			pass := linkPasses[k]
 
 			if lk.isMultiStart {
-				if inlineLabel != "" {
+				if inlineSubstantive {
 					lineHadInlineLabel = true
-					multiEntityPrefix[lk.entityID] = inlineLabel
-				} else if currentHeading != "" {
-					multiEntityPrefix[lk.entityID] = currentHeading
+					multiEntityPrefix[lk.entityID] = multiEntityCtx{
+						title: inlineLabel,
+						raw:   inlineLabel,
+						tmdb:  extractTMDBValidationTags(rawInlineLabel),
+					}
+				} else if cardTitle != "" || cardRaw != "" {
+					multiEntityPrefix[lk.entityID] = multiEntityCtx{
+						title: cardTitle,
+						raw:   cardRaw,
+						tmdb:  cardTMDB,
+					}
 				}
 				pendingHeadingPasscode = ""
 				continue
 			}
 
 			if lk.isEntity {
-				lineHadInlineLabel = true
-				cleanEntityLabel := CleanDisplayTitle(lk.label)
-				blockPrefix := inlineLabel
-				if lk.isMultiEnd {
-					blockPrefix = multiEntityPrefix[lk.entityID]
-				} else if blockPrefix == "" && currentHeading != "" {
-					blockPrefix = currentHeading
+				cleanEntityLabel := trimDecorativeEdges(CleanDisplayTitle(lk.label))
+				entitySubstantive := cleanEntityLabel != "" && !isGenericAnchorText(cleanEntityLabel)
+				if inlineSubstantive || entitySubstantive {
+					lineHadInlineLabel = true
 				}
-				if pass == "" && is115Link(lk.url) && inlineLabel == "" && pendingHeadingPasscode != "" {
+				var blockTitle, blockRaw, blockTMDB string
+				if lk.isMultiEnd {
+					ctx := multiEntityPrefix[lk.entityID]
+					blockTitle, blockRaw, blockTMDB = ctx.title, ctx.raw, ctx.tmdb
+				} else if inlineSubstantive {
+					blockTitle = inlineLabel
+					blockRaw = inlineLabel
+					blockTMDB = extractTMDBValidationTags(rawInlineLabel)
+				} else if cardTitle != "" || cardRaw != "" {
+					blockTitle, blockRaw, blockTMDB = cardTitle, cardRaw, cardTMDB
+					if !cardConsumed {
+						bodyBlockCount++
+						lastCardLines = append([]string(nil), cardLines...)
+					}
+					cardConsumed = true
+				} else if sameLineHeading != "" {
+					blockTitle, blockRaw, blockTMDB = sameLineHeading, sameLineRaw, sameLineTMDB
+				}
+				if pass == "" && is115Link(lk.url) && !inlineSubstantive && pendingHeadingPasscode != "" {
 					pass = pendingHeadingPasscode
 					pendingHeadingPasscode = ""
 				} else {
 					pendingHeadingPasscode = ""
 				}
-				if combined := mergeED2KBlockHeading(blockPrefix, cleanEntityLabel); combined != "" {
-					sameLineHeading = combined
+				if inlineSubstantive || entitySubstantive {
+					if !cardConsumed && cardTitle == "" {
+						bodyBlockCount++
+					}
+					if combined := mergeED2KBlockHeading(blockTitle, func() string {
+						if entitySubstantive {
+							return cleanEntityLabel
+						}
+						return ""
+					}()); combined != "" {
+						sameLineHeading = combined
+						sameLineRaw = buildContextText(blockRaw, cleanEntityLabel)
+						sameLineTMDB = buildContextText(blockTMDB, extractTMDBValidationTags(lk.label))
+						singleBlockFallbackLines = append(singleBlockFallbackLines, combined)
+					}
 				}
-				add(blockPrefix, cleanEntityLabel, lk.url, extra, pass, lk.absOffset)
+				add(blockTitle, blockRaw, cleanEntityLabel, lk.url, extra, pass, buildContextText(blockTMDB, extractTMDBValidationTags(lk.label)), lk.absOffset)
 				continue
 			}
 
-			if inlineLabel != "" {
+			if inlineSubstantive {
 				lineHadInlineLabel = true
 			}
-			label := inlineLabel
-			blockPrefix := ""
-			if label == "" {
-				if currentHeading != "" {
-					label = currentHeading
-					blockPrefix = currentHeading
+			label := ""
+			blockTitle := ""
+			blockRaw := ""
+			blockTMDB := ""
+			if !inlineSubstantive {
+				if cardTitle != "" || cardRaw != "" {
+					label = cardTitle
+					blockTitle, blockRaw, blockTMDB = cardTitle, cardRaw, cardTMDB
+					if !cardConsumed {
+						bodyBlockCount++
+						lastCardLines = append([]string(nil), cardLines...)
+					}
+					cardConsumed = true
 				} else if sameLineHeading != "" {
 					label = sameLineHeading
-					blockPrefix = sameLineHeading
+					blockTitle, blockRaw, blockTMDB = sameLineHeading, sameLineRaw, sameLineTMDB
 				}
 				if pass == "" && is115Link(lk.url) && pendingHeadingPasscode != "" {
 					pass = pendingHeadingPasscode
@@ -957,20 +1245,87 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 					pendingHeadingPasscode = ""
 				}
 			} else {
-				if strings.HasPrefix(strings.ToLower(lk.url), "ed2k://") && currentHeading != "" {
-					blockPrefix = mergeED2KBlockHeading(currentHeading, label)
+				label = inlineLabel
+				blockTMDB = extractTMDBValidationTags(rawInlineLabel)
+				if strings.HasPrefix(strings.ToLower(lk.url), "ed2k://") && cardTitle != "" {
+					blockTitle = mergeED2KBlockHeading(cardTitle, label)
+					blockRaw = buildContextText(cardRaw, label)
+					blockTMDB = buildContextText(cardTMDB, blockTMDB)
 				}
+				bodyBlockCount++
 				pendingHeadingPasscode = ""
 				sameLineHeading = label
+				sameLineRaw = label
+				sameLineTMDB = blockTMDB
+				singleBlockFallbackLines = append(singleBlockFallbackLines, label)
 			}
-			add(blockPrefix, label, lk.url, extra, pass, lk.absOffset)
+			add(blockTitle, blockRaw, label, lk.url, extra, pass, blockTMDB, lk.absOffset)
 		}
 		if lineHadInlineLabel {
-			currentHeading = ""
-			pendingHeadingPasscode = ""
+			resetCard()
 		}
 	}
 	flushED2KGroup()
+
+	// 4. Process Telegram inline keyboard URL buttons (KeyboardButtonURL) with sanitized block context.
+	hasURLButtons := slices.ContainsFunc(m.Buttons, func(b Button) bool {
+		return b.URL != "" && hasResourceLink(b.URL)
+	})
+	if hasURLButtons {
+		var btnLines []string
+		var btnPasscode string
+		if !bodyHasAnyLinks {
+			// Single-card message whose download link(s) live in reply_markup URL buttons.
+			for _, rawLine := range lines {
+				trimmed := strings.TrimSpace(rawLine)
+				if trimmed == "" || isCardBoilerplateLine(trimmed) {
+					continue
+				}
+				if isPasscodeOnlyLine(trimmed) {
+					if p := extractPasscode(trimmed); p != "" && btnPasscode == "" {
+						btnPasscode = p
+					}
+					continue
+				}
+				if p := extractPasscode(trimmed); p != "" && btnPasscode == "" {
+					btnPasscode = p
+				}
+				btnLines = append(btnLines, trimmed)
+			}
+		} else if len(cardLines) > 0 && !cardConsumed {
+			btnLines = cardLines
+			btnPasscode = pendingHeadingPasscode
+		} else if bodyBlockCount <= 1 {
+			if len(lastCardLines) > 0 {
+				btnLines = lastCardLines
+			} else if len(singleBlockFallbackLines) > 0 {
+				btnLines = singleBlockFallbackLines
+			}
+		}
+		btnCardTitle, btnCardRaw, btnCardTMDB := summarizeCardLines(btnLines)
+		for idx, b := range m.Buttons {
+			if b.URL == "" || !hasResourceLink(b.URL) {
+				continue
+			}
+			cleanBtnText := trimDecorativeEdges(CleanDisplayTitle(b.Text))
+			label := ""
+			if cleanBtnText != "" && !isGenericAnchorText(cleanBtnText) {
+				if btnCardTitle != "" {
+					label = mergeED2KBlockHeading(btnCardTitle, cleanBtnText)
+				} else {
+					label = cleanBtnText
+				}
+			}
+			pass := ""
+			if is115Link(b.URL) {
+				pass = extractPasscode(b.Text)
+				if pass == "" {
+					pass = btnPasscode
+				}
+			}
+			add(btnCardTitle, btnCardRaw, label, b.URL, "", pass, buildContextText(btnCardTMDB, extractTMDBValidationTags(b.Text)), len(m.Text)+idx+1)
+		}
+	}
 
 	slices.SortStableFunc(found, func(a, b located) int { return a.offset - b.offset })
 	out := make([]Candidate, 0, len(found))

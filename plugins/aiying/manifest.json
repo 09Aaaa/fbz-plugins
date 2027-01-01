@@ -1,7 +1,7 @@
 {
   "id": "dev.09a.aiying",
   "name": "爱影 (AiYing) 资源补全与订阅",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://127.0.0.1:19210/dispatch",
@@ -12,8 +12,8 @@
       "aarch64-unknown-linux-gnu": "bin/fbz-aiying-linux-arm64"
     },
     "sha256": {
-      "x86_64-unknown-linux-gnu": "19d6fdaa0de40b865fe16dcd4e4bc51e9cd8677085bacd83267bfc8710bc8214",
-      "aarch64-unknown-linux-gnu": "a61b91dd858c87180575d934ee83a59f3c96a5d497d68fef371f03dbfef1bc6a"
+      "x86_64-unknown-linux-gnu": "461a6558298388aa99f7dbf8229dded7faefa8500d5fcd479b017457923233b7",
+      "aarch64-unknown-linux-gnu": "4b61332c921d47a822fc90932426f08915726cdc17d94ad8821e37ac7aa51714"
     }
   },
   "permissions": [
@@ -140,6 +140,26 @@
       "type": "boolean",
       "group": "搜索与限流",
       "default": true
+    },
+    {
+      "key": "search_cache_ttl_hours",
+      "label": "命中缓存时长（小时）",
+      "type": "number",
+      "group": "搜索与限流",
+      "default": 24,
+      "min": 0,
+      "max": 168,
+      "helpText": "命中结果的本地搜索缓存有效小时数（1-168），填 0 关闭命中缓存以每次实时查询。"
+    },
+    {
+      "key": "empty_cache_ttl_hours",
+      "label": "无结果缓存时长（小时）",
+      "type": "number",
+      "group": "搜索与限流",
+      "default": 72,
+      "min": 0,
+      "max": 336,
+      "helpText": "未收录影视的无匹配结果缓存小时数（1-336），避免自动追更反复消耗月度额度，填 0 关闭。"
     }
   ]
 }

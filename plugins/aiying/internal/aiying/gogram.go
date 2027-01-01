@@ -421,7 +421,8 @@ func findReply(rows []tg.Message, peerID int64, sent int32, previous *Message) (
 		}
 		if pageNumber.MatchString(snapshot.Text) || hasResourceLink(snapshot.Text) ||
 			noResults.MatchString(snapshot.Text) || quotaNoticeReason(strings.TrimSpace(snapshot.Text)) != "" ||
-			rateNotice.MatchString(strings.TrimSpace(snapshot.Text)) || len(snapshot.Entities) > 0 || slices.ContainsFunc(snapshot.Buttons, func(b Button) bool { return pageData.MatchString(b.Data) }) {
+			rateNotice.MatchString(strings.TrimSpace(snapshot.Text)) || len(snapshot.Entities) > 0 ||
+			slices.ContainsFunc(snapshot.Buttons, func(b Button) bool { return pageData.MatchString(b.Data) || hasResourceLink(b.URL) }) {
 			return snapshot, true
 		}
 	}
@@ -460,7 +461,11 @@ func snapshotMessage(m *tg.MessageObj) Message {
 						out.Buttons = append(out.Buttons, Button{Text: b.Text, Data: string(b.Data)})
 					}
 				case *tg.KeyboardButtonURL:
-					out.Buttons = append(out.Buttons, Button{Text: b.Text})
+					btn := Button{Text: b.Text}
+					if hasResourceLink(b.URL) {
+						btn.URL = b.URL
+					}
+					out.Buttons = append(out.Buttons, btn)
 				}
 			}
 		}

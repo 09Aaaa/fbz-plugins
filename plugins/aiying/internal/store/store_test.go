@@ -170,3 +170,120 @@ func TestResourceCacheCRUDExpiryEvictionAndRestart(t *testing.T) {
 		t.Fatal("expected newest slug-07 to remain")
 	}
 }
+
+func TestSearchCacheCRUDExpiryEvictionHasAllResourcesAndRestart(t *testing.T) {
+	s, dir := openTest(t)
+	ctx := context.Background()
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	// Put resources and verify HasAllResources checks every slug + expiry.
+	resItems := []CachedResource{
+		{
+			Slug:      "slug-a",
+			Kind:      "115",
+			PanType:   "115",
+			URL:       "https://115cdn.com/s/a",
+			Title:     "A",
+			MediaType: "movie",
+			TMDBID:    27205,
+			CreatedAt: base,
+			ExpiresAt: base.Add(25 * time.Hour),
+		},
+		{
+			Slug:      "slug-b",
+			Kind:      "115",
+			PanType:   "115",
+			URL:       "https://115cdn.com/s/b",
+			Title:     "B",
+			MediaType: "movie",
+			TMDBID:    27205,
+			CreatedAt: base,
+			ExpiresAt: base.Add(1 * time.Hour),
+		},
+	}
+	if err := s.PutResources(ctx, resItems, base); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.HasAllResources(ctx, []string{"slug-a", "slug-b"}, base.Add(30*time.Minute)); err != nil || !ok {
+		t.Fatalf("expected all resources present before expiry: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.HasAllResources(ctx, []string{"slug-a", "slug-b"}, base.Add(2*time.Hour)); err != nil || ok {
+		t.Fatalf("expected expired slug-b to fail HasAllResources: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.HasAllResources(ctx, []string{"slug-a", "slug-missing"}, base.Add(30*time.Minute)); err != nil || ok {
+		t.Fatalf("expected missing slug to fail HasAllResources: ok=%v err=%v", ok, err)
+	}
+
+	// Put search cache entries (one hit, one short empty) and test read/expiry/restart.
+	if err := s.PutSearchCache(ctx, CachedSearch{
+		CacheKey:  "movie:27205:m=true:bot=ayclub_bot",
+		MediaType: "movie",
+		TMDBID:    "27205",
+		ItemsJSON: `[{"slug":"slug-a","title":"盗梦空间"}]`,
+		Total:     1,
+		CreatedAt: base,
+		ExpiresAt: base.Add(24 * time.Hour),
+	}, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSearchCache(ctx, CachedSearch{
+		CacheKey:  "movie:999:m=true:bot=ayclub_bot",
+		MediaType: "movie",
+		TMDBID:    "999",
+		ItemsJSON: `[]`,
+		Total:     0,
+		CreatedAt: base,
+		ExpiresAt: base.Add(1 * time.Hour),
+	}, base); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok, err := s.GetSearchCache(ctx, "movie:27205:m=true:bot=ayclub_bot", base.Add(30*time.Minute))
+	if err != nil || !ok || got.Total != 1 || got.TMDBID != "27205" {
+		t.Fatalf("GetSearchCache mismatch: got=%+v ok=%v err=%v", got, ok, err)
+	}
+	// Expired entry misses and gets cleaned up with conditional WHERE expires_at <= ?.
+	if _, ok, err := s.GetSearchCache(ctx, "movie:999:m=true:bot=ayclub_bot", base.Add(2*time.Hour)); err != nil || ok {
+		t.Fatalf("expected expired search cache to miss: ok=%v err=%v", ok, err)
+	}
+
+	// Durability across restart.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got2, ok, err := reopened.GetSearchCache(ctx, "movie:27205:m=true:bot=ayclub_bot", base.Add(2*time.Hour))
+	if err != nil || !ok || got2.Total != 1 {
+		t.Fatalf("search cache lost across restart: got=%+v ok=%v err=%v", got2, ok, err)
+	}
+
+	// Oldest-first eviction keeping maxEntries.
+	for i := 0; i < 7; i++ {
+		ts := base.Add(time.Duration(i+1) * time.Minute)
+		if err := reopened.putSearchCacheWithLimit(ctx, CachedSearch{
+			CacheKey:  fmt.Sprintf("key-%02d", i),
+			MediaType: "movie",
+			TMDBID:    fmt.Sprintf("%d", 1000+i),
+			ItemsJSON: "[]",
+			Total:     0,
+			CreatedAt: ts,
+			ExpiresAt: ts.Add(24 * time.Hour),
+		}, ts, 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cnt, err := reopened.CountSearchCache(ctx)
+	if err != nil || cnt != 4 {
+		t.Fatalf("expected 4 search_cache rows after eviction, got %d err=%v", cnt, err)
+	}
+	if _, ok, _ := reopened.GetSearchCache(ctx, "key-00", base.Add(10*time.Minute)); ok {
+		t.Fatal("expected oldest key-00 to be evicted")
+	}
+	if _, ok, _ := reopened.GetSearchCache(ctx, "key-06", base.Add(10*time.Minute)); !ok {
+		t.Fatal("expected newest key-06 to remain")
+	}
+}

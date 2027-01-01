@@ -637,3 +637,138 @@ func TestParseLongestPrefixMetadataTokensInED2KAndSameLineGap(t *testing.T) {
 		}
 	}
 }
+
+func TestParseInlineURLButtonsAndGenericAnchorCardContext(t *testing.T) {
+	// 1. Telegram inline KeyboardButtonURL ("🔗 网盘链接") with multi-line movie card + passcode + non-resource button.
+	movieCard := Message{
+		Text: "第 1 页\n" +
+			"🎬 盗梦空间 (2010)\n" +
+			"⭐️ 评分：8.4 | TMDB: 27205\n" +
+			"📦 大小：18.5GB\n" +
+			"🏷 标签：4K HDR 杜比视界 中英字幕\n" +
+			"🔗 来源：https://example.test/post/123\n" +
+			"🔑 提取码：ab12\n",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/inception115"},
+			{Text: "加入频道", URL: "https://t.me/ayclub"},
+		},
+	}
+	rows := Parse(movieCard, resources.Query{Title: "盗梦空间", MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 inline button candidate, got %d: %+v", len(rows), rows)
+	}
+	got := rows[0]
+	if got.Kind != "115" || got.URL != "https://115cdn.com/s/inception115" || got.Password != "ab12" {
+		t.Fatalf("unexpected url/pass: %+v", got)
+	}
+	if got.Title == "网盘链接" || got.Title == "🔗 网盘链接" || !strings.Contains(got.Title, "盗梦空间") || !strings.Contains(got.Title, "4K") {
+		t.Fatalf("generic button label replaced movie title: %+v", got)
+	}
+	if got.Size != "18.5GB" || !strings.EqualFold(got.Quality, "4K") {
+		t.Fatalf("missing size/quality metadata: %+v", got)
+	}
+	for _, forbidden := range []string{"http://", "https://", "115cdn.com", "example.test", "提取码", "ab12", "网盘链接", "第 1 页"} {
+		if strings.Contains(got.Title, forbidden) || strings.Contains(got.RawText, forbidden) {
+			t.Fatalf("forbidden token %q leaked into Title=%q RawText=%q", forbidden, got.Title, got.RawText)
+		}
+	}
+
+	// 2. Inline URL button on a TV ongoing card ("S01 更至14集 4K HDR 18.5GB").
+	tvCard := Message{
+		Text: "📺 三体 (2023)\n" +
+			"📌 状态：S01 更至14集\n" +
+			"📦 大小：18.5GB\n" +
+			"🏷 规格：4K HDR 简繁中字\n",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/santi14?password=xy99"},
+		},
+	}
+	tvRows := Parse(tvCard, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(tvRows) != 1 || tvRows[0].Season != 1 || tvRows[0].Through != 14 || tvRows[0].Size != "18.5GB" ||
+		tvRows[0].Password != "xy99" || !strings.Contains(tvRows[0].Title, "三体") || strings.Contains(tvRows[0].Title, "网盘链接") {
+		t.Fatalf("TV inline button card failed: %+v", tvRows)
+	}
+	// Same TV card MUST be rejected in movie search!
+	if leaked := Parse(tvCard, resources.Query{MediaType: "movie", TMDBID: 108545}, true, true); len(leaked) != 0 {
+		t.Fatalf("TV inline button card leaked into movie search: %+v", leaked)
+	}
+
+	// 3. Inline URL button with conflicting TMDB ID (plain TMDB:99999 AND themoviedb.org URL) MUST be rejected.
+	for _, conflictBody := range []string{
+		"🎬 盗梦空间 (2010)\nTMDB: 99999\n📦 大小：18.5GB\n",
+		"🎬 盗梦空间 (2010)\n🔗 https://www.themoviedb.org/movie/99999\n📦 大小：18.5GB\n",
+	} {
+		conflictMsg := Message{
+			Text:    conflictBody,
+			Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/conflictbtn"}},
+		}
+		if gotConflict := Parse(conflictMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(gotConflict) != 0 {
+			t.Fatalf("conflicting TMDB inline button was not rejected: %+v", gotConflict)
+		}
+	}
+
+	// 4. Blank-line separated single-resource card + generic TextURL entities ("🔗 网盘链接", "网盘地址", "点击获取", "立即查看", "115网盘", "点此打开", "资源链接").
+	for _, anchor := range []string{"网盘链接", "🔗 网盘链接", "网盘地址", "点击获取", "立即查看", "115网盘", "点此打开", "资源链接"} {
+		t.Run("generic_texturl_"+anchor, func(t *testing.T) {
+			prefix := "🎬 盗梦空间 (2010)\n\n📦 大小：18.5GB\n🏷 标签：4K HDR 中字\n🔑 提取码：cd34\n\n🔗 "
+			if strings.HasPrefix(anchor, "🔗") {
+				prefix = "🎬 盗梦空间 (2010)\n\n📦 大小：18.5GB\n🏷 标签：4K HDR 中字\n🔑 提取码：cd34\n\n"
+			}
+			fullText := prefix + anchor
+			msg := Message{
+				Text: fullText,
+				Entities: []Entity{
+					{Label: anchor, URL: "https://115cdn.com/s/cardent", Offset: len(prefix)},
+				},
+			}
+			entRows := Parse(msg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+			if len(entRows) != 1 {
+				t.Fatalf("anchor %q expected 1 row, got %+v", anchor, entRows)
+			}
+			r := entRows[0]
+			if !strings.Contains(r.Title, "盗梦空间") || !strings.Contains(r.Title, "4K") ||
+				r.Size != "18.5GB" || r.Password != "cd34" {
+				t.Fatalf("anchor %q lost card metadata: %+v", anchor, r)
+			}
+			if strings.Contains(r.Title, "网盘") || strings.Contains(r.Title, "点击") || strings.Contains(r.Title, "cd34") ||
+				strings.Contains(r.RawText, "cd34") || strings.Contains(r.RawText, "https://") {
+				t.Fatalf("anchor %q leaked placeholder/passcode/URL: Title=%q RawText=%q", anchor, r.Title, r.RawText)
+			}
+		})
+	}
+
+	// 5. Multi-block list with two different works both using generic "🔗 网盘链接":
+	//    strictly isolated per block, NEVER mixes titles across blocks, and still rejects conflicting TMDB.
+	block1Head := "🎬 盗梦空间 (2010) TMDB:27205\n📦 大小：18.5GB\n🏷 标签：4K HDR 中字\n🔗 "
+	block1Anchor := "网盘链接"
+	block2Sep := "\n\n🎬 星际穿越 (2014) TMDB:157336\n📦 大小：25.0GB\n🏷 标签：1080P 中字\n🔗 "
+	block2Anchor := "网盘链接"
+	multiText := block1Head + block1Anchor + block2Sep + block2Anchor
+	off1 := len(block1Head)
+	off2 := len(block1Head) + len(block1Anchor) + len(block2Sep)
+	multiCardMsg := Message{
+		Text: multiText,
+		Entities: []Entity{
+			{Label: block1Anchor, URL: "https://115cdn.com/s/inception1", Offset: off1},
+			{Label: block2Anchor, URL: "https://115cdn.com/s/interstellar2", Offset: off2},
+		},
+	}
+	// Searching TMDB 27205 keeps ONLY Inception and rejects Interstellar.
+	onlyInception := Parse(multiCardMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(onlyInception) != 1 || onlyInception[0].URL != "https://115cdn.com/s/inception1" ||
+		!strings.Contains(onlyInception[0].Title, "盗梦空间") || strings.Contains(onlyInception[0].Title, "星际穿越") ||
+		onlyInception[0].Size != "18.5GB" {
+		t.Fatalf("multi-block TMDB 27205 filter/isolation failed: %+v", onlyInception)
+	}
+	// Searching without TMDB filter returns BOTH blocks with completely isolated titles and sizes.
+	bothBlocks := Parse(multiCardMsg, resources.Query{MediaType: "movie"}, true, true)
+	if len(bothBlocks) != 2 {
+		t.Fatalf("expected 2 isolated movie blocks, got %+v", bothBlocks)
+	}
+	if !strings.Contains(bothBlocks[0].Title, "盗梦空间") || strings.Contains(bothBlocks[0].Title, "星际穿越") || bothBlocks[0].Size != "18.5GB" {
+		t.Fatalf("block 1 contaminated: %+v", bothBlocks[0])
+	}
+	if !strings.Contains(bothBlocks[1].Title, "星际穿越") || strings.Contains(bothBlocks[1].Title, "盗梦空间") || bothBlocks[1].Size != "25.0GB" {
+		t.Fatalf("block 2 contaminated: %+v", bothBlocks[1])
+	}
+}

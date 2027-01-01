@@ -75,16 +75,18 @@ func (f *flexString) UnmarshalJSON(data []byte) error {
 }
 
 type config struct {
-	AppID         flexInt `json:"tg_api_id"`
-	AppHash       string  `json:"tg_api_hash"`
-	Session       string  `json:"tg_session_string"`
-	Bot           string  `json:"bot_username"`
-	TGProxy       string  `json:"tg_proxy_url"`
-	HostProxy     string  `json:"_proxyUrl"`
-	SearchTimeout flexInt `json:"search_timeout_seconds"`
-	MaxPages      flexInt `json:"max_pages"`
-	MinInterval   flexInt `json:"min_interval_seconds"`
-	EnableMagnet  bool    `json:"enable_magnet"`
+	AppID               flexInt `json:"tg_api_id"`
+	AppHash             string  `json:"tg_api_hash"`
+	Session             string  `json:"tg_session_string"`
+	Bot                 string  `json:"bot_username"`
+	TGProxy             string  `json:"tg_proxy_url"`
+	HostProxy           string  `json:"_proxyUrl"`
+	SearchTimeout       flexInt `json:"search_timeout_seconds"`
+	MaxPages            flexInt `json:"max_pages"`
+	MinInterval         flexInt `json:"min_interval_seconds"`
+	EnableMagnet        bool    `json:"enable_magnet"`
+	SearchCacheTTLHours flexInt `json:"search_cache_ttl_hours"`
+	EmptyCacheTTLHours  flexInt `json:"empty_cache_ttl_hours"`
 }
 
 func hasRequiredInlineConfig(values map[string]json.RawMessage) bool {
@@ -100,11 +102,13 @@ func hasRequiredInlineConfig(values map[string]json.RawMessage) bool {
 
 func readConfig(values map[string]json.RawMessage) (config, error) {
 	c := config{
-		Bot:           "ayclub_bot",
-		SearchTimeout: 24,
-		MaxPages:      3,
-		MinInterval:   5,
-		EnableMagnet:  true,
+		Bot:                 "ayclub_bot",
+		SearchTimeout:       24,
+		MaxPages:            3,
+		MinInterval:         5,
+		EnableMagnet:        true,
+		SearchCacheTTLHours: 24,
+		EmptyCacheTTLHours:  72,
 	}
 	if len(values) == 0 {
 		return c, nil
@@ -156,6 +160,8 @@ func (c *config) validate() error {
 		{"search_timeout_seconds", int(c.SearchTimeout), 5, 27},
 		{"max_pages", int(c.MaxPages), 1, 10},
 		{"min_interval_seconds", int(c.MinInterval), 1, 60},
+		{"search_cache_ttl_hours", int(c.SearchCacheTTLHours), 0, 168},
+		{"empty_cache_ttl_hours", int(c.EmptyCacheTTLHours), 0, 336},
 	} {
 		if v.value < v.min || v.value > v.max {
 			return fmt.Errorf("%s 必须在 %d 至 %d 之间", v.key, v.min, v.max)
