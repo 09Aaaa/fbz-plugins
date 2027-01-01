@@ -505,3 +505,79 @@ func TestParseConsecutiveED2KBlockSplitAndGapPrefixPasscodeOwnership(t *testing.
 		t.Fatalf("case 3 new title+passcode in gap wrongly given to left link: %+v", r3)
 	}
 }
+
+func TestParseED2KSeasonEpisodeSubItemsAndDecoupledGapPasscode(t *testing.T) {
+	const hexA = "0123456789abcdef0123456789abcdef"
+	const hexB = "fedcba9876543210fedcba9876543210"
+	const hexC = "11111111111111111111111111111111"
+	const hexD = "22222222222222222222222222222222"
+
+	// P1-① (1): Full season/episode sub-item labels ("S01E02", "1x03", "S01E01-E04", "S01E02v2",
+	// "第1季第2集", "[01] 4K 12.5GB") MUST NOT split an active ED2K block or drop conflicting TMDB:99999.
+	conflictSubItems := Message{
+		Text: "剧乙 TMDB:99999 ed2k://|file|a.mkv|100|" + hexA + "|/\n" +
+			"S01E02 ed2k://|file|b.mkv|100|" + hexB + "|/\n" +
+			"1x03 ed2k://|file|c.mkv|100|" + hexC + "|/\n" +
+			"S01E04-E05v2 4K 12.5GB ed2k://|file|d.mkv|100|" + hexD + "|/",
+	}
+	if rows := Parse(conflictSubItems, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+		t.Fatalf("expected 0 rows when sub-item ED2K lines follow conflicting TMDB:99999, got %+v", rows)
+	}
+
+	conflictCNSubItems := Message{
+		Text: "[电影] 某片 ed2k://|file|a.mkv|100|" + hexA + "|/\n" +
+			"第1季第2集 ed2k://|file|b.mkv|100|" + hexB + "|/\n" +
+			"Season 1 EP03v2 ed2k://|file|c.mkv|100|" + hexC + "|/\n" +
+			"[04] 1080P HDR ed2k://|file|d.mkv|100|" + hexD + "|/",
+	}
+	if rows := Parse(conflictCNSubItems, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true); len(rows) != 0 {
+		t.Fatalf("expected 0 rows when CN/Season/index ED2K sub-items follow [电影] block, got %+v", rows)
+	}
+
+	// P1-① (2): Valid TV block "剧甲 TMDB:12345 ed2k://A\nS01E02 ed2k://B" merges A and B into one batch.
+	validSubItems := Message{
+		Text: "剧甲 TMDB:12345 ed2k://|file|a.mkv|1073741824|" + hexA + "|/\n" +
+			"S01E02 ed2k://|file|b.mkv|1073741824|" + hexB + "|/",
+	}
+	validMerged := Parse(validSubItems, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(validMerged) != 1 || !strings.Contains(validMerged[0].URL, "\n") ||
+		validMerged[0].Title != "剧甲 TMDB:12345 (2 个文件)" ||
+		validMerged[0].Season != 1 || !reflect.DeepEqual(validMerged[0].Episodes, []int{2}) {
+		t.Fatalf("expected A and B merged under 剧甲 TMDB:12345, got %+v", validMerged)
+	}
+
+	// P1-② (1): Left link has URL ?password=aa11 AND trailing "12.5GB 提取码：aa11" before "剧乙 提取码：bb22 明链B":
+	// A keeps aa11 and absorbs 12.5GB; B gets bb22 and title "剧乙" (free of 12.5GB, aa11, bb22).
+	urlPassAndGap := Message{
+		Text: "剧甲 https://115cdn.com/s/swaaa111?password=aa11 12.5GB 提取码：aa11 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222",
+	}
+	g1 := Parse(urlPassAndGap, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(g1) != 2 {
+		t.Fatalf("expected 2 rows, got %d: %+v", len(g1), g1)
+	}
+	if g1[0].URL != "https://115cdn.com/s/swaaa111" || g1[0].Password != "aa11" || g1[0].Title != "剧甲" || g1[0].Size != "12.5GB" {
+		t.Fatalf("row A unexpected: %+v", g1[0])
+	}
+	if g1[1].URL != "https://115cdn.com/s/swbbb222" || g1[1].Password != "bb22" || g1[1].Title != "剧乙" ||
+		g1[1].Size != "" || strings.Contains(g1[1].RawText, "12.5GB") ||
+		strings.Contains(g1[1].RawText, "aa11") || strings.Contains(g1[1].RawText, "bb22") {
+		t.Fatalf("row B polluted by left link gap metadata/passcode: %+v", g1[1])
+	}
+
+	// P1-② (2): Left link has prefix "提取码：aa11" AND trailing "12.5GB 提取码：xx99" before "剧乙 提取码：bb22 明链B":
+	// A preserves original prefix passcode aa11 (NOT overwritten by xx99) and absorbs 12.5GB; B gets bb22 and title "剧乙".
+	prefixPassAndConflictGap := Message{
+		Text: "剧甲 提取码：aa11 https://115cdn.com/s/swaaa111 12.5GB 提取码：xx99 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222",
+	}
+	g2 := Parse(prefixPassAndConflictGap, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(g2) != 2 {
+		t.Fatalf("expected 2 rows, got %d: %+v", len(g2), g2)
+	}
+	if g2[0].Password != "aa11" || g2[0].Title != "剧甲" || g2[0].Size != "12.5GB" {
+		t.Fatalf("row A failed to preserve prefix passcode aa11 or absorb size: %+v", g2[0])
+	}
+	if g2[1].Password != "bb22" || g2[1].Title != "剧乙" || g2[1].Size != "" ||
+		strings.Contains(g2[1].RawText, "xx99") || strings.Contains(g2[1].RawText, "12.5GB") {
+		t.Fatalf("row B unexpected: %+v", g2[1])
+	}
+}
