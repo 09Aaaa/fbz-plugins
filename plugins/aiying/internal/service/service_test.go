@@ -1676,4 +1676,150 @@ func TestTaggingAndScoringRejectNegatedTechSpecsAndSynopsis(t *testing.T) {
 	if gotScore := scoreItem("115", posTags); gotScore <= 1080 {
 		t.Fatalf("expected full positive bonus score > 1080, got %d", gotScore)
 	}
+
+	// 3. P2-②: Clause-scoped negation covers parallel specs ("备注：无 4K HDR", "不含 4K/HDR/杜比视界",
+	//    "no 4K HDR Atmos") until clause boundary or positive turn word ("无杜比视界，含4K HDR", "无4K但有1080P 中字").
+	for _, negClause := range []string{
+		"备注：无 4K HDR",
+		"备注：不含 4K/HDR/杜比视界",
+		"说明：没有 4K HDR REMUX 原盘 Atmos",
+		"no 4K HDR Dolby Vision TrueHD",
+		"non-4K HDR REMUX",
+	} {
+		tags := extractTags(aiying.Candidate{Title: "盗梦空间", Kind: "115", RawText: negClause}, "movie")
+		if len(tags) != 0 || scoreItem("115", tags) != 1000 {
+			t.Fatalf("clause %q leaked positive tags=%+v score=%d", negClause, tags, scoreItem("115", tags))
+		}
+	}
+
+	commaTurnTags := extractTags(aiying.Candidate{
+		Title:   "盗梦空间",
+		Kind:    "115",
+		RawText: "备注：无杜比视界，含4K HDR",
+	}, "movie")
+	var commaLabels []string
+	for _, tg := range commaTurnTags {
+		commaLabels = append(commaLabels, tg.Label)
+	}
+	if !reflect.DeepEqual(commaLabels, []string{"4K", "HDR"}) || scoreItem("115", commaTurnTags) != 1050 {
+		t.Fatalf("expected [4K HDR] (score 1050) for '无杜比视界，含4K HDR', got %+v score=%d", commaTurnTags, scoreItem("115", commaTurnTags))
+	}
+
+	wordTurnTags := extractTags(aiying.Candidate{
+		Title:   "盗梦空间",
+		Kind:    "115",
+		RawText: "备注：无 4K HDR 但有 1080P 中字",
+	}, "movie")
+	var wordLabels []string
+	for _, tg := range wordTurnTags {
+		wordLabels = append(wordLabels, tg.Label)
+	}
+	if !reflect.DeepEqual(wordLabels, []string{"1080P", "中字"}) || scoreItem("115", wordTurnTags) != 1025 {
+		t.Fatalf("expected [1080P 中字] (score 1025) for '无 4K HDR 但有 1080P 中字', got %+v score=%d", wordTurnTags, scoreItem("115", wordTurnTags))
+	}
+}
+
+func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKey(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 7, 7, 12, 0, 0, 0, time.UTC)
+
+	// 1. P1-① + P2-③: Wrapped passcodes with spaces ("pwd=[ ab12 ]", "提取码：【 cd34 】", "receive_code: [ef56]")
+	//    NEVER leak into Title, Remark, RawText, items_json, OR SQLite search_cache.cache_key!
+	fs := &fakeSearcher{
+		results: []aiying.Candidate{{
+			Title:    "盗梦空间 4K pwd=[ ab12 ] pwd=( cd34 ) 提取码：【 ef56 】 receive_code: [gh78]",
+			URL:      "https://115cdn.com/s/wrap_sec",
+			Password: "ab12",
+			Kind:     "115",
+			Size:     "18.5GB",
+			RawText:  "盗梦空间 4K password={ ij90 } 访问码：「 kl12 」",
+		}},
+	}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+
+	dirtyCallerTitle := "盗梦空间 pwd=[ caller_sec ] https://115cdn.com/s/caller_url"
+	res := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": dirtyCallerTitle},
+	}, false, false)
+	if res["ok"] != true {
+		t.Fatalf("search failed: %+v", res)
+	}
+	respRaw, _ := json.Marshal(res)
+	keyDirty := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, dirtyCallerTitle)
+	keyEmpty := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, "")
+	keyAlias := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, "全面启动")
+
+	if !strings.HasSuffix(keyEmpty, "|t=-") {
+		t.Fatalf("expected empty title cache_key to end with |t=-, got %q", keyEmpty)
+	}
+	if keyDirty == keyEmpty || keyDirty == keyAlias || keyEmpty == keyAlias {
+		t.Fatalf("expected distinct hashed title cache_keys, got dirty=%q empty=%q alias=%q", keyDirty, keyEmpty, keyAlias)
+	}
+	sc, found, err := svc.db.GetSearchCache(ctx, keyDirty, now)
+	if err != nil || !found {
+		t.Fatalf("expected search_cache entry under hashed title key: found=%v err=%v", found, err)
+	}
+	for _, secret := range []string{
+		"盗梦空间", "caller_sec", "caller_url", "115cdn", "https://", "pwd",
+	} {
+		if strings.Contains(keyDirty, secret) || strings.Contains(sc.CacheKey, secret) {
+			t.Fatalf("search_cache.cache_key leaked plaintext %q: %s", secret, sc.CacheKey)
+		}
+	}
+	for _, secret := range []string{
+		"ab12", "cd34", "ef56", "gh78", "ij90", "kl12",
+		"pwd", "receive_code", "password", "提取码", "访问码",
+	} {
+		if strings.Contains(string(respRaw), secret) {
+			t.Fatalf("display response leaked wrapped passcode token %q: %s", secret, respRaw)
+		}
+		if strings.Contains(sc.ItemsJSON, secret) {
+			t.Fatalf("search_cache.items_json leaked wrapped passcode token %q: %s", secret, sc.ItemsJSON)
+		}
+	}
+
+	// 2. P1-⑤: Duplicate page content with matching page number ("第 2 页") while "下一页" button STILL exists
+	//    MUST set Complete=false, return Page 1 items to caller, and write 0 rows to search_cache!
+	dupPage1 := aiying.Message{
+		ID:   201,
+		Text: "第 1 页\n盗梦空间 4K https://115cdn.com/s/dup_p1?password=aa11",
+		Buttons: []aiying.Button{
+			{Text: "下一页", Data: "page:0123456789abcdef:2"},
+		},
+	}
+	dupPage2StillHasNext := aiying.Message{
+		ID:   201,
+		Text: "第 2 页\n盗梦空间 4K https://115cdn.com/s/dup_p1?password=aa11",
+		Buttons: []aiying.Button{
+			{Text: "下一页", Data: "page:0123456789abcdef:3"},
+		},
+	}
+	dupDB, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dupDB.Close() })
+	dupEngine := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		return &e2eConv{pages: []aiying.Message{dupPage1, dupPage2StillHasNext}}, nil
+	})
+	dupSvc := &Service{
+		db:     dupDB,
+		search: dupEngine,
+		engine: dupEngine,
+		now:    func() time.Time { return now },
+	}
+	dupRes := invokeJSON(t, dupSvc, validConfigMap(map[string]any{"max_pages": 3}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if dupRes["ok"] != true || dupRes["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("expected Page 1 item returned on duplicate Page 2 abort, got %+v", dupRes)
+	}
+	if cnt, err := dupDB.CountSearchCache(ctx); err != nil || cnt != 0 {
+		t.Fatalf("duplicate page abort while next-page existed MUST NOT write search_cache: count=%d err=%v", cnt, err)
+	}
 }

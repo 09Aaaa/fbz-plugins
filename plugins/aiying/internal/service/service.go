@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -332,6 +334,11 @@ func buildSearchCacheKey(mediaType string, tmdbID int, botUsername string, enabl
 	effMaxPages := aiying.NormalizeMaxPages(maxPages)
 	effLimit := aiying.NormalizeSearchLimit(limit, aiying.MaxSearchLimit)
 	normTitle := strings.ToLower(strings.TrimSpace(title))
+	titleDigest := "-"
+	if normTitle != "" {
+		sum := sha256.Sum256([]byte(normTitle))
+		titleDigest = hex.EncodeToString(sum[:])
+	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s|%d|bot=%s|m=%t|p=%d|lim=%d", mt, tmdbID, bot, enableMagnet, effMaxPages, effLimit)
@@ -350,7 +357,7 @@ func buildSearchCacheKey(mediaType string, tmdbID int, botUsername string, enabl
 			b.WriteString(strconv.Itoa(ep))
 		}
 	}
-	fmt.Fprintf(&b, "|t=%d:%s", len(normTitle), normTitle)
+	fmt.Fprintf(&b, "|t=%s", titleDigest)
 	return b.String()
 }
 

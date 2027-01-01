@@ -376,9 +376,9 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 		if previous != nil && pageNumber.ReplaceAllString(m.Text, "") == pageNumber.ReplaceAllString(previous.Text, "") &&
 			slices.Equal(m.Entities, previous.Entities) &&
 			slices.Equal(resourceButtonURLs(m.Buttons), resourceButtonURLs(previous.Buttons)) {
-			declared := firstMatch(pageNumber, m.Text)
-			n, _ := strconv.Atoi(declared)
-			return SearchResult{Candidates: out, Complete: declared != "" && n == page}, nil
+			// Duplicate page content means pagination stalled or failed to advance to a new distinct page;
+			// return collected items to the caller but NEVER mark Complete=true for search_cache.
+			return SearchResult{Candidates: out, Complete: false}, nil
 		}
 		if declared := firstMatch(pageNumber, m.Text); declared != "" || previous != nil {
 			n, _ := strconv.Atoi(declared)
@@ -404,7 +404,7 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 		}
 		button, key, ok := nextButton(m, page)
 		if !ok {
-			if hasNextPageButtonLabel(m) {
+			if hasNextPageIndicator(m, page) {
 				return SearchResult{Candidates: out, Complete: false}, nil
 			}
 			return SearchResult{Candidates: out, Complete: true}, nil
@@ -421,11 +421,16 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 	return SearchResult{Candidates: out, Complete: true}, nil
 }
 
-func hasNextPageButtonLabel(m Message) bool {
+func hasNextPageIndicator(m Message, currentPage int) bool {
 	for _, b := range m.Buttons {
 		label := strings.Join(strings.Fields(strings.ReplaceAll(b.Text, "\uFE0F", "")), "")
-		if label == "下一页" || label == "➡下一页" {
+		if strings.Contains(label, "下一页") || strings.Contains(label, "下页") {
 			return true
+		}
+		if data := pageData.FindStringSubmatch(b.Data); data != nil {
+			if n, err := strconv.Atoi(data[2]); err == nil && n > currentPage {
+				return true
+			}
 		}
 	}
 	return false

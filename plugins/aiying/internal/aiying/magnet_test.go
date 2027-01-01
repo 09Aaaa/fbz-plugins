@@ -1102,3 +1102,198 @@ func TestParserExcludesSynopsisAndNegatedRemarkFromQualityAndRawText(t *testing.
 		}
 	}
 }
+
+func TestWrappedPasscodesWithInnerSpacesAndNon115URLPasscodeIsolation(t *testing.T) {
+	// P1-①: Bracket/quote-wrapped passcodes with inner spaces must be stripped in full without leaving code tokens.
+	cases := []struct {
+		input string
+		want  string
+		code  string
+	}{
+		{"盗梦空间 pwd=[ ab12 ] 4K", "盗梦空间 4K", "ab12"},
+		{"盗梦空间 pwd=( cd34 ) 4K", "盗梦空间 4K", "cd34"},
+		{"盗梦空间 提取码：【 ef56 】 4K", "盗梦空间 4K", "ef56"},
+		{"盗梦空间 receive_code: [gh78] 4K", "盗梦空间 4K", "gh78"},
+		{"盗梦空间 password={ ij_90 } 4K", "盗梦空间 4K", "ij_90"},
+		{"盗梦空间 访问码：` kl-12 ` 4K", "盗梦空间 4K", "kl-12"},
+		{"盗梦空间 (pwd=[ mn34 ]) 4K", "盗梦空间 4K", "mn34"},
+		{"盗梦空间 (4K, pwd=[ op56 ])", "盗梦空间 (4K)", "op56"},
+	}
+	for _, tc := range cases {
+		if gotCode := extractPasscode(tc.input); gotCode != tc.code {
+			t.Fatalf("extractPasscode(%q) = %q, want %q", tc.input, gotCode, tc.code)
+		}
+		if gotClean := SanitizeDisplayText(tc.input); gotClean != tc.want {
+			t.Fatalf("SanitizeDisplayText(%q) = %q, want %q", tc.input, gotClean, tc.want)
+		}
+	}
+	if !isPasscodeOnlyLine("提取码：【 ab12 】") || !isPasscodeOnlyLine("pwd=[ ab12 ]") {
+		t.Fatal("expected wrapped passcode lines with inner spaces to be recognized as passcode-only lines")
+	}
+
+	// P1-②: Non-115 source URLs carrying ?pwd=ab12 / ?receive_code=cd34 MUST NEVER bind to 115 buttons or 115 links!
+	non115URLWithBtn := Message{
+		Text: "🎬 盗梦空间 (2010) TMDB:27205\n" +
+			"📦 大小：18.5GB\n" +
+			"🔗 来源：https://example.com/item?pwd=ab12&receive_code=cd34\n" +
+			"🔗 频道：tg://resolve?domain=ayclub&pwd=ef56\n",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/inc_no_steal"},
+		},
+	}
+	btnRows := Parse(non115URLWithBtn, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(btnRows) != 1 || btnRows[0].Password != "" {
+		t.Fatalf("non-115 source URL ?pwd=ab12 leaked onto 115 button: %+v", btnRows)
+	}
+
+	non115URLWithBodyLink := Message{
+		Text: "🎬 盗梦空间 https://example.com/item?pwd=ab12 https://115cdn.com/s/inc_inline\n" +
+			"🔗 https://example.com/post?password=cd34\n" +
+			"https://115cdn.com/s/inc_nextline\n",
+	}
+	bodyRows := Parse(non115URLWithBodyLink, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(bodyRows) != 2 || bodyRows[0].Password != "" || bodyRows[1].Password != "" {
+		t.Fatalf("non-115 URL query param leaked onto body 115 links: %+v", bodyRows)
+	}
+}
+
+func TestMultiWorkPureSpecButtonsDroppedAndBareTMDBURLInlineValidation(t *testing.T) {
+	// P1-③: In multi-work / conflicting-TMDB / cross-media-type messages, pure-spec buttons
+	// (such as "4K REMUX", "1080P 中字", "2160P HDR", "4K 网盘链接") MUST be dropped as ambiguous!
+	specButtonCases := []struct {
+		name string
+		msg  Message
+	}{
+		{
+			name: "two_works_body_with_4k_remux_buttons",
+			msg: Message{
+				Text: "1. 🎬 盗梦空间 (2010) TMDB:27205\n2. 🎬 星际穿越 (2014) TMDB:157336\n",
+				Buttons: []Button{
+					{Text: "4K REMUX", URL: "https://115cdn.com/s/ambig_4k"},
+					{Text: "1080P 中字", URL: "https://115cdn.com/s/ambig_1080"},
+				},
+			},
+		},
+		{
+			name: "conflicting_tmdb_body_with_spec_buttons",
+			msg: Message{
+				Text: "🎬 合集 TMDB:27205 / TMDB:99999\n",
+				Buttons: []Button{
+					{Text: "2160P HDR 杜比视界", URL: "https://115cdn.com/s/ambig_2160"},
+					{Text: "4K 网盘链接", URL: "https://115cdn.com/s/ambig_4klink"},
+				},
+			},
+		},
+		{
+			name: "cross_media_type_body_with_spec_button",
+			msg: Message{
+				Text: "[电影] 盗梦空间 (2010)\n\n[剧集] 三体 S01\n",
+				Buttons: []Button{
+					{Text: "4K REMUX", URL: "https://115cdn.com/s/ambig_cross"},
+				},
+			},
+		},
+	}
+	for _, tc := range specButtonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Parse(tc.msg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+				t.Fatalf("expected ambiguous pure-spec buttons dropped in multi-work message, got %+v", got)
+			}
+		})
+	}
+
+	// P1-④: Bare TMDB URL immediately preceding plain link (cleaned prefix == "") MUST preserve
+	// both TMDB ID conflict validation AND movie/tv media-type namespace validation!
+	// 1. Conflicting TMDB ID on movie query:
+	bareConflictTMDB := Message{
+		Text: "https://www.themoviedb.org/movie/99999 https://115cdn.com/s/swaaa111",
+	}
+	if got := Parse(bareConflictTMDB, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("bare conflicting themoviedb.org URL before plain link was not rejected: %+v", got)
+	}
+	// 2. Cross-media-type with SAME numeric TMDB ID (movie/108545 in tv query, tv/27205 in movie query):
+	bareMovieInTV := Message{
+		Text: "https://www.themoviedb.org/movie/108545 https://115cdn.com/s/swaaa111",
+	}
+	if got := Parse(bareMovieInTV, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true); len(got) != 0 {
+		t.Fatalf("bare themoviedb.org/movie/<id> leaked into TV query: %+v", got)
+	}
+	bareTVInMovie := Message{
+		Text: "https://www.themoviedb.org/tv/27205 https://115cdn.com/s/swaaa111",
+	}
+	if got := Parse(bareTVInMovie, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("bare themoviedb.org/tv/<id> leaked into movie query: %+v", got)
+	}
+	// 3. Two plain links on the same line after bare conflicting TMDB URL: BOTH rejected!
+	bareTwoLinks := Message{
+		Text: "https://www.themoviedb.org/movie/99999 https://115cdn.com/s/swaaa111 https://115cdn.com/s/swbbb222",
+	}
+	if got := Parse(bareTwoLinks, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("second plain link on bare conflicting TMDB URL line leaked: %+v", got)
+	}
+	// 4. Matching bare TMDB URL + plain link succeeds with zero URL leak in display fields.
+	bareMatching := Message{
+		Text: "https://www.themoviedb.org/movie/27205 https://115cdn.com/s/swmatch",
+	}
+	okRows := Parse(bareMatching, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(okRows) != 1 || okRows[0].URL != "https://115cdn.com/s/swmatch" ||
+		strings.Contains(okRows[0].Title, "themoviedb") || strings.Contains(okRows[0].RawText, "themoviedb") {
+		t.Fatalf("matching bare themoviedb.org URL failed or leaked URL: %+v", okRows)
+	}
+}
+
+func TestMagnetWithInnerParenthesesAndPasscodeFreeGapLeftSize(t *testing.T) {
+	// P1-⑥: Magnet links with inner parentheses in dn= (both bare and wrapped in outer parentheses)
+	// MUST NOT truncate at ')' before &xt=urn:btih:...
+	const hash1 = "0123456789abcdef0123456789abcdef01234567"
+	const hash2 = "fedcba9876543210fedcba9876543210fedcba98"
+	const hash3 = "1111111111111111111111111111111111111111"
+	magMidParen := "magnet:?dn=Film(2024)&xt=urn:btih:" + hash1
+	magWrappedMid := "magnet:?dn=Film(2024)4K&xt=urn:btih:" + hash2
+	magWrappedEnd := "magnet:?xt=urn:btih:" + hash3 + "&dn=Film(2024)"
+
+	magMsg := Message{
+		Text: "资源1 " + magMidParen + "\n" +
+			"资源2 (" + magWrappedMid + ")\n" +
+			"资源3 (" + magWrappedEnd + "),",
+	}
+	magRows := Parse(magMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(magRows) != 3 {
+		t.Fatalf("expected all 3 magnet links with inner parentheses to parse without truncation, got %d: %+v", len(magRows), magRows)
+	}
+	if magRows[0].URL != magMidParen || magRows[0].Fingerprint() != "magnet:"+hash1 {
+		t.Fatalf("mid-paren magnet truncated: %+v", magRows[0])
+	}
+	if magRows[1].URL != magWrappedMid || magRows[1].Fingerprint() != "magnet:"+hash2 ||
+		strings.Contains(magRows[1].Title, "(") || strings.Contains(magRows[1].Title, ")") {
+		t.Fatalf("outer-wrapped mid-paren magnet mismatch: %+v", magRows[1])
+	}
+	if magRows[2].URL != magWrappedEnd || magRows[2].Fingerprint() != "magnet:"+hash3 {
+		t.Fatalf("outer-wrapped end-paren magnet mismatch: %+v", magRows[2])
+	}
+
+	// P2-①: Passcode-free multi-link gap with leading left-link size ("明链A 大小：12GB 剧乙 明链B")
+	// assigns 12GB to left link A and pure title "剧乙" (with empty Size) to right link B!
+	for _, gapExpr := range []struct {
+		text     string
+		wantSize string
+		wantPass string
+	}{
+		{"https://115cdn.com/s/swaaa111 大小：12GB 剧乙 https://115cdn.com/s/swbbb222", "12GB", ""},
+		{"https://115cdn.com/s/swaaa111 体积: 12.5GB 剧乙 https://115cdn.com/s/swbbb222", "12.5GB", ""},
+		{"https://115cdn.com/s/swaaa111 12.5GB 剧乙 https://115cdn.com/s/swbbb222", "12.5GB", ""},
+		{"https://115cdn.com/s/swaaa111 (大小：12GB) 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222", "12GB", "bb22"},
+	} {
+		rows := Parse(Message{Text: gapExpr.text}, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 rows for %q, got %+v", gapExpr.text, rows)
+		}
+		if rows[0].Size != gapExpr.wantSize || rows[0].Password != "" {
+			t.Fatalf("left link A size/pass wrong for %q: %+v", gapExpr.text, rows[0])
+		}
+		if rows[1].Title != "剧乙" || rows[1].Size != "" || rows[1].Password != gapExpr.wantPass ||
+			strings.Contains(rows[1].RawText, "12") {
+			t.Fatalf("right link B polluted by left link size in %q: %+v", gapExpr.text, rows[1])
+		}
+	}
+}
