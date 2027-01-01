@@ -73,34 +73,73 @@ func panMetaForKind(kind string) panMeta {
 }
 
 var (
-	re8K         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:8k|4320p)(?:$|[^a-z0-9])`)
-	re4K         = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])4k(?:$|[^a-z0-9])`)
-	re2160P      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])2160p(?:$|[^a-z0-9])`)
-	re1080P      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])1080p(?:$|[^a-z0-9])`)
-	re720P       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])720p(?:$|[^a-z0-9])`)
-	reDV         = regexp.MustCompile(`(?i)杜比视界|dolby[\s._-]*vision|(?:^|[^a-z0-9])(?:dv|dovi)(?:$|[^a-z0-9])`)
-	reHDR10Plus  = regexp.MustCompile(`(?i)hdr10\+|hdr10plus`)
-	reHDR        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])hdr(?:10)?(?:$|[^a-z0-9])`)
-	reHLG        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])hlg(?:$|[^a-z0-9])`)
-	reRemux      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])remux(?:$|[^a-z0-9])`)
-	reDisc       = regexp.MustCompile(`(?i)原盘|bdmv|blu[\s._-]*ray[\s._-]*disc|(?:^|[^a-z0-9])iso(?:$|[^a-z0-9])`)
-	reBluRay     = regexp.MustCompile(`(?i)blu[\s._-]*ray|(?:^|[^a-z0-9])(?:bdrip|uhd[\s._-]*bd)(?:$|[^a-z0-9])`)
-	reWebDL      = regexp.MustCompile(`(?i)web[\s._-]*dl`)
-	reWebRip     = regexp.MustCompile(`(?i)web[\s._-]*rip`)
-	reAtmos      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])atmos(?:$|[^a-z0-9])|全景声`)
-	reTrueHD     = regexp.MustCompile(`(?i)true[\s._-]*hd`)
-	reDTSHD      = regexp.MustCompile(`(?i)dts[\s._-]*hd`)
-	reDDP        = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:ddp(?:5\.1|7\.1)?|eac3|dd\+)(?:$|[^a-z0-9])`)
-	reCantonese  = regexp.MustCompile(`国粤双语|国粤|粤国`)
-	reSpecialSub = regexp.MustCompile(`特效字幕|特效`)
-	reEmbedSub   = regexp.MustCompile(`内封|封字`)
-	reBilingual  = regexp.MustCompile(`中英双语|双语字幕|中英|双语`)
-	reSimpTrad   = regexp.MustCompile(`简繁|繁简`)
-	reChineseSub = regexp.MustCompile(`中字|中文字幕|国语中字|简体|繁体`)
+	re8K          = regexp.MustCompile(`(?i)8k|4320p`)
+	re4K          = regexp.MustCompile(`(?i)4k`)
+	re2160P       = regexp.MustCompile(`(?i)2160p`)
+	re1080P       = regexp.MustCompile(`(?i)1080p`)
+	re720P        = regexp.MustCompile(`(?i)720p`)
+	reDV          = regexp.MustCompile(`(?i)杜比视界|dolby[\s._-]*vision|dovi|dv`)
+	reHDR10Plus   = regexp.MustCompile(`(?i)hdr10\+|hdr10plus`)
+	reHDR         = regexp.MustCompile(`(?i)hdr(?:10)?`)
+	reHLG         = regexp.MustCompile(`(?i)hlg`)
+	reRemux       = regexp.MustCompile(`(?i)remux`)
+	reDisc        = regexp.MustCompile(`(?i)蓝光原盘|原盘|bdmv|blu[\s._-]*ray[\s._-]*disc|iso`)
+	reBluRay      = regexp.MustCompile(`(?i)blu[\s._-]*ray|bdrip|uhd[\s._-]*bd`)
+	reWebDL       = regexp.MustCompile(`(?i)web[\s._-]*dl`)
+	reWebRip      = regexp.MustCompile(`(?i)web[\s._-]*rip`)
+	reAtmos       = regexp.MustCompile(`(?i)杜比全景声|全景声|atmos`)
+	reTrueHD      = regexp.MustCompile(`(?i)true[\s._-]*hd`)
+	reDTSHD       = regexp.MustCompile(`(?i)dts[\s._-]*hd`)
+	reDDP         = regexp.MustCompile(`(?i)ddp(?:5\.1|7\.1)?|eac3|dd\+`)
+	reCantonese   = regexp.MustCompile(`国粤双语|国粤|粤国`)
+	reSpecialSub  = regexp.MustCompile(`特效字幕|特效`)
+	reEmbedSub    = regexp.MustCompile(`内封字幕|内封|封字`)
+	reBilingual   = regexp.MustCompile(`中英双语|双语字幕|中英|双语`)
+	reSimpTrad    = regexp.MustCompile(`简繁中字|简繁字幕|简繁|繁简`)
+	reChineseSub  = regexp.MustCompile(`中文字幕|国语中字|中字|简体|繁体`)
+	reNegPrefix   = regexp.MustCompile(`(?i)(?:无|非|不含|不是|不支持|没有|未含|并非|(?:^|[^a-z0-9])(?:no\s+|non-?\s*|without\s+|not\s+))[\s:：_-]*$`)
 	reOngoingTag   = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?([0-9]+)\s*集`)
 	reTotalTag     = regexp.MustCompile(`全\s*([0-9]+)\s*集`)
 	reStandardSize = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])([0-9]+(?:\.[0-9]+)?\s*(?:TiB|GiB|MiB|TB|GB|MB|T|G|M))(?:$|[^a-z0-9])`)
 )
+
+func isTagASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func hasPositiveTagMatch(text string, re *regexp.Regexp) bool {
+	pos := 0
+	for pos < len(text) {
+		loc := re.FindStringIndex(text[pos:])
+		if loc == nil {
+			return false
+		}
+		start := pos + loc[0]
+		end := pos + loc[1]
+		if end <= start {
+			pos = start + 1
+			continue
+		}
+		if isTagASCIIAlphaNum(text[start]) && start > 0 && isTagASCIIAlphaNum(text[start-1]) {
+			pos = start + 1
+			continue
+		}
+		if isTagASCIIAlphaNum(text[end-1]) && end < len(text) && isTagASCIIAlphaNum(text[end]) {
+			pos = start + 1
+			continue
+		}
+		if re == reHDR && end < len(text) && text[end] == '+' {
+			pos = start + 1
+			continue
+		}
+		if reNegPrefix.MatchString(text[:start]) {
+			pos = end
+			continue
+		}
+		return true
+	}
+	return false
+}
 
 func extractSizeText(text string) string {
 	m := reStandardSize.FindStringSubmatch(text)
@@ -111,7 +150,8 @@ func extractSizeText(text string) string {
 }
 
 func extractTags(c aiying.Candidate, mediaType string) []ResourceTag {
-	text := strings.TrimSpace(c.Title + " " + c.Size + " " + c.RawText + " " + c.Quality)
+	rawCombined := strings.TrimSpace(c.Title + " " + c.Size + " " + c.RawText + " " + c.Quality)
+	text := aiying.StripNegatedTechSpecs(rawCombined)
 	tags := make([]ResourceTag, 0, 8)
 	seen := map[string]bool{}
 	add := func(category, label, tone string) {
@@ -123,84 +163,84 @@ func extractTags(c aiying.Candidate, mediaType string) []ResourceTag {
 
 	// 1. Resolution
 	switch {
-	case re8K.MatchString(text):
+	case hasPositiveTagMatch(text, re8K):
 		add("resolution", "8K", "accent")
-	case re4K.MatchString(text):
+	case hasPositiveTagMatch(text, re4K):
 		add("resolution", "4K", "accent")
-	case re2160P.MatchString(text):
+	case hasPositiveTagMatch(text, re2160P):
 		add("resolution", "2160P", "accent")
-	case re1080P.MatchString(text):
+	case hasPositiveTagMatch(text, re1080P):
 		add("resolution", "1080P", "info")
-	case re720P.MatchString(text):
+	case hasPositiveTagMatch(text, re720P):
 		add("resolution", "720P", "subtle")
 	}
 
 	// 2. Dynamic range
-	if reDV.MatchString(text) {
+	if hasPositiveTagMatch(text, reDV) {
 		add("hdr", "杜比视界", "warning")
 	}
-	if reHDR10Plus.MatchString(text) {
+	if hasPositiveTagMatch(text, reHDR10Plus) {
 		add("hdr", "HDR10+", "warning")
-	} else if reHDR.MatchString(text) {
+	} else if hasPositiveTagMatch(text, reHDR) {
 		add("hdr", "HDR", "warning")
 	}
-	if reHLG.MatchString(text) {
+	if hasPositiveTagMatch(text, reHLG) {
 		add("hdr", "HLG", "warning")
 	}
 
 	// 3. Source / medium
-	if reRemux.MatchString(text) {
+	if hasPositiveTagMatch(text, reRemux) {
 		add("source", "REMUX", "info")
 	}
-	if reDisc.MatchString(text) {
+	if hasPositiveTagMatch(text, reDisc) {
 		add("source", "原盘", "info")
-	} else if reBluRay.MatchString(text) {
+	} else if hasPositiveTagMatch(text, reBluRay) {
 		add("source", "BluRay", "info")
 	}
-	if reWebDL.MatchString(text) {
+	if hasPositiveTagMatch(text, reWebDL) {
 		add("source", "WEB-DL", "info")
-	} else if reWebRip.MatchString(text) {
+	} else if hasPositiveTagMatch(text, reWebRip) {
 		add("source", "WEBRip", "subtle")
 	}
 
 	// 4. Audio
-	if reAtmos.MatchString(text) {
+	if hasPositiveTagMatch(text, reAtmos) {
 		add("audio", "Atmos", "subtle")
 	}
-	if reTrueHD.MatchString(text) {
+	if hasPositiveTagMatch(text, reTrueHD) {
 		add("audio", "TrueHD", "subtle")
 	}
-	if reDTSHD.MatchString(text) {
+	if hasPositiveTagMatch(text, reDTSHD) {
 		add("audio", "DTS-HD", "subtle")
 	}
-	if reDDP.MatchString(text) {
+	if hasPositiveTagMatch(text, reDDP) {
 		add("audio", "DDP", "subtle")
 	}
-	if reCantonese.MatchString(text) {
+	if hasPositiveTagMatch(text, reCantonese) {
 		add("audio", "国粤双语", "subtle")
 	}
 
 	// 5. Subtitles
-	if reChineseSub.MatchString(text) {
+	if hasPositiveTagMatch(text, reChineseSub) {
 		add("subtitle", "中字", "success")
 	}
-	if reSimpTrad.MatchString(text) {
+	if hasPositiveTagMatch(text, reSimpTrad) {
 		add("subtitle", "简繁", "success")
 	}
 	textWithoutCantonese := reCantonese.ReplaceAllString(text, " ")
-	if reBilingual.MatchString(textWithoutCantonese) {
+	if hasPositiveTagMatch(textWithoutCantonese, reBilingual) {
 		add("subtitle", "双语", "success")
 	}
-	if reSpecialSub.MatchString(text) {
+	if hasPositiveTagMatch(text, reSpecialSub) {
 		add("subtitle", "特效", "success")
 	}
-	if reEmbedSub.MatchString(text) {
+	if hasPositiveTagMatch(text, reEmbedSub) {
 		add("subtitle", "内封", "success")
 	}
 
 	// 6. TV season / episode scope tag
 	if mediaType == "tv" {
-		if scopeTag := formatTVScopeTag(c, text); scopeTag != "" {
+		if scopeTag := formatTVScopeTag(c, rawCombined); scopeTag != "" {
 			add("scope", scopeTag, "info")
 		}
 	}
@@ -302,16 +342,23 @@ func scoreItem(panType string, tags []ResourceTag) int {
 }
 
 func makeSlug(mediaType string, tmdbID int, c aiying.Candidate) string {
-	identity := c.Fingerprint()
-	if identity == "" {
-		identity = c.Kind + ":" + c.URL
+	kind := strings.ToLower(strings.TrimSpace(c.Kind))
+	rawURL := strings.TrimSpace(c.URL)
+	accessCode := strings.TrimSpace(c.Password)
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	payload := fmt.Sprintf("k=%d:%s|u=%d:%s|p=%d:%s|m=%d:%s|id=%d",
+		len(kind), kind,
+		len(rawURL), rawURL,
+		len(accessCode), accessCode,
+		len(mt), mt,
+		tmdbID,
+	)
+	sum := sha256.Sum256([]byte(payload))
+	slugKind := kind
+	if slugKind == "" {
+		slugKind = "res"
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", mediaType, tmdbID, identity)))
-	kind := c.Kind
-	if kind == "" {
-		kind = "res"
-	}
-	return fmt.Sprintf("aiying-%s-%s", kind, hex.EncodeToString(sum[:8]))
+	return fmt.Sprintf("aiying-%s-%s", slugKind, hex.EncodeToString(sum[:12]))
 }
 
 func buildFullURL(panType, rawURL, accessCode string) string {

@@ -22,19 +22,27 @@ import (
 )
 
 type fakeSearcher struct {
-	results  []aiying.Candidate
-	err      error
-	snapshot aiying.Snapshot
-	calls    int
-	lastCfg  aiying.Config
-	lastQ    resources.Query
+	results    []aiying.Candidate
+	incomplete bool
+	err        error
+	snapshot   aiying.Snapshot
+	calls      int
+	lastCfg    aiying.Config
+	lastQ      resources.Query
 }
 
-func (f *fakeSearcher) Search(_ context.Context, cfg aiying.Config, q resources.Query) ([]aiying.Candidate, error) {
+func (f *fakeSearcher) Search(_ context.Context, cfg aiying.Config, q resources.Query) (aiying.SearchResult, error) {
 	f.calls++
 	f.lastCfg = cfg
 	f.lastQ = q
-	return f.results, f.err
+	complete := !f.incomplete
+	if f.err != nil && f.err != resources.NoMatch {
+		complete = false
+	}
+	return aiying.SearchResult{
+		Candidates: f.results,
+		Complete:   complete,
+	}, f.err
 }
 
 func (f *fakeSearcher) Status() (aiying.Snapshot, bool) {
@@ -883,7 +891,7 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 	if err != nil || !ok || cachedRes.ExpiresAt.Sub(now) != 25*time.Hour {
 		t.Fatalf("expected resource_cache TTL=25h (24h+1h), got ttl=%v ok=%v err=%v", cachedRes.ExpiresAt.Sub(now), ok, err)
 	}
-	cacheKey := buildSearchCacheKey("movie", 27205, true, "ayclub_bot", 0, nil, 50)
+	cacheKey := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, "盗梦空间")
 	scEntry, ok, err := svc.db.GetSearchCache(ctx, cacheKey, now)
 	if err != nil || !ok || scEntry.ExpiresAt.Sub(now) != 24*time.Hour {
 		t.Fatalf("expected search_cache TTL=24h, got entry=%+v ok=%v err=%v", scEntry, ok, err)
@@ -894,12 +902,12 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 		}
 	}
 
-	// 2. Second identical search hits search_cache with 0 Telegram calls and cached:true!
+	// 2. Second identical search (with whitespace/case normalized title) hits search_cache with 0 Telegram calls and cached:true!
 	now = now.Add(2 * time.Hour)
 	res2 := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "  盗梦空间  "},
 	}, false, false)
 	data2 := res2["data"].(map[string]any)
 	if res2["ok"] != true || data2["cached"] != true || fs.calls != 1 || data2["total"] != float64(1) {
@@ -910,7 +918,7 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"bot_username": "Other_Bot"}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
 	}, false, false)
 	if fs.calls != 2 {
 		t.Fatalf("different bot_username should miss cache, calls=%d", fs.calls)
@@ -919,7 +927,7 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 	resOtherHit := invokeJSON(t, svc, validConfigMap(map[string]any{"bot_username": "other_bot"}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
 	}, false, false)
 	if resOtherHit["data"].(map[string]any)["cached"] != true || fs.calls != 2 {
 		t.Fatalf("case-insensitive bot_username should hit cache: calls=%d res=%+v", fs.calls, resOtherHit)
@@ -927,7 +935,7 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"enable_magnet": false}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
 	}, false, false)
 	if fs.calls != 3 {
 		t.Fatalf("enable_magnet=false should miss enable_magnet=true cache, calls=%d", fs.calls)
@@ -937,7 +945,7 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 	resRefresh := invokeJSON(t, svc, validConfigMap(map[string]any{"search_cache_ttl_hours": 168}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "refresh": true},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间", "refresh": true},
 	}, false, false)
 	if resRefresh["ok"] != true || resRefresh["data"].(map[string]any)["cached"] != nil || fs.calls != 4 {
 		t.Fatalf("refresh:true did not bypass cache: calls=%d res=%+v", fs.calls, resRefresh)
@@ -947,55 +955,57 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 		t.Fatalf("expected resource_cache TTL=169h for 168h search cache, got %v", cachedRes168.ExpiresAt.Sub(now))
 	}
 
-	// Short search_cache_ttl_hours=6 still keeps resource_cache TTL >= 24h (max(24h, 7h) = 24h).
+	// Short search_cache_ttl_hours=6 NEVER shortens existing 169h resource_cache TTL (MAX retention),
+	// while a brand-new resource under 6h search cache gets default 24h (max(24h, 7h) = 24h).
 	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"search_cache_ttl_hours": 6}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "refresh": true},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间", "refresh": true},
 	}, false, false)
 	if fs.calls != 5 {
 		t.Fatalf("expected 5 calls, got %d", fs.calls)
 	}
-	cachedRes6, ok, err := svc.db.GetResource(ctx, slug1, now)
-	if err != nil || !ok || cachedRes6.ExpiresAt.Sub(now) != 24*time.Hour {
-		t.Fatalf("expected resource_cache TTL=24h for 6h search cache, got %v", cachedRes6.ExpiresAt.Sub(now))
+	cachedResRetained, ok, err := svc.db.GetResource(ctx, slug1, now)
+	if err != nil || !ok || cachedResRetained.ExpiresAt.Sub(now) != 169*time.Hour {
+		t.Fatalf("expected existing resource_cache 169h TTL not shortened by 6h search cache, got %v", cachedResRetained.ExpiresAt.Sub(now))
 	}
 
 	// 5. Missing slug in resource_cache forces cache miss and re-queries Telegram!
-	//    Simulate resource_cache expiry by rewriting slug1 with an already-expired timestamp.
-	if err := svc.db.PutResources(ctx, []store.CachedResource{{
-		Slug:      slug1,
-		Kind:      "115",
-		PanType:   "115",
-		URL:       "https://115cdn.com/s/inception115",
-		Title:     "expired",
+	if err := svc.db.PutSearchCache(ctx, store.CachedSearch{
+		CacheKey:  cacheKey,
 		MediaType: "movie",
-		TMDBID:    27205,
-		CreatedAt: now.Add(-48 * time.Hour),
-		ExpiresAt: now.Add(-1 * time.Hour),
-	}}, now.Add(-48*time.Hour)); err != nil {
+		TMDBID:    "27205",
+		ItemsJSON: `[{"slug":"aiying-115-evicted","title":"盗梦空间","panType":"115"}]`,
+		Total:     1,
+		CreatedAt: now,
+		ExpiresAt: now.Add(24 * time.Hour),
+	}, now); err != nil {
 		t.Fatal(err)
 	}
 	resMissingSlug := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
 	}, false, false)
 	if resMissingSlug["ok"] != true || resMissingSlug["data"].(map[string]any)["cached"] != nil || fs.calls != 6 {
 		t.Fatalf("missing/expired resource slug must force cache miss: calls=%d res=%+v", fs.calls, resMissingSlug)
 	}
 
-	// 6. ttl=0 disables hit cache (neither reads existing cache nor writes new cache).
+	// 6. ttl=0 disables hit cache and actively invalidates any old search_cache row for that key.
 	resDisabled := invokeJSON(t, svc, validConfigMap(map[string]any{"search_cache_ttl_hours": 0}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
 	}, false, false)
 	if resDisabled["ok"] != true || resDisabled["data"].(map[string]any)["cached"] != nil || fs.calls != 7 {
 		t.Fatalf("search_cache_ttl_hours=0 must bypass cache: calls=%d res=%+v", fs.calls, resDisabled)
 	}
+	if _, stillCached, _ := svc.db.GetSearchCache(ctx, cacheKey, now); stillCached {
+		t.Fatal("expected search_cache_ttl_hours=0 live refresh to delete old positive search_cache entry")
+	}
 
-	// 7. Empty result (NoMatch) cached for 72h, hits with cached:true & 0 TG calls, expires after 72h.
+	// 7. Empty result (NoMatch) cached for 72h, hits with cached:true & 0 TG calls;
+	//    empty_cache_ttl_hours=0 bypasses AND invalidates the old empty cache entry!
 	fs.results = nil
 	fs.err = resources.NoMatch
 	resEmpty1 := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
@@ -1015,23 +1025,29 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 	if resEmptyHit["ok"] != true || resEmptyHit["data"].(map[string]any)["cached"] != true || fs.calls != 8 {
 		t.Fatalf("expected 72h empty cache hit at +71h: calls=%d res=%+v", fs.calls, resEmptyHit)
 	}
-	// empty_cache_ttl_hours=0 bypasses cached empty result.
+	// Re-populate another empty key to verify 72h natural expiry independently.
+	_ = invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 999002},
+	}, false, false)
+	// empty_cache_ttl_hours=0 bypasses cached empty result AND deletes the old empty cache row.
 	resEmptyDisabled := invokeJSON(t, svc, validConfigMap(map[string]any{"empty_cache_ttl_hours": 0}), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
 		"payload": map[string]any{"mediaType": "tv", "tmdbId": 999001},
 	}, false, false)
-	if resEmptyDisabled["ok"] != true || resEmptyDisabled["data"].(map[string]any)["cached"] != nil || fs.calls != 9 {
+	if resEmptyDisabled["ok"] != true || resEmptyDisabled["data"].(map[string]any)["cached"] != nil || fs.calls != 10 {
 		t.Fatalf("empty_cache_ttl_hours=0 must bypass empty cache: calls=%d res=%+v", fs.calls, resEmptyDisabled)
 	}
-	// Past 72h expires and re-queries Telegram.
-	now = now.Add(2 * time.Hour)
+	// Past 72h (+73h from initial write of 999002 -> +73h) expires and re-queries Telegram.
+	now = now.Add(73 * time.Hour)
 	resEmptyExpired := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
 		"action":  "search",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
-		"payload": map[string]any{"mediaType": "tv", "tmdbId": 999001},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 999002},
 	}, false, false)
-	if resEmptyExpired["ok"] != true || resEmptyExpired["data"].(map[string]any)["cached"] != nil || fs.calls != 10 {
+	if resEmptyExpired["ok"] != true || resEmptyExpired["data"].(map[string]any)["cached"] != nil || fs.calls != 11 {
 		t.Fatalf("empty cache should expire after 72h: calls=%d res=%+v", fs.calls, resEmptyExpired)
 	}
 
@@ -1059,7 +1075,7 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 		if errRes1["ok"] != false || errRes2["ok"] != false || fs.calls != beforeCalls+2 {
 			t.Fatalf("transient error %v was cached! calls=%d before=%d", transientErr, fs.calls, beforeCalls)
 		}
-		key := buildSearchCacheKey("movie", tmdbID, true, "ayclub_bot", 0, nil, 50)
+		key := buildSearchCacheKey("movie", tmdbID, "ayclub_bot", true, 3, 50, 0, nil, "")
 		if _, found, _ := svc.db.GetSearchCache(ctx, key, now); found {
 			t.Fatalf("transient error %v wrote a row to search_cache", transientErr)
 		}
@@ -1083,9 +1099,581 @@ func TestSearchSizeFallbackTaggingAndSearchCacheLifecycle(t *testing.T) {
 		t.Fatalf("dryRun/readOnly called searcher: calls=%d before=%d", fs.calls, beforeCalls)
 	}
 	for _, id := range []int{777001, 777002} {
-		key := buildSearchCacheKey("movie", id, true, "ayclub_bot", 0, nil, 50)
+		key := buildSearchCacheKey("movie", id, "ayclub_bot", true, 3, 50, 0, nil, "")
 		if _, found, _ := svc.db.GetSearchCache(ctx, key, now); found {
 			t.Fatalf("dryRun/readOnly wrote search_cache for tmdbId=%d", id)
 		}
+	}
+}
+
+func TestServiceDesensitizesPwdReceiveCodeAndTGLinksInDisplayAndItemsJSON(t *testing.T) {
+	now := time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{
+		results: []aiying.Candidate{
+			{
+				Title: "盗梦空间 4K pwd=sec_p1 receive_code:rc_2 password=pw_3 提取码：tq_4 访问码:fw_5 密码=mm_6 " +
+					"tg://resolve?domain=ayclub&start=tok7 https://example.test/x?pwd=u8 " +
+					"ed2k://|file|a.mkv|100|0123456789abcdef0123456789abcdef|/ magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+				URL:      "https://115cdn.com/s/desensitize115",
+				Password: "ab12",
+				Kind:     "115",
+				Size:     "18.5GB",
+				RawText:  "盗梦空间 4K tg://join?invite=inv9 ?pwd=raw10 &receive_code=raw11",
+			},
+		},
+	}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	res := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if res["ok"] != true {
+		t.Fatalf("search failed: %+v", res)
+	}
+	respBytes, _ := json.Marshal(res)
+	cacheKey := buildSearchCacheKey("movie", 27205, "ayclub_bot", true, 3, 50, 0, nil, "盗梦空间")
+	sc, found, err := svc.db.GetSearchCache(ctx, cacheKey, now)
+	if err != nil || !found {
+		t.Fatalf("expected search_cache entry, found=%v err=%v", found, err)
+	}
+
+	forbidden := []string{
+		"sec_p1", "rc_2", "pw_3", "tq_4", "fw_5", "mm_6",
+		"tg://", "tok7", "inv9", "raw10", "raw11",
+		"https://", "http://", "ed2k://", "magnet:?",
+		"example.test", "115cdn.com", "desensitize115", "ab12",
+		"pwd=", "receive_code", "password=", "提取码", "访问码", "密码=",
+	}
+	for _, secret := range forbidden {
+		if strings.Contains(string(respBytes), secret) {
+			t.Fatalf("display response leaked %q: %s", secret, respBytes)
+		}
+		if strings.Contains(sc.ItemsJSON, secret) {
+			t.Fatalf("search_cache.items_json leaked %q: %s", secret, sc.ItemsJSON)
+		}
+	}
+
+	// Also verify sanitizeSearchItems cleans Remark and MediaURL if populated in cached JSON.
+	dirtyRemark := "备注 pwd=rem_sec tg://resolve?domain=bot 蓝光收藏"
+	dirtyMedia := "tg://join?invite=media_sec"
+	items := []SearchItem{{
+		Slug:     "aiying-115-test",
+		Title:    "盗梦空间 receive_code=rc_title",
+		Remark:   &dirtyRemark,
+		MediaURL: &dirtyMedia,
+	}}
+	sanitizeSearchItems(items, 27205)
+	if items[0].Title != "盗梦空间" || items[0].Remark == nil || *items[0].Remark != "备注 蓝光收藏" || items[0].MediaURL != nil {
+		t.Fatalf("sanitizeSearchItems did not strip Remark/MediaURL secrets: title=%q remark=%v media=%v",
+			items[0].Title, items[0].Remark, items[0].MediaURL)
+	}
+}
+
+type e2eConv struct {
+	pages    []aiying.Message
+	idx      int
+	clickErr error
+}
+
+func (c *e2eConv) Send(context.Context, string) (int32, error) { return 100, nil }
+func (c *e2eConv) Next(ctx context.Context, _ int32, _ *aiying.Message) (aiying.Message, error) {
+	if c.idx >= len(c.pages) {
+		<-ctx.Done()
+		return aiying.Message{}, ctx.Err()
+	}
+	m := c.pages[c.idx]
+	c.idx++
+	return m, nil
+}
+func (c *e2eConv) Click(context.Context, aiying.Message, aiying.Button) error { return c.clickErr }
+func (c *e2eConv) Close()                                                     {}
+
+func TestEndToEndPartialPaginationNeverCachesTruncatedFirstPage(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
+
+	page1 := aiying.Message{
+		ID:   101,
+		Text: "第 1 页\n盗梦空间 4K https://115cdn.com/s/p1item?password=aa11",
+		Buttons: []aiying.Button{
+			{Text: "下一页", Data: "page:0123456789abcdef:2"},
+		},
+	}
+	page2 := aiying.Message{
+		ID:   101,
+		Text: "第 2 页\n盗梦空间 1080P https://115cdn.com/s/p2item?password=bb22",
+	}
+
+	var mode string
+	var opens int
+	engine := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		opens++
+		switch mode {
+		case "click_fail":
+			return &e2eConv{pages: []aiying.Message{page1}, clickErr: fmt.Errorf("callback error")}, nil
+		case "page2_timeout":
+			return &e2eConv{pages: []aiying.Message{page1}}, nil
+		default:
+			return &e2eConv{pages: []aiying.Message{page1, page2}}, nil
+		}
+	})
+	dir := t.TempDir()
+	db, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	engine.SetQuotaRecorder(db.SaveQuota)
+
+	svc := &Service{
+		db:     db,
+		search: engine,
+		engine: engine,
+		now:    func() time.Time { return now },
+	}
+	cfg := validConfigMap(map[string]any{
+		"min_interval_seconds":   1,
+		"search_timeout_seconds": 5,
+		"max_pages":              3,
+	})
+
+	// 1. Page 1 succeeds + Page 2 click fails -> returns Page 1 item, search_cache has 0 rows!
+	mode = "click_fail"
+	r1 := invokeJSON(t, svc, cfg, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if r1["ok"] != true || r1["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("expected partial page-1 result on page-2 click failure, got %+v", r1)
+	}
+	if cnt, err := db.CountSearchCache(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 search_cache rows after page-2 click failure, got count=%d err=%v", cnt, err)
+	}
+	// Returned partial item is still unlockable in resource_cache!
+	p1Slug := r1["data"].(map[string]any)["items"].([]any)[0].(map[string]any)["slug"].(string)
+	unlockP1 := invokeJSON(t, svc, cfg, map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": p1Slug},
+	}, false, false)
+	if unlockP1["ok"] != true || unlockP1["data"].(map[string]any)["accessCode"] != "aa11" {
+		t.Fatalf("partial result item should remain unlockable: %+v", unlockP1)
+	}
+
+	// 2. Page 1 succeeds + Page 2 Next times out -> returns Page 1 item, search_cache STILL has 0 rows!
+	timeoutEngine := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		opens++
+		return &e2eConv{pages: []aiying.Message{page1}}, nil
+	})
+	svc.search = timeoutEngine
+	svc.engine = timeoutEngine
+	tCtx, cancel := context.WithTimeout(ctx, 3200*time.Millisecond) // leaves ~200ms after 3s syncBudgetReserve
+	defer cancel()
+	r2 := invokeJSONCtx(t, tCtx, svc, fbz.Invocation{Config: cfg}, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	})
+	if r2["ok"] != true || r2["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("expected partial page-1 result on page-2 timeout, got %+v", r2)
+	}
+	if cnt, err := db.CountSearchCache(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected 0 search_cache rows after page-2 timeout, got count=%d err=%v", cnt, err)
+	}
+
+	// 3. Full multi-page completion (Page 1 + Page 2) -> writes search_cache (count == 1) and next call hits cache!
+	mode = "complete"
+	// Use a fresh engine without 1s real-time sleep wait for instant execution.
+	fastEngine := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
+		opens++
+		return &e2eConv{pages: []aiying.Message{page1, page2}}, nil
+	})
+	svc.search = fastEngine
+	svc.engine = fastEngine
+	opensBefore := opens
+	r3 := invokeJSON(t, svc, cfg, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if r3["ok"] != true || r3["data"].(map[string]any)["total"] != float64(2) || opens != opensBefore+1 {
+		t.Fatalf("expected full 2-page result, opens=%d res=%+v", opens, r3)
+	}
+	if cnt, err := db.CountSearchCache(ctx); err != nil || cnt != 1 {
+		t.Fatalf("expected 1 search_cache row after complete pagination, got count=%d err=%v", cnt, err)
+	}
+	r4 := invokeJSON(t, svc, cfg, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if r4["ok"] != true || r4["data"].(map[string]any)["cached"] != true || opens != opensBefore+1 {
+		t.Fatalf("expected subsequent search to hit search_cache without opening Telegram: opens=%d res=%+v", opens, r4)
+	}
+}
+
+func TestSearchCacheKeyIsolatesNormalizedTitleMaxPagesAndUnifiedLimit(t *testing.T) {
+	now := time.Date(2026, 7, 4, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+
+	// 1. Different title values ("" vs "盗梦空间" vs "全面启动") under the SAME tmdbId never pollute each other!
+	fs.results = nil
+	fs.err = resources.NoMatch
+	emptyAlias := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "不存在的异名"},
+	}, false, false)
+	if emptyAlias["ok"] != true || emptyAlias["data"].(map[string]any)["total"] != float64(0) || fs.calls != 1 {
+		t.Fatalf("alias search failed: %+v", emptyAlias)
+	}
+
+	// Querying same tmdbId=27205 with empty title "" or "Inception" MUST NOT hit "不存在的异名"'s empty cache!
+	fs.err = nil
+	fs.results = []aiying.Candidate{{Title: "Inception 2010 4K", URL: "https://115cdn.com/s/inc_en", Kind: "115"}}
+	noTitleRes := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205},
+	}, false, false)
+	if noTitleRes["data"].(map[string]any)["cached"] != nil || noTitleRes["data"].(map[string]any)["total"] != float64(1) || fs.calls != 2 {
+		t.Fatalf("empty title collided with alias title cache: calls=%d res=%+v", fs.calls, noTitleRes)
+	}
+
+	enTitleRes := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "  INCEPTION "},
+	}, false, false)
+	if enTitleRes["data"].(map[string]any)["cached"] != nil || fs.calls != 3 {
+		t.Fatalf("non-empty title collided with empty title cache: calls=%d res=%+v", fs.calls, enTitleRes)
+	}
+	// Normalized case/whitespace ("inception") DOES hit the "  INCEPTION " cache!
+	enTitleHit := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "inception"},
+	}, false, false)
+	if enTitleHit["data"].(map[string]any)["cached"] != true || fs.calls != 3 {
+		t.Fatalf("normalized lowercase/trimmed title should hit cache: calls=%d res=%+v", fs.calls, enTitleHit)
+	}
+
+	// 2. Increasing max_pages (1 -> 3) or limit (10 -> 30) misses the smaller-cap cache!
+	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"max_pages": 1}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "inception", "limit": 10},
+	}, false, false)
+	if fs.calls != 4 {
+		t.Fatalf("max_pages=1, limit=10 should miss max_pages=3, limit=50 cache: calls=%d", fs.calls)
+	}
+	// Increasing max_pages from 1 -> 3 (keeping limit=10) misses max_pages=1 cache.
+	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"max_pages": 3}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "inception", "limit": 10},
+	}, false, false)
+	if fs.calls != 5 {
+		t.Fatalf("increasing max_pages 1->3 should miss old cache: calls=%d", fs.calls)
+	}
+	// Increasing limit from 10 -> 30 misses limit=10 cache.
+	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"max_pages": 3}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "inception", "limit": 30},
+	}, false, false)
+	if fs.calls != 6 {
+		t.Fatalf("increasing limit 10->30 should miss old cache: calls=%d", fs.calls)
+	}
+	// Unified MaxSearchLimit (50): limit=50, limit=0 (omitted), and limit=200 share the exact same normalized limit=50 key!
+	exactCapHit := invokeJSON(t, svc, validConfigMap(map[string]any{"max_pages": 3}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "inception", "limit": 50},
+	}, false, false)
+	if exactCapHit["data"].(map[string]any)["cached"] != true || fs.calls != 6 {
+		t.Fatalf("limit=50 should match default MaxSearchLimit key: calls=%d res=%+v", fs.calls, exactCapHit)
+	}
+	overCapHit := invokeJSON(t, svc, validConfigMap(map[string]any{"max_pages": 3}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "inception", "limit": 200},
+	}, false, false)
+	if overCapHit["data"].(map[string]any)["cached"] != true || fs.calls != 6 {
+		t.Fatalf("limit=200 should clamp to aiying.MaxSearchLimit (50) and hit existing cache: calls=%d res=%+v", fs.calls, overCapHit)
+	}
+}
+
+func TestRefreshWithZeroTargetTTLInvalidatesStaleOppositeSearchCache(t *testing.T) {
+	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{
+		results: []aiying.Candidate{{Title: "盗梦空间 4K", URL: "https://115cdn.com/s/hit1", Kind: "115"}},
+	}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+
+	// Scenario A: Had positive cached hit -> empty_cache_ttl_hours=0 + refresh:true returns empty (NoMatch) ->
+	// next normal search MUST NOT hit stale positive cache!
+	cfgEmptyZero := validConfigMap(map[string]any{
+		"search_cache_ttl_hours": 24,
+		"empty_cache_ttl_hours":  0,
+	})
+	firstHit := invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if firstHit["data"].(map[string]any)["total"] != float64(1) || fs.calls != 1 {
+		t.Fatalf("setup hit failed: %+v", firstHit)
+	}
+	// Confirm positive cache is active before refresh.
+	cachedHit := invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if cachedHit["data"].(map[string]any)["cached"] != true || fs.calls != 1 {
+		t.Fatalf("expected positive cache hit: %+v", cachedHit)
+	}
+	// Now upstream becomes empty; refresh:true under empty_cache_ttl_hours=0 MUST delete old positive cache!
+	fs.results = nil
+	fs.err = resources.NoMatch
+	refEmpty := invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间", "refresh": true},
+	}, false, false)
+	if refEmpty["data"].(map[string]any)["total"] != float64(0) || fs.calls != 2 {
+		t.Fatalf("refresh empty failed: %+v", refEmpty)
+	}
+	// Next normal search (refresh:false) MUST query upstream live (total:0, cached:nil), NEVER returning stale hit1!
+	afterInvalidation := invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "盗梦空间"},
+	}, false, false)
+	if afterInvalidation["data"].(map[string]any)["cached"] != nil ||
+		afterInvalidation["data"].(map[string]any)["total"] != float64(0) || fs.calls != 3 {
+		t.Fatalf("stale positive cache survived empty refresh with empty_cache_ttl_hours=0! calls=%d res=%+v", fs.calls, afterInvalidation)
+	}
+
+	// Also test 0-candidate nil-error empty return invalidating positive cache when empty_cache_ttl_hours=0.
+	fs.err = nil
+	fs.results = []aiying.Candidate{{Title: "盗梦空间 4K", URL: "https://115cdn.com/s/hit2", Kind: "115"}}
+	_ = invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27206},
+	}, false, false)
+	fs.results = []aiying.Candidate{}
+	_ = invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27206, "refresh": true},
+	}, false, false)
+	beforeZeroSliceCheck := fs.calls
+	checkZeroSlice := invokeJSON(t, svc, cfgEmptyZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27206},
+	}, false, false)
+	if checkZeroSlice["data"].(map[string]any)["cached"] != nil ||
+		checkZeroSlice["data"].(map[string]any)["total"] != float64(0) || fs.calls != beforeZeroSliceCheck+1 {
+		t.Fatalf("stale positive cache survived 0-item refresh! calls=%d res=%+v", fs.calls, checkZeroSlice)
+	}
+
+	// Scenario B (Reverse): Had empty cached result -> search_cache_ttl_hours=0 + refresh:true returns hit ->
+	// next normal search MUST NOT hit stale empty cache!
+	cfgHitZero := validConfigMap(map[string]any{
+		"search_cache_ttl_hours": 0,
+		"empty_cache_ttl_hours":  72,
+	})
+	fs.results = nil
+	fs.err = resources.NoMatch
+	_ = invokeJSON(t, svc, cfgHitZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 108545},
+	}, false, false)
+	// Confirm empty cache hits.
+	beforeEmpHit := fs.calls
+	empCached := invokeJSON(t, svc, cfgHitZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 108545},
+	}, false, false)
+	if empCached["data"].(map[string]any)["cached"] != true || fs.calls != beforeEmpHit {
+		t.Fatalf("expected empty cache hit: %+v", empCached)
+	}
+	// Upstream now has resource; refresh:true under search_cache_ttl_hours=0 MUST delete old empty cache!
+	fs.err = nil
+	fs.results = []aiying.Candidate{{Title: "三体 S01 4K", URL: "https://115cdn.com/s/santi_new", Kind: "115"}}
+	refHit := invokeJSON(t, svc, cfgHitZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 108545, "refresh": true},
+	}, false, false)
+	if refHit["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("refresh hit failed: %+v", refHit)
+	}
+	beforeNextNormal := fs.calls
+	nextNormal := invokeJSON(t, svc, cfgHitZero, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 108545},
+	}, false, false)
+	if nextNormal["data"].(map[string]any)["cached"] != nil ||
+		nextNormal["data"].(map[string]any)["total"] != float64(1) || fs.calls != beforeNextNormal+1 {
+		t.Fatalf("stale empty cache survived positive refresh with search_cache_ttl_hours=0! calls=%d res=%+v", fs.calls, nextNormal)
+	}
+}
+
+func TestSlugIsolatesAccessCodeContextAndRetainsLongestResourceTTL(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	// Search 1 (title="版本A") returns 115 URL with accessCode="ab12" and long TTL (168h -> resource 169h).
+	fs.results = []aiying.Candidate{{
+		Title:    "盗梦空间 版本A",
+		URL:      "https://115cdn.com/s/sharedcode",
+		Password: "ab12",
+		Kind:     "115",
+	}}
+	s1 := invokeJSON(t, svc, validConfigMap(map[string]any{"search_cache_ttl_hours": 168}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "版本A"},
+	}, false, false)
+	slugA := s1["data"].(map[string]any)["items"].([]any)[0].(map[string]any)["slug"].(string)
+
+	// Search 2 (title="版本B") returns the SAME 115 URL with DIFFERENT accessCode="cd34" (and another with "").
+	fs.results = []aiying.Candidate{
+		{
+			Title:    "盗梦空间 版本B",
+			URL:      "https://115cdn.com/s/sharedcode",
+			Password: "cd34",
+			Kind:     "115",
+		},
+		{
+			Title:    "盗梦空间 无码版",
+			URL:      "https://115cdn.com/s/sharedcode",
+			Password: "",
+			Kind:     "115",
+		},
+	}
+	s2 := invokeJSON(t, svc, validConfigMap(map[string]any{"search_cache_ttl_hours": 1}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "版本B"},
+	}, false, false)
+	itemsB := s2["data"].(map[string]any)["items"].([]any)
+	slugB := itemsB[0].(map[string]any)["slug"].(string)
+	slugEmpty := itemsB[1].(map[string]any)["slug"].(string)
+
+	if slugA == slugB || slugA == slugEmpty || slugB == slugEmpty {
+		t.Fatalf("expected distinct slugs per accessCode, got slugA=%q slugB=%q slugEmpty=%q", slugA, slugB, slugEmpty)
+	}
+	// Different mediaType or tmdbId also produces distinct slugs.
+	cBase := aiying.Candidate{Kind: "115", URL: "https://115cdn.com/s/sharedcode", Password: "ab12"}
+	if makeSlug("movie", 27205, cBase) == makeSlug("tv", 27205, cBase) ||
+		makeSlug("movie", 27205, cBase) == makeSlug("movie", 99999, cBase) {
+		t.Fatal("expected mediaType and tmdbId to isolate resource slugs")
+	}
+
+	// Unlocking slugA STILL returns "ab12" (never overwritten by "cd34" or "")!
+	uA := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slugA},
+	}, false, false)
+	if uA["ok"] != true || uA["data"].(map[string]any)["accessCode"] != "ab12" ||
+		uA["data"].(map[string]any)["fullUrl"] != "https://115cdn.com/s/sharedcode?password=ab12" {
+		t.Fatalf("slugA passcode was overwritten: %+v", uA)
+	}
+	uB := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "unlock",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slugB},
+	}, false, false)
+	if uB["ok"] != true || uB["data"].(map[string]any)["accessCode"] != "cd34" {
+		t.Fatalf("slugB passcode mismatch: %+v", uB)
+	}
+
+	// Re-writing slugA under a short 1h search_cache TTL MUST NOT shorten slugA's 169h resource_cache TTL!
+	fs.results = []aiying.Candidate{{
+		Title:    "盗梦空间 版本A",
+		URL:      "https://115cdn.com/s/sharedcode",
+		Password: "ab12",
+		Kind:     "115",
+	}}
+	_ = invokeJSON(t, svc, validConfigMap(map[string]any{"search_cache_ttl_hours": 1}), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "movie", "tmdbId": 27205, "title": "短TTL重查"},
+	}, false, false)
+	resA, ok, err := svc.db.GetResource(ctx, slugA, now)
+	if err != nil || !ok || resA.ExpiresAt.Sub(now) != 169*time.Hour {
+		t.Fatalf("short TTL write shortened slugA 169h expiry: got=%v ok=%v err=%v", resA.ExpiresAt.Sub(now), ok, err)
+	}
+}
+
+func TestTaggingAndScoringRejectNegatedTechSpecsAndSynopsis(t *testing.T) {
+	// 1. Negative descriptions/remarks produce ZERO false technical tags and ZERO bonus points!
+	negCandidate := aiying.Candidate{
+		Title:   "普通版资源",
+		Kind:    "115",
+		RawText: "简介：不含4K / 非HDR / 无杜比视界 | 备注：不是原盘 不支持Atmos 没有中字 no TrueHD non-REMUX nonHDR 无特效",
+	}
+	negTags := extractTags(negCandidate, "movie")
+	if len(negTags) != 0 {
+		t.Fatalf("expected 0 technical tags on negated/synopsis text, got %+v", negTags)
+	}
+	if gotScore := scoreItem("115", negTags); gotScore != 1000 {
+		t.Fatalf("expected pure base score 1000 with 0 false bonuses, got %d", gotScore)
+	}
+
+	// Mixed positive + negated: keeps ONLY positive 1080P, rejects negated 4K/HDR/DV/Atmos/中字!
+	mixedCandidate := aiying.Candidate{
+		Title:   "盗梦空间 1080P",
+		Kind:    "115",
+		RawText: "不含4K 非HDR 无杜比视界 没有中字 no Atmos",
+	}
+	mixedTags := extractTags(mixedCandidate, "movie")
+	if len(mixedTags) != 1 || mixedTags[0].Label != "1080P" {
+		t.Fatalf("expected only [1080P], got %+v", mixedTags)
+	}
+	if gotScore := scoreItem("115", mixedTags); gotScore != 1020 {
+		t.Fatalf("expected 1020 (1000 + 20 for 1080P), got %d", gotScore)
+	}
+
+	// 2. Positive control (including titles containing 无 / No / Non- not negating tech keywords):
+	//    full tags and full bonus score preserved!
+	posCandidate := aiying.Candidate{
+		Title:   "无间道 / No Time to Die / Non-Stop 4K HDR 杜比视界 原盘 REMUX Atmos 国粤双语 特效 中字",
+		Kind:    "115",
+		RawText: "4K HDR 杜比视界 原盘 REMUX Atmos 国粤双语 特效 中字",
+	}
+	posTags := extractTags(posCandidate, "movie")
+	posSet := map[string]bool{}
+	for _, tg := range posTags {
+		posSet[tg.Label] = true
+	}
+	for _, want := range []string{"4K", "杜比视界", "HDR", "REMUX", "原盘", "Atmos", "国粤双语", "中字", "特效"} {
+		if !posSet[want] {
+			t.Fatalf("positive control lost tag %q: %+v", want, posTags)
+		}
+	}
+	if gotScore := scoreItem("115", posTags); gotScore <= 1080 {
+		t.Fatalf("expected full positive bonus score > 1080, got %d", gotScore)
 	}
 }

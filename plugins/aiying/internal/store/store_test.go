@@ -287,3 +287,97 @@ func TestSearchCacheCRUDExpiryEvictionHasAllResourcesAndRestart(t *testing.T) {
 		t.Fatal("expected newest key-06 to remain")
 	}
 }
+
+func TestDeleteSearchCacheAndResourceCacheMaxExpiryRetention(t *testing.T) {
+	s, _ := openTest(t)
+	ctx := context.Background()
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. SaveResourceCache / PutResources ON CONFLICT(slug) DO UPDATE keeps MAX(expires_at).
+	slug := "aiying-115-ttlmax"
+	longExp := base.Add(169 * time.Hour)
+	shortExp := base.Add(24 * time.Hour)
+	longerExp := base.Add(200 * time.Hour)
+
+	if err := s.PutResources(ctx, []CachedResource{{
+		Slug:       slug,
+		Kind:       "115",
+		PanType:    "115",
+		URL:        "https://115cdn.com/s/ttlmax",
+		AccessCode: "ab12",
+		FullURL:    "https://115cdn.com/s/ttlmax?password=ab12",
+		Title:      "First Write",
+		MediaType:  "movie",
+		TMDBID:     27205,
+		CreatedAt:  base,
+		ExpiresAt:  longExp,
+	}}, base); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-writing same slug with a SHORTER TTL must NOT shorten existing 169h expiry!
+	if err := s.PutResources(ctx, []CachedResource{{
+		Slug:       slug,
+		Kind:       "115",
+		PanType:    "115",
+		URL:        "https://115cdn.com/s/ttlmax",
+		AccessCode: "ab12",
+		FullURL:    "https://115cdn.com/s/ttlmax?password=ab12",
+		Title:      "Second Shorter Write",
+		MediaType:  "movie",
+		TMDBID:     27205,
+		CreatedAt:  base.Add(time.Hour),
+		ExpiresAt:  shortExp,
+	}}, base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := s.GetResource(ctx, slug, base.Add(50*time.Hour))
+	if err != nil || !ok || !got.ExpiresAt.Equal(longExp) || got.Title != "Second Shorter Write" {
+		t.Fatalf("short TTL overwrote longer TTL: got=%+v ok=%v err=%v wantExp=%v", got, ok, err, longExp)
+	}
+
+	// Re-writing same slug with an EVEN LONGER TTL extends expiry to 200h.
+	if err := s.PutResources(ctx, []CachedResource{{
+		Slug:       slug,
+		Kind:       "115",
+		PanType:    "115",
+		URL:        "https://115cdn.com/s/ttlmax",
+		AccessCode: "ab12",
+		FullURL:    "https://115cdn.com/s/ttlmax?password=ab12",
+		Title:      "Third Longer Write",
+		MediaType:  "movie",
+		TMDBID:     27205,
+		CreatedAt:  base.Add(2 * time.Hour),
+		ExpiresAt:  longerExp,
+	}}, base.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got2, ok, err := s.GetResource(ctx, slug, base.Add(180*time.Hour))
+	if err != nil || !ok || !got2.ExpiresAt.Equal(longerExp) {
+		t.Fatalf("longer TTL did not extend expiry: got=%+v ok=%v err=%v wantExp=%v", got2, ok, err, longerExp)
+	}
+
+	// 2. DeleteSearchCache removes targeted key without touching sibling keys.
+	for _, k := range []string{"k-del", "k-keep"} {
+		if err := s.PutSearchCache(ctx, CachedSearch{
+			CacheKey:  k,
+			MediaType: "movie",
+			TMDBID:    "27205",
+			ItemsJSON: "[]",
+			Total:     0,
+			CreatedAt: base,
+			ExpiresAt: base.Add(24 * time.Hour),
+		}, base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DeleteSearchCache(ctx, "k-del"); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, _ := s.GetSearchCache(ctx, "k-del", base); found {
+		t.Fatal("expected k-del to be deleted")
+	}
+	if _, found, _ := s.GetSearchCache(ctx, "k-keep", base); !found {
+		t.Fatal("expected sibling k-keep to remain")
+	}
+}

@@ -30,9 +30,9 @@ func TestGapSearchTermAndPartialPagination(t *testing.T) {
 			engine := NewEngine(func(context.Context, Config) (Conversation, error) { return conn, nil })
 			cfg := testConfig()
 			cfg.Timeout, cfg.AllowPack = 40*time.Millisecond, true
-			results, err := engine.Search(context.Background(), cfg, resources.Query{Title: " 遮天 ", TMDBID: test.tmdb, Season: 1, Episodes: []int{194}, MediaType: "tv"})
-			if err != nil || conn.query != test.query || len(results) != 1 || results[0].Size != "1.07G" {
-				t.Fatalf("term=%q results=%+v err=%v", conn.query, results, err)
+			res, err := engine.Search(context.Background(), cfg, resources.Query{Title: " 遮天 ", TMDBID: test.tmdb, Season: 1, Episodes: []int{194}, MediaType: "tv"})
+			if err != nil || res.Complete || conn.query != test.query || len(res.Candidates) != 1 || res.Candidates[0].Size != "1.07G" {
+				t.Fatalf("term=%q res=%+v err=%v", conn.query, res, err)
 			}
 		})
 	}
@@ -78,9 +78,9 @@ func TestSearchKeepsPaginationBlockingErrorsWithFirstPage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			conn := &fakeConversation{messages: []Message{first, {ID: 12, Text: tt.reply}}, clickErr: tt.click}
 			engine := NewEngine(func(context.Context, Config) (Conversation, error) { return conn, nil })
-			rows, err := engine.Search(context.Background(), testConfig(), resources.Query{Title: "Fixture"})
-			if !errors.Is(err, tt.want) || len(rows) != 1 || rows[0].URL != "https://115.com/s/first" {
-				t.Fatalf("rows=%+v, err=%v, want %s with first page", rows, err, tt.want)
+			res, err := engine.Search(context.Background(), testConfig(), resources.Query{Title: "Fixture"})
+			if !errors.Is(err, tt.want) || res.Complete || len(res.Candidates) != 1 || res.Candidates[0].URL != "https://115.com/s/first" {
+				t.Fatalf("res=%+v, err=%v, want %s with incomplete first page", res, err, tt.want)
 			}
 		})
 	}

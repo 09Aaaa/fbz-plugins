@@ -20,7 +20,7 @@ import (
 var chinaTZ = time.FixedZone("Asia/Shanghai", 8*3600)
 
 type searcher interface {
-	Search(context.Context, aiying.Config, resources.Query) ([]aiying.Candidate, error)
+	Search(context.Context, aiying.Config, resources.Query) (aiying.SearchResult, error)
 	Status() (aiying.Snapshot, bool)
 }
 
@@ -323,21 +323,26 @@ type searchPayload struct {
 	ReadOnly  bool    `json:"readOnly"`
 }
 
-func buildSearchCacheKey(mediaType string, tmdbID int, enableMagnet bool, botUsername string, season int, episodes []int, limit int) string {
+func buildSearchCacheKey(mediaType string, tmdbID int, botUsername string, enableMagnet bool, maxPages int, limit int, season int, episodes []int, title string) string {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
 	bot := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(botUsername), "@"))
 	if bot == "" {
 		bot = "ayclub_bot"
 	}
+	effMaxPages := aiying.NormalizeMaxPages(maxPages)
+	effLimit := aiying.NormalizeSearchLimit(limit, aiying.MaxSearchLimit)
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s:%d:m=%t:bot=%s", mediaType, tmdbID, enableMagnet, bot)
+	fmt.Fprintf(&b, "%s|%d|bot=%s|m=%t|p=%d|lim=%d", mt, tmdbID, bot, enableMagnet, effMaxPages, effLimit)
 	if season > 0 {
-		fmt.Fprintf(&b, ":s=%d", season)
+		fmt.Fprintf(&b, "|s=%d", season)
 	}
 	if len(episodes) > 0 {
 		eps := append([]int(nil), episodes...)
 		slices.Sort(eps)
 		eps = slices.Compact(eps)
-		b.WriteString(":e=")
+		b.WriteString("|e=")
 		for i, ep := range eps {
 			if i > 0 {
 				b.WriteByte(',')
@@ -345,10 +350,34 @@ func buildSearchCacheKey(mediaType string, tmdbID int, enableMagnet bool, botUse
 			b.WriteString(strconv.Itoa(ep))
 		}
 	}
-	if limit > 0 && limit != 50 {
-		fmt.Fprintf(&b, ":lim=%d", limit)
-	}
+	fmt.Fprintf(&b, "|t=%d:%s", len(normTitle), normTitle)
 	return b.String()
+}
+
+func sanitizeSearchItems(items []SearchItem, tmdbID int) {
+	for i := range items {
+		cleanedTitle := aiying.SanitizeDisplayText(items[i].Title)
+		if cleanedTitle == "" {
+			cleanedTitle = fmt.Sprintf("爱影资源 #%d", tmdbID)
+		}
+		items[i].Title = cleanedTitle
+		if items[i].Remark != nil {
+			cleanedRemark := aiying.SanitizeDisplayText(*items[i].Remark)
+			if cleanedRemark == "" {
+				items[i].Remark = nil
+			} else {
+				items[i].Remark = &cleanedRemark
+			}
+		}
+		if items[i].MediaURL != nil {
+			cleanedMedia := aiying.SanitizeDisplayText(*items[i].MediaURL)
+			if cleanedMedia == "" {
+				items[i].MediaURL = nil
+			} else {
+				items[i].MediaURL = &cleanedMedia
+			}
+		}
+	}
 }
 
 func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actionRequest, noNetwork bool) ActionResponse {
@@ -380,11 +409,9 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		return errResponse("unauthorized", cfgErr.Error())
 	}
 
-	limit := int(payload.Limit)
-	if limit <= 0 {
-		limit = 50
-	}
-	cacheKey := buildSearchCacheKey(mediaType, int(payload.TMDBID), cfg.EnableMagnet, cfg.botName(), int(payload.Season), payload.Episodes, limit)
+	limit := aiying.NormalizeSearchLimit(int(payload.Limit), aiying.MaxSearchLimit)
+	maxPages := aiying.NormalizeMaxPages(int(cfg.MaxPages))
+	cacheKey := buildSearchCacheKey(mediaType, int(payload.TMDBID), cfg.botName(), cfg.EnableMagnet, maxPages, limit, int(payload.Season), payload.Episodes, payload.Title)
 	hitTTL := time.Duration(cfg.SearchCacheTTLHours) * time.Hour
 	emptyTTL := time.Duration(cfg.EmptyCacheTTLHours) * time.Hour
 
@@ -407,6 +434,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 						}
 					}
 					if valid {
+						sanitizeSearchItems(cachedItems, int(payload.TMDBID))
 						panCounts := map[string]int{}
 						for _, item := range cachedItems {
 							panCounts[item.PanType]++
@@ -441,22 +469,28 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		Limit:           limit,
 	}
 
-	candidates, err := s.search.Search(ctx, tgCfg, q)
+	res, err := s.search.Search(ctx, tgCfg, q)
 	if err != nil {
 		code := resources.Reason(err)
 		if code == resources.NoMatch {
-			now := s.now()
-			if emptyTTL > 0 {
-				if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
-					CacheKey:  cacheKey,
-					MediaType: mediaType,
-					TMDBID:    strconv.Itoa(int(payload.TMDBID)),
-					ItemsJSON: "[]",
-					Total:     0,
-					CreatedAt: now,
-					ExpiresAt: now.Add(emptyTTL),
-				}, now); saveErr != nil && s.logger != nil {
-					s.logger.WarnContext(ctx, "Aiying empty search cache write failed", "error", saveErr.Error())
+			if res.Complete {
+				now := s.now()
+				if emptyTTL > 0 {
+					if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
+						CacheKey:  cacheKey,
+						MediaType: mediaType,
+						TMDBID:    strconv.Itoa(int(payload.TMDBID)),
+						ItemsJSON: "[]",
+						Total:     0,
+						CreatedAt: now,
+						ExpiresAt: now.Add(emptyTTL),
+					}, now); saveErr != nil && s.logger != nil {
+						s.logger.WarnContext(ctx, "Aiying empty search cache write failed", "error", saveErr.Error())
+					}
+				} else {
+					if delErr := s.db.DeleteSearchCache(ctx, cacheKey); delErr != nil && s.logger != nil {
+						s.logger.WarnContext(ctx, "Aiying stale search cache invalidation failed", "error", delErr.Error())
+					}
 				}
 			}
 			return okResponse(map[string]any{
@@ -469,6 +503,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		}
 		return s.mapSearchError(code)
 	}
+	candidates := res.Candidates
 
 	now := s.now()
 	nowRFC3339 := now.UTC().Format(time.RFC3339)
@@ -494,8 +529,8 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		meta := panMetaForKind(c.Kind)
 		slug := makeSlug(mediaType, int(payload.TMDBID), c)
 		fullURL := buildFullURL(meta.PanType, c.URL, c.Password)
-		title := aiying.CleanDisplayTitle(c.Title)
-		cleanRawText := aiying.CleanDisplayTitle(c.RawText)
+		title := aiying.SanitizeDisplayText(c.Title)
+		cleanRawText := aiying.SanitizeDisplayText(c.RawText)
 		sizeText := strings.TrimSpace(c.Size)
 		if sizeText == "" {
 			sizeText = extractSizeText(strings.TrimSpace(title + " " + cleanRawText))
@@ -598,6 +633,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 	for i, sItem := range scored {
 		items[i] = sItem.item
 	}
+	sanitizeSearchItems(items, int(payload.TMDBID))
 
 	if len(cached) > 0 {
 		if err := s.db.PutResources(ctx, cached, now); err != nil {
@@ -605,31 +641,45 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		}
 	}
 
-	if len(items) > 0 && hitTTL > 0 {
-		if encoded, err := json.Marshal(items); err == nil {
-			if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
-				CacheKey:  cacheKey,
-				MediaType: mediaType,
-				TMDBID:    strconv.Itoa(int(payload.TMDBID)),
-				ItemsJSON: string(encoded),
-				Total:     len(items),
-				CreatedAt: now,
-				ExpiresAt: searchCacheExpiresAt,
-			}, now); saveErr != nil && s.logger != nil {
-				s.logger.WarnContext(ctx, "Aiying search cache write failed", "error", saveErr.Error())
+	if res.Complete {
+		if len(items) > 0 {
+			if hitTTL > 0 {
+				if encoded, err := json.Marshal(items); err == nil {
+					if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
+						CacheKey:  cacheKey,
+						MediaType: mediaType,
+						TMDBID:    strconv.Itoa(int(payload.TMDBID)),
+						ItemsJSON: string(encoded),
+						Total:     len(items),
+						CreatedAt: now,
+						ExpiresAt: searchCacheExpiresAt,
+					}, now); saveErr != nil && s.logger != nil {
+						s.logger.WarnContext(ctx, "Aiying search cache write failed", "error", saveErr.Error())
+					}
+				}
+			} else {
+				if delErr := s.db.DeleteSearchCache(ctx, cacheKey); delErr != nil && s.logger != nil {
+					s.logger.WarnContext(ctx, "Aiying stale search cache invalidation failed", "error", delErr.Error())
+				}
 			}
-		}
-	} else if len(items) == 0 && emptyTTL > 0 {
-		if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
-			CacheKey:  cacheKey,
-			MediaType: mediaType,
-			TMDBID:    strconv.Itoa(int(payload.TMDBID)),
-			ItemsJSON: "[]",
-			Total:     0,
-			CreatedAt: now,
-			ExpiresAt: now.Add(emptyTTL),
-		}, now); saveErr != nil && s.logger != nil {
-			s.logger.WarnContext(ctx, "Aiying empty search cache write failed", "error", saveErr.Error())
+		} else {
+			if emptyTTL > 0 {
+				if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
+					CacheKey:  cacheKey,
+					MediaType: mediaType,
+					TMDBID:    strconv.Itoa(int(payload.TMDBID)),
+					ItemsJSON: "[]",
+					Total:     0,
+					CreatedAt: now,
+					ExpiresAt: now.Add(emptyTTL),
+				}, now); saveErr != nil && s.logger != nil {
+					s.logger.WarnContext(ctx, "Aiying empty search cache write failed", "error", saveErr.Error())
+				}
+			} else {
+				if delErr := s.db.DeleteSearchCache(ctx, cacheKey); delErr != nil && s.logger != nil {
+					s.logger.WarnContext(ctx, "Aiying stale search cache invalidation failed", "error", delErr.Error())
+				}
+			}
 		}
 	}
 

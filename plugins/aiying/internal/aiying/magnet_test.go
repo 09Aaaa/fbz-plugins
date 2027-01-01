@@ -772,3 +772,333 @@ func TestParseInlineURLButtonsAndGenericAnchorCardContext(t *testing.T) {
 		t.Fatalf("block 2 contaminated: %+v", bothBlocks[1])
 	}
 }
+
+func TestSanitizeDisplayTextAndZeroLeakInCandidates(t *testing.T) {
+	raw := "🎬 盗梦空间 4K (pwd=sec_pwd1) [receive_code: rc_code2] password=\"pw_3\" 提取码：【tq_4】 访问码: fw_5 密码=mm_6 " +
+		"tg://resolve?domain=ayclub&start=tg_sec7 https://example.test/p(1)?pwd=u8 ed2k://|server|1.2.3.4|4661|/ magnet:?xt=urn:btih:abc"
+	got := SanitizeDisplayText(raw)
+	if got != "🎬 盗梦空间 4K" {
+		t.Fatalf("SanitizeDisplayText(%q) = %q, want %q", raw, got, "🎬 盗梦空间 4K")
+	}
+
+	msg := Message{
+		Text: "🎬 盗梦空间 (2010) 4K tg://join?invite=secret_inv\n" +
+			"receive_code=rc9988\n",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/inc_rc"},
+		},
+	}
+	rows := Parse(msg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(rows) != 1 || rows[0].Password != "rc9988" {
+		t.Fatalf("expected receive_code extracted for single-card 115 button, got %+v", rows)
+	}
+	for _, secret := range []string{"tg://", "secret_inv", "receive_code", "rc9988", "115cdn.com", "https://"} {
+		if strings.Contains(rows[0].Title, secret) || strings.Contains(rows[0].RawText, secret) {
+			t.Fatalf("secret %q leaked into Title=%q RawText=%q", secret, rows[0].Title, rows[0].RawText)
+		}
+	}
+
+	msgPwd := Message{
+		Text: "🎬 盗梦空间 2160P pwd: pw7766 https://115cdn.com/s/inc_pwd ?receive_code=leak99 tg://resolve?domain=x",
+	}
+	rowsPwd := Parse(msgPwd, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(rowsPwd) != 1 || rowsPwd[0].Password != "pw7766" {
+		t.Fatalf("expected pwd extracted for inline 115 link, got %+v", rowsPwd)
+	}
+	for _, secret := range []string{"pwd", "pw7766", "receive_code", "leak99", "tg://", "resolve"} {
+		if strings.Contains(rowsPwd[0].Title, secret) || strings.Contains(rowsPwd[0].RawText, secret) {
+			t.Fatalf("secret %q leaked into Title=%q RawText=%q", secret, rowsPwd[0].Title, rowsPwd[0].RawText)
+		}
+	}
+}
+
+func TestMultiWorkButtonsIsolationNoSharedFirstPasscodeAndDropAmbiguousGenericButton(t *testing.T) {
+	// 1. Pure-button multi-work message: NEVER merges works and NEVER applies first passcode to all buttons.
+	pureButtonMulti := Message{
+		Text: "1. 🎬 盗梦空间 (2010) 4K 提取码：aa11\n" +
+			"2. 🎬 星际穿越 (2014) 1080P 提取码：bb22\n",
+		Buttons: []Button{
+			{Text: "🎬 盗梦空间 4K", URL: "https://115cdn.com/s/inc_btn"},
+			{Text: "🎬 星际穿越 1080P 提取码:cc33", URL: "https://115cdn.com/s/int_btn"},
+		},
+	}
+	multiRows := Parse(pureButtonMulti, resources.Query{MediaType: "movie"}, true, true)
+	if len(multiRows) != 2 {
+		t.Fatalf("expected 2 isolated button works, got %d: %+v", len(multiRows), multiRows)
+	}
+	if multiRows[0].Title != "盗梦空间 4K" || strings.Contains(multiRows[0].Title, "星际穿越") || multiRows[0].Password != "" {
+		t.Fatalf("button 0 wrongly inherited multi-work body or first passcode aa11: %+v", multiRows[0])
+	}
+	if multiRows[1].Title != "星际穿越 1080P" || strings.Contains(multiRows[1].Title, "盗梦空间") || multiRows[1].Password != "cc33" {
+		t.Fatalf("button 1 unexpected: %+v", multiRows[1])
+	}
+
+	// 2. Single-card message with MULTIPLE 115 buttons + single body passcode:
+	//    both inherit single-card heading, NEITHER blindly gets body passcode unless button carries its own.
+	singleCardTwo115Btns := Message{
+		Text: "🎬 盗梦空间 (2010) TMDB:27205\n" +
+			"📦 大小：18.5GB\n" +
+			"🔑 提取码：aa11\n",
+		Buttons: []Button{
+			{Text: "4K REMUX", URL: "https://115cdn.com/s/inc_4k"},
+			{Text: "1080P 中字 pwd=bb22", URL: "https://115cdn.com/s/inc_1080"},
+		},
+	}
+	twoBtns := Parse(singleCardTwo115Btns, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(twoBtns) != 2 {
+		t.Fatalf("expected 2 single-card buttons, got %+v", twoBtns)
+	}
+	if !strings.Contains(twoBtns[0].Title, "盗梦空间") || !strings.Contains(twoBtns[0].Title, "4K") || twoBtns[0].Password != "" {
+		t.Fatalf("button 0 must keep card heading and NOT blindly inherit shared body passcode: %+v", twoBtns[0])
+	}
+	if !strings.Contains(twoBtns[1].Title, "盗梦空间") || !strings.Contains(twoBtns[1].Title, "1080P") || twoBtns[1].Password != "bb22" ||
+		strings.Contains(twoBtns[1].Title, "bb22") {
+		t.Fatalf("button 1 must keep card heading and use only its dedicated passcode bb22: %+v", twoBtns[1])
+	}
+
+	// 3. Multi-block body messages (linked+linked, linked+unlinked, blank-line unlinked+unlinked, conflicting TMDBs)
+	//    with generic placeholder button ("🔗 网盘链接") MUST directly discard the ambiguous generic button!
+	ambiguousCases := []struct {
+		name     string
+		msg      Message
+		wantURLs []string
+	}{
+		{
+			name: "two_linked_blocks_plus_generic_button",
+			msg: Message{
+				Text: "🎬 盗梦空间 (2010) 4K https://115cdn.com/s/body1\n\n" +
+					"🎬 星际穿越 (2014) 1080P https://115cdn.com/s/body2\n",
+				Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/ambig_btn"}},
+			},
+			wantURLs: []string{"https://115cdn.com/s/body1", "https://115cdn.com/s/body2"},
+		},
+		{
+			name: "linked_block_plus_trailing_unlinked_block_with_generic_button",
+			msg: Message{
+				Text: "🎬 盗梦空间 (2010) 4K https://115cdn.com/s/body1\n\n" +
+					"🎬 星际穿越 (2014) 1080P\n📦 大小：20GB\n",
+				Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/ambig_btn2"}},
+			},
+			wantURLs: []string{"https://115cdn.com/s/body1"},
+		},
+		{
+			name: "pure_button_two_unlinked_blocks_with_generic_buttons",
+			msg: Message{
+				Text: "🎬 盗梦空间 (2010) TMDB:27205\n\n🎬 星际穿越 (2014) TMDB:157336\n",
+				Buttons: []Button{
+					{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/ambig_a"},
+					{Text: "点击获取", URL: "https://115cdn.com/s/ambig_b"},
+				},
+			},
+			wantURLs: []string{},
+		},
+		{
+			name: "single_block_conflicting_two_tmdb_ids_with_generic_button",
+			msg: Message{
+				Text:    "🎬 合集 TMDB:27205 / TMDB:157336\n",
+				Buttons: []Button{{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/ambig_tmdb"}},
+			},
+			wantURLs: []string{},
+		},
+	}
+	for _, tc := range ambiguousCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Even on a TMDB-only query (Title == ""), ambiguous generic buttons MUST be dropped!
+			got := Parse(tc.msg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+			gotURLs := make([]string, 0, len(got))
+			for _, r := range got {
+				gotURLs = append(gotURLs, r.URL)
+			}
+			if !reflect.DeepEqual(gotURLs, tc.wantURLs) {
+				t.Fatalf("got URLs %v, want %v (full=%+v)", gotURLs, tc.wantURLs, got)
+			}
+		})
+	}
+}
+
+func TestRawTMDBURLMediaTypeFieldsAndSpecPrefixRetainsCardHeading(t *testing.T) {
+	// 1. Same-line themoviedb.org URLs (before or after link) extracted BEFORE URL sanitization.
+	sameLineTMDBMsg := Message{
+		Text: "盗梦空间 4K https://www.themoviedb.org/movie/99999 https://115cdn.com/s/wrong_inline_before\n" +
+			"盗梦空间 4K https://115cdn.com/s/wrong_inline_after https://www.themoviedb.org/movie/99999\n" +
+			"盗梦空间 4K https://www.themoviedb.org/tv/27205 https://115cdn.com/s/wrong_tv_ns\n" +
+			"盗梦空间 4K https://www.themoviedb.org/movie/27205 https://115cdn.com/s/right_inline\n",
+	}
+	tmdbRows := Parse(sameLineTMDBMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(tmdbRows) != 1 || tmdbRows[0].URL != "https://115cdn.com/s/right_inline" {
+		t.Fatalf("expected only right_inline after raw themoviedb.org validation, got %+v", tmdbRows)
+	}
+	if strings.Contains(tmdbRows[0].Title, "themoviedb") || strings.Contains(tmdbRows[0].RawText, "https://") {
+		t.Fatalf("themoviedb URL leaked into Title/RawText: %+v", tmdbRows[0])
+	}
+
+	// 2. Full-width colon TMDB：ID and explicit media-type fields (类型：电影, 类型:电影, 类型：剧集, 分类：电影, 分类：剧集).
+	mediaFieldsMsg := Message{
+		Text: "🎬 盗梦空间\n类型：电影 | TMDB：27205\nhttps://115cdn.com/s/m_ok1\n\n" +
+			"🎬 盗梦空间2\n分类:电影 | TMDB：99999\nhttps://115cdn.com/s/m_bad_tmdb\n\n" +
+			"📺 某剧\n类型：剧集 | TMDB：27205\nhttps://115cdn.com/s/tv_skip_in_movie\n\n" +
+			"📺 某剧2\n分类：剧集\nhttps://115cdn.com/s/tv_skip2\n",
+	}
+	mRows := Parse(mediaFieldsMsg, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(mRows) != 1 || mRows[0].URL != "https://115cdn.com/s/m_ok1" || mRows[0].Title != "盗梦空间" {
+		t.Fatalf("movie query failed on explicit 类型/分类/TMDB： fields: %+v", mRows)
+	}
+
+	tvFieldsMsg := Message{
+		Text: "🎬 某片\n类型:电影\nhttps://115cdn.com/s/m_skip1\n\n" +
+			"🎬 某片2\n分类：电影\nhttps://115cdn.com/s/m_skip2\n\n" +
+			"📺 三体 S01 全集\n类型：剧集 | TMDB：108545\nhttps://115cdn.com/s/tv_ok1\n",
+	}
+	tRows := Parse(tvFieldsMsg, resources.Query{MediaType: "tv", TMDBID: 108545}, true, true)
+	if len(tRows) != 1 || tRows[0].URL != "https://115cdn.com/s/tv_ok1" {
+		t.Fatalf("tv query failed on explicit 类型:电影 / 分类：电影 / 类型：剧集 fields: %+v", tRows)
+	}
+
+	// 3. Spec-prefixed lines (4K / 2160P / 1080P / TextURL spec) merge with card heading without losing card main title!
+	specCardHead := "🎬 盗梦空间 (2010)\n类型：电影 | TMDB：27205\n📦 大小：18.5GB\n"
+	specLine1 := "4K HDR：https://115cdn.com/s/spec_plain4k\n"
+	specLine2Prefix := "2160P REMUX："
+	specLine2Anchor := "网盘链接"
+	specLine3Sep := "\n"
+	specLine3Anchor := "1080P 中英字幕"
+	fullSpecText := specCardHead + specLine1 + specLine2Prefix + specLine2Anchor + specLine3Sep + specLine3Anchor
+	off2 := len(specCardHead) + len(specLine1) + len(specLine2Prefix)
+	off3 := off2 + len(specLine2Anchor) + len(specLine3Sep)
+	specCardMsg := Message{
+		Text: fullSpecText,
+		Entities: []Entity{
+			{Label: specLine2Anchor, URL: "https://115cdn.com/s/spec_ent2160", Offset: off2},
+			{Label: specLine3Anchor, URL: "https://115cdn.com/s/spec_ent1080", Offset: off3},
+		},
+	}
+	specRows := Parse(specCardMsg, resources.Query{Title: "盗梦空间", MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(specRows) != 3 {
+		t.Fatalf("expected all 3 spec-prefixed card links to retain card heading and match title, got %+v", specRows)
+	}
+	wantTitles := []string{
+		"盗梦空间 (2010) 4K HDR",
+		"盗梦空间 (2010) 2160P REMUX",
+		"盗梦空间 (2010) 1080P 中英字幕",
+	}
+	for i, want := range wantTitles {
+		if specRows[i].Title != want {
+			t.Fatalf("specRows[%d].Title = %q, want %q (full=%+v)", i, specRows[i].Title, want, specRows[i])
+		}
+	}
+}
+
+func TestGenericED2KButtonWithCardBodyAlwaysValidatesRealFilename(t *testing.T) {
+	const hex1 = "0123456789abcdef0123456789abcdef"
+	const hex2 = "fedcba9876543210fedcba9876543210"
+
+	// 1. Card body has NO TV markers, but ED2K filename has S01E02:
+	//    MUST be rejected in movie search, and MUST extract Season=1, Episodes=[2] in TV search!
+	ed2kEpURL := "ed2k://|file|Inception.S01E02.2160p.mkv|2147483648|" + hex1 + "|/"
+	msgEp := Message{
+		Text: "🎬 盗梦空间\n📦 大小：2.0GB\n🏷 标签：4K HDR\n",
+		Buttons: []Button{
+			{Text: "🔗 下载链接", URL: ed2kEpURL},
+		},
+	}
+	if movieLeak := Parse(msgEp, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(movieLeak) != 0 {
+		t.Fatalf("generic ED2K button with S01E02 filename leaked into movie search: %+v", movieLeak)
+	}
+	tvHit := Parse(msgEp, resources.Query{MediaType: "tv", TMDBID: 27205, Season: 1, Episodes: []int{2}}, false, true)
+	if len(tvHit) != 1 || tvHit[0].Season != 1 || !reflect.DeepEqual(tvHit[0].Episodes, []int{2}) {
+		t.Fatalf("generic ED2K button with card body failed to recognize S01E02 from filename: %+v", tvHit)
+	}
+
+	// 2. Card body has NO TMDB ID, but ED2K filename carries conflicting TMDB_99999:
+	//    MUST be rejected when searching TMDB 27205 (both inline button and generic TextURL entity)!
+	ed2kConflictURL := "ed2k://|file|Inception.2010.TMDB_99999.2160p.mkv|2147483648|" + hex2 + "|/"
+	msgConflictBtn := Message{
+		Text: "🎬 盗梦空间 (2010)\n📦 大小：2.0GB\n",
+		Buttons: []Button{
+			{Text: "电驴下载", URL: ed2kConflictURL},
+		},
+	}
+	if got := Parse(msgConflictBtn, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("generic ED2K button with conflicting TMDB in filename was not filtered: %+v", got)
+	}
+
+	entPrefix := "🎬 盗梦空间 (2010)\n📦 大小：2.0GB\n🔗 "
+	entAnchor := "下载链接"
+	msgConflictEnt := Message{
+		Text: entPrefix + entAnchor,
+		Entities: []Entity{
+			{Label: entAnchor, URL: ed2kConflictURL, Offset: len(entPrefix)},
+		},
+	}
+	if got := Parse(msgConflictEnt, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true); len(got) != 0 {
+		t.Fatalf("generic ED2K TextURL entity with conflicting TMDB in filename was not filtered: %+v", got)
+	}
+}
+
+func TestSameLineGapPrefixedSizeBelongsToLeftLink(t *testing.T) {
+	prefixedSizes := []struct {
+		field    string
+		wantSize string
+	}{
+		{"大小：12GB", "12GB"},
+		{"大小: 12.5GB", "12.5GB"},
+		{"体积：12GB", "12GB"},
+		{"体积: 12.5GB", "12.5GB"},
+		{"容量：45.2GiB", "45.2GiB"},
+		{"尺寸：800MB", "800MB"},
+		{"尺寸: 800M", "800M"},
+		{"Size: 18.4GB", "18.4GB"},
+		{"Size：18.4GB", "18.4GB"},
+	}
+	for _, tc := range prefixedSizes {
+		t.Run(tc.field, func(t *testing.T) {
+			msg := Message{
+				Text: "https://115cdn.com/s/swaaa111 " + tc.field + " 提取码：aa11 剧乙 提取码：bb22 https://115cdn.com/s/swbbb222",
+			}
+			rows := Parse(msg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+			if len(rows) != 2 {
+				t.Fatalf("expected 2 rows for %q, got %+v", tc.field, rows)
+			}
+			if rows[0].URL != "https://115cdn.com/s/swaaa111" || rows[0].Password != "aa11" || rows[0].Size != tc.wantSize {
+				t.Fatalf("left link A misparsed for %q: %+v", tc.field, rows[0])
+			}
+			if rows[1].URL != "https://115cdn.com/s/swbbb222" || rows[1].Password != "bb22" || rows[1].Title != "剧乙" ||
+				rows[1].Size != "" || strings.Contains(rows[1].RawText, "aa11") || strings.Contains(rows[1].RawText, "12") {
+				t.Fatalf("right link B polluted for %q: %+v", tc.field, rows[1])
+			}
+		})
+	}
+
+	// Counter-example: "大小姐" is a real title (not size prefix + value) and must stay with right link B.
+	counterMsg := Message{
+		Text: "https://115cdn.com/s/swaaa111 大小姐 提取码：bb22 https://115cdn.com/s/swbbb222",
+	}
+	cRows := Parse(counterMsg, resources.Query{MediaType: "tv", TMDBID: 12345}, true, true)
+	if len(cRows) != 2 || cRows[0].Password != "" || cRows[1].Password != "bb22" || cRows[1].Title != "大小姐" {
+		t.Fatalf("title starting with 大小 without size value wrongly assigned to left link: %+v", cRows)
+	}
+}
+
+func TestParserExcludesSynopsisAndNegatedRemarkFromQualityAndRawText(t *testing.T) {
+	negCard := Message{
+		Text: "🎬 盗梦空间 (2010)\n" +
+			"📦 大小：8.5GB\n" +
+			"📝 简介：不含4K / 非HDR / 无杜比视界，主角用4K设备拍摄REMUX画面\n" +
+			"📖 剧情：2160P梦境特效故事\n" +
+			"💡 备注：不含4K / 非HDR / 无杜比视界 / non-REMUX / no 2160p\n",
+		Buttons: []Button{
+			{Text: "🔗 网盘链接", URL: "https://115cdn.com/s/neg_card"},
+		},
+	}
+	rows := Parse(negCard, resources.Query{MediaType: "movie", TMDBID: 27205}, true, true)
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 row, got %+v", rows)
+	}
+	if rows[0].Quality != "" {
+		t.Fatalf("expected empty Quality for synopsis/negated remark card, got %q (RawText=%q)", rows[0].Quality, rows[0].RawText)
+	}
+	for _, bad := range []string{"4K", "HDR", "杜比视界", "REMUX", "2160P", "2160p"} {
+		if strings.Contains(rows[0].RawText, bad) {
+			t.Fatalf("negated/synopsis token %q leaked into RawText=%q", bad, rows[0].RawText)
+		}
+	}
+}

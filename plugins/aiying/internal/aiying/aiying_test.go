@@ -179,8 +179,8 @@ func TestSearchPaginatesEditedReplyAndDeduplicates(t *testing.T) {
 	}}
 	e := NewEngine(func(context.Context, Config) (Conversation, error) { return conn, nil })
 	out, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Severance", Season: 2, MediaType: "tv", Episodes: []int{3}})
-	if err != nil || len(out) != 2 || !reflect.DeepEqual(conn.clicks, []string{next}) || conn.query != "Severance" {
-		t.Fatalf("search=%v err=%v clicks=%v query=%q", out, err, conn.clicks, conn.query)
+	if err != nil || len(out.Candidates) != 2 || out.Complete || !reflect.DeepEqual(conn.clicks, []string{next}) || conn.query != "Severance" {
+		t.Fatalf("search=%+v err=%v clicks=%v query=%q", out, err, conn.clicks, conn.query)
 	}
 }
 
@@ -334,8 +334,8 @@ func TestMonthlyQuotaPausesUntilShanghaiNewYearAfterRestart(t *testing.T) {
 		}
 	}
 	now = deadline
-	if rows, err := reopened.Search(ctx, testConfig(), q); err != nil || len(rows) != 1 || opens != 2 {
-		t.Fatalf("search did not resume at %s: rows=%v err=%v opens=%d", now, rows, err, opens)
+	if res, err := reopened.Search(ctx, testConfig(), q); err != nil || !res.Complete || len(res.Candidates) != 1 || opens != 2 {
+		t.Fatalf("search did not resume at %s: res=%+v err=%v opens=%d", now, res, err, opens)
 	}
 	if state, _ := reopened.Status(); state.BackoffUntil != nil || state.Queries != 1 {
 		t.Fatalf("wrong quota after resumption: %+v", state)
@@ -421,8 +421,8 @@ func TestObservedRefreshNoticeLocksUntilNextMonthAndCrossesYear(t *testing.T) {
 				t.Fatalf("lock lifted early: err=%v opens=%d", err, opens)
 			}
 			now = tc.wantDeadline
-			if rows, err := reopened.Search(ctx, testConfig(), q); err != nil || len(rows) != 1 || opens != 2 {
-				t.Fatalf("did not resume at deadline: rows=%v err=%v opens=%d", rows, err, opens)
+			if res, err := reopened.Search(ctx, testConfig(), q); err != nil || !res.Complete || len(res.Candidates) != 1 || opens != 2 {
+				t.Fatalf("did not resume at deadline: res=%+v err=%v opens=%d", res, err, opens)
 			}
 		})
 	}

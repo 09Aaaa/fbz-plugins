@@ -207,7 +207,7 @@ ON CONFLICT(slug) DO UPDATE SET
   tmdb_id=excluded.tmdb_id,
   raw_text=excluded.raw_text,
   created_at=excluded.created_at,
-  expires_at=excluded.expires_at`
+  expires_at=MAX(resource_cache.expires_at, excluded.expires_at)`
 
 	for _, item := range items {
 		if item.Slug == "" {
@@ -424,6 +424,14 @@ func (s *Store) GetSearchCache(ctx context.Context, cacheKey string, now time.Ti
 		return CachedSearch{}, false, nil
 	}
 	return entry, true, nil
+}
+
+func (s *Store) DeleteSearchCache(ctx context.Context, cacheKey string) error {
+	if cacheKey == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM search_cache WHERE cache_key = ?`, cacheKey)
+	return err
 }
 
 func (s *Store) CountSearchCache(ctx context.Context) (int, error) {

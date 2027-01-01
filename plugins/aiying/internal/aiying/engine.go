@@ -14,6 +14,35 @@ import (
 	"dev.09a.aiying/internal/resources"
 )
 
+const (
+	DefaultSearchLimit = 20
+	MaxSearchLimit     = 50
+	DefaultMaxPages    = 3
+	MaxAllowedPages    = 20
+)
+
+type SearchResult struct {
+	Candidates []Candidate
+	Complete   bool
+}
+
+func NormalizeSearchLimit(limit, defaultLimit int) int {
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if limit <= 0 || limit > MaxSearchLimit {
+		return MaxSearchLimit
+	}
+	return limit
+}
+
+func NormalizeMaxPages(maxPages int) int {
+	if maxPages <= 0 {
+		return DefaultMaxPages
+	}
+	return min(maxPages, MaxAllowedPages)
+}
+
 type Config struct {
 	Enabled                      bool
 	AppID                        int32
@@ -196,19 +225,19 @@ func (e *Engine) block(until time.Time, reason resources.Code) {
 	}
 }
 
-func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query) ([]Candidate, error) {
+func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query) (SearchResult, error) {
 	if !cfg.Enabled {
-		return nil, resources.Disabled
+		return SearchResult{}, resources.Disabled
 	}
 	if cfg.Session == "" || cfg.AppID <= 0 || cfg.AppHash == "" {
-		return nil, resources.Unauthorized
+		return SearchResult{}, resources.Unauthorized
 	}
 	title := strings.TrimSpace(q.Title)
 	if q.TMDBID > 0 {
 		title = strconv.Itoa(q.TMDBID)
 	}
 	if title == "" || len([]rune(title)) > 150 || strings.ContainsAny(title, "\r\n\x00") || unsafeSearch.MatchString(title) {
-		return nil, resources.NoMatch
+		return SearchResult{}, resources.NoMatch
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 45 * time.Second
@@ -216,24 +245,22 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 	if cfg.MinInterval <= 0 {
 		cfg.MinInterval = 5 * time.Second
 	}
-	if cfg.MaxPages <= 0 {
-		cfg.MaxPages = 3
-	}
+	cfg.MaxPages = NormalizeMaxPages(cfg.MaxPages)
 	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
 	defer cancel()
 	select {
 	case e.slot <- struct{}{}:
 		defer func() { <-e.slot }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return SearchResult{}, ctx.Err()
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return SearchResult{}, ctx.Err()
 	}
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
-		return nil, resources.Disabled
+		return SearchResult{}, resources.Disabled
 	}
 	state := e.snapshotLocked()
 	retryPersist := e.pendingPersist
@@ -244,7 +271,7 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 			_ = e.persistQuota(retryCtx)
 			retryCancel()
 		}
-		return nil, state.BackoffReason
+		return SearchResult{}, state.BackoffReason
 	}
 	wait := e.last.Add(cfg.MinInterval).Sub(e.now())
 	e.cancel = cancel
@@ -256,7 +283,7 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 	}()
 	if retryPersist {
 		if err := e.persistQuota(ctx); err != nil {
-			return nil, resources.Failed
+			return SearchResult{}, resources.Failed
 		}
 	}
 	if wait > 0 {
@@ -264,15 +291,16 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return SearchResult{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	rows, err := e.exchange(ctx, cfg, q, title)
+	res, err := e.exchange(ctx, cfg, q, title)
 	var flood FloodWait
 	if errors.As(err, &flood) {
 		e.block(e.now().Add(time.Duration(flood)), resources.RateLimited)
 		err = resources.RateLimited
+		res.Complete = false
 	}
 	acctTimeout := 2 * time.Second
 	if parentDeadline, ok := parentCtx.Deadline(); ok {
@@ -284,22 +312,24 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 	}
 	accountingCtx, done := context.WithTimeout(context.WithoutCancel(parentCtx), acctTimeout)
 	defer done()
-	if saveErr := e.persistQuota(accountingCtx); saveErr != nil && err == nil && len(rows) == 0 {
+	if saveErr := e.persistQuota(accountingCtx); saveErr != nil && err == nil && len(res.Candidates) == 0 {
 		err = resources.Failed
+		res.Complete = false
 	}
-	if len(rows) > 0 && err != nil {
+	if len(res.Candidates) > 0 && err != nil {
+		res.Complete = false
 		switch resources.Reason(err) {
 		case resources.Timeout, resources.NoMatch, resources.Failed:
 			err = nil
 		}
 	}
-	return rows, err
+	return res, err
 }
 
-func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, title string) ([]Candidate, error) {
+func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, title string) (SearchResult, error) {
 	conv, err := e.open(ctx, cfg)
 	if err != nil {
-		return nil, err
+		return SearchResult{}, err
 	}
 	defer conv.Close()
 	e.mu.Lock()
@@ -310,72 +340,95 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 	e.mu.Unlock()
 	// Persist quota before the external send, including calls with ambiguous outcomes.
 	if err := e.persistQuota(ctx); err != nil {
-		return nil, resources.Failed
+		return SearchResult{}, resources.Failed
 	}
 
 	sent, err := conv.Send(ctx, title)
 	if err != nil {
-		return nil, err
+		return SearchResult{}, err
 	}
 	if sent <= 0 {
-		return nil, resources.Failed
+		return SearchResult{}, resources.Failed
 	}
 	out := []Candidate{}
 	seen := map[string]bool{}
 	var previous *Message
 	var paginationKey string
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 20
-	}
-	limit = min(limit, 50)
-	for page := 1; page <= min(cfg.MaxPages, 20); page++ {
+	limit := NormalizeSearchLimit(q.Limit, DefaultSearchLimit)
+	maxPages := NormalizeMaxPages(cfg.MaxPages)
+	for page := 1; page <= maxPages; page++ {
 		m, err := conv.Next(ctx, sent, previous)
 		if err != nil {
-			return out, err
+			return SearchResult{Candidates: out, Complete: false}, err
 		}
 		if m.ID <= sent {
-			return out, resources.Failed
+			return SearchResult{Candidates: out, Complete: false}, resources.Failed
 		}
 		if err := e.observe(ctx, cfg, m.Text); err != nil {
-			if err == resources.NoMatch && len(out) > 0 {
-				return out, nil
+			if err == resources.NoMatch {
+				if len(out) > 0 {
+					return SearchResult{Candidates: out, Complete: true}, nil
+				}
+				return SearchResult{Candidates: nil, Complete: true}, resources.NoMatch
 			}
-			return out, err
+			return SearchResult{Candidates: out, Complete: false}, err
 		}
 		if previous != nil && pageNumber.ReplaceAllString(m.Text, "") == pageNumber.ReplaceAllString(previous.Text, "") &&
 			slices.Equal(m.Entities, previous.Entities) &&
 			slices.Equal(resourceButtonURLs(m.Buttons), resourceButtonURLs(previous.Buttons)) {
-			break
+			declared := firstMatch(pageNumber, m.Text)
+			n, _ := strconv.Atoi(declared)
+			return SearchResult{Candidates: out, Complete: declared != "" && n == page}, nil
 		}
 		if declared := firstMatch(pageNumber, m.Text); declared != "" || previous != nil {
 			n, _ := strconv.Atoi(declared)
 			if n != page {
-				return out, resources.Failed
+				return SearchResult{Candidates: out, Complete: false}, resources.Failed
 			}
 		}
 
 		for _, c := range Parse(m, q, cfg.AllowPack, cfg.EnableMagnet) {
 			key := c.Fingerprint()
-			if !seen[key] {
+			if key == "" || !seen[key] {
 				out = append(out, c)
-				seen[key] = true
+				if key != "" {
+					seen[key] = true
+				}
 			}
 			if len(out) >= limit {
-				return out, nil
+				return SearchResult{Candidates: out, Complete: true}, nil
 			}
 		}
+		if page >= maxPages {
+			return SearchResult{Candidates: out, Complete: true}, nil
+		}
 		button, key, ok := nextButton(m, page)
-		if !ok || (paginationKey != "" && key != paginationKey) || page >= min(cfg.MaxPages, 20) {
-			break
+		if !ok {
+			if hasNextPageButtonLabel(m) {
+				return SearchResult{Candidates: out, Complete: false}, nil
+			}
+			return SearchResult{Candidates: out, Complete: true}, nil
+		}
+		if paginationKey != "" && key != paginationKey {
+			return SearchResult{Candidates: out, Complete: false}, nil
 		}
 		if err := conv.Click(ctx, m, button); err != nil {
-			return out, err
+			return SearchResult{Candidates: out, Complete: false}, err
 		}
 		paginationKey = key
 		previous = &m
 	}
-	return out, nil
+	return SearchResult{Candidates: out, Complete: true}, nil
+}
+
+func hasNextPageButtonLabel(m Message) bool {
+	for _, b := range m.Buttons {
+		label := strings.Join(strings.Fields(strings.ReplaceAll(b.Text, "\uFE0F", "")), "")
+		if label == "下一页" || label == "➡下一页" {
+			return true
+		}
+	}
+	return false
 }
 
 func resourceButtonURLs(buttons []Button) []string {
