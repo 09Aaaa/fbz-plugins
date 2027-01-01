@@ -60,9 +60,7 @@ type Envelope struct {
 }
 
 var eventHandlers = map[string]string{
-	"hosting.request.dispatch":        "requests.dispatch",
-	"media.missing_episodes.detected": "missing.onDetected",
-	"scheduler.tick":                  "scheduler.onTick",
+	"resource.source.action": "aiying.action",
 }
 
 func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
@@ -73,11 +71,7 @@ func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
 	}
 	hostBase := strings.TrimSpace(opts.HostBaseURL)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	})
-	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+	handleHook := func(w http.ResponseWriter, r *http.Request) {
 		if pluginSecret == "" && sigSecret == "" {
 			if !opts.AllowInsecureNoAuth {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -119,7 +113,12 @@ func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
 			}
 		} else {
 			if hasSigHeader {
-				if sigSecret == "" || !verifyDispatchSignature(sigSecret, raw, r.Header, time.Now()) {
+				now := time.Now()
+				sigOK := sigSecret != "" && verifyDispatchSignature(sigSecret, raw, r.Header, now)
+				if !sigOK && pluginSecret != "" && pluginSecret != sigSecret {
+					sigOK = verifyDispatchSignature(pluginSecret, raw, r.Header, now)
+				}
+				if !sigOK {
 					writeError(w, http.StatusUnauthorized, "unauthorized")
 					return
 				}
@@ -150,7 +149,7 @@ func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
 		}
 		handler := choose(e.Handler, eventHandlers[e.HookEvent])
 		switch handler {
-		case "requests.dispatch", "missing.onDetected", "scheduler.onTick":
+		case "aiying.action":
 		default:
 			writeError(w, http.StatusNotFound, "handler_not_found")
 			return
@@ -196,7 +195,14 @@ func NewServer(opts ServerOptions, dispatch Handler) http.Handler {
 			result = map[string]bool{"ok": true}
 		}
 		writeJSON(w, http.StatusOK, result)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("POST /dispatch", handleHook)
+	mux.HandleFunc("POST /hook", handleHook)
 	return mux
 }
 

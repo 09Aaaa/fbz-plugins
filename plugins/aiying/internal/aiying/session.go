@@ -103,6 +103,11 @@ func ImportSQLite(ctx context.Context, allowedRoot, path string, appID int32) (s
 	return encodeSession(key, dc, host, port, appID)
 }
 
+// NormalizeStringSession validates and normalizes a Telethon (1...) or Gogram (1BvX...) StringSession.
+func NormalizeStringSession(raw string, appID int32) (string, error) {
+	return ImportString(raw, appID)
+}
+
 func ImportString(raw string, appID int32) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if len(raw) < 2 || len(raw) > 1024 {

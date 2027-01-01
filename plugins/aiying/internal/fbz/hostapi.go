@@ -199,8 +199,43 @@ func (a api) json(ctx context.Context, method, path string, body, out any) error
 
 type HostAPI struct{ api }
 
+// normalizeHostLoopbackBase rewrites unspecified bind hosts (0.0.0.0 / [::])
+// injected by the local FBZ host process into explicit loopback addresses
+// (127.0.0.1 / [::1]) while leaving all other URL components intact for strict
+// validation in newAPI.
+func normalizeHostLoopbackBase(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.IndexFunc(trimmed, func(r rune) bool { return r < 32 || r == 127 }) != -1 || strings.Contains(trimmed, "#") {
+		return raw
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || (u.Scheme != "http" && u.Scheme != "https") {
+		return raw
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return raw
+	}
+	ip = ip.Unmap()
+	if !ip.IsUnspecified() {
+		return raw
+	}
+	targetHost := "127.0.0.1"
+	if ip.Is6() {
+		targetHost = "::1"
+	}
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(targetHost, port)
+	} else if ip.Is6() {
+		u.Host = "[::1]"
+	} else {
+		u.Host = targetHost
+	}
+	return u.String()
+}
+
 func NewHostAPI(base, token string) (*HostAPI, error) {
-	a, err := newAPI(base, token, "X-FBZ-Plugin-Token", false)
+	a, err := newAPI(normalizeHostLoopbackBase(base), token, "X-FBZ-Plugin-Token", false)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +243,7 @@ func NewHostAPI(base, token string) (*HostAPI, error) {
 }
 
 func NewConfiguredHostAPI(base, token string) (*HostAPI, error) {
-	a, err := newAPI(base, token, "X-FBZ-Plugin-Token", true)
+	a, err := newAPI(normalizeHostLoopbackBase(base), token, "X-FBZ-Plugin-Token", true)
 	if err != nil {
 		return nil, err
 	}

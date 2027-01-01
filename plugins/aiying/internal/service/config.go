@@ -1,59 +1,97 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"dev.09a.aiying/internal/aiying"
-	"dev.09a.aiying/internal/cloud115"
 )
 
-type config struct {
-	AppID         int32  `json:"tg_api_id"`
-	AppHash       string `json:"tg_api_hash"`
-	Session       string `json:"tg_session_string"`
-	Bot           string `json:"bot_username"`
-	TGProxy       string `json:"tg_proxy_url"`
-	HostProxy     string `json:"_proxyUrl"`
-	SearchTimeout int    `json:"search_timeout_seconds"`
-	MaxPages      int    `json:"max_pages"`
-	MinInterval   int    `json:"min_interval_seconds"`
-	Cookie        string `json:"cloud115_cookie"`
-	Target        string `json:"cloud115_target_cid"`
-	OfflineTarget string `json:"cloud115_offline_cid"`
-	Category      bool   `json:"cloud115_create_category_dir"`
-	Anchor        bool   `json:"cloud115_create_tmdb_anchor_dir"`
-	Filter        bool   `json:"cloud115_enable_episode_filter"`
-	ED2K          bool   `json:"cloud115_enable_ed2k_offline"`
-	Magnet        bool   `json:"cloud115_enable_magnet_offline"`
-	OfflineDryRun bool   `json:"cloud115_offline_dry_run"`
-	CloudProxy    string `json:"cloud115_proxy_url"`
-	AutoDispatch  bool   `json:"auto_dispatch"`
-	AllowPack     bool   `json:"allow_whole_season_for_partial"`
-	MissingHook   bool   `json:"enable_missing_hook"`
-	Sweep         bool   `json:"enable_scheduled_sweep"`
-	Waiting       int    `json:"waiting_cooldown_hours"`
-	Airing        int    `json:"airing_backoff_hours"`
-	Ended         int    `json:"ended_backoff_hours"`
-	MaxRetries    int    `json:"max_retries"`
-	NotifyChannel string `json:"notify_channel"`
-	NotifySuccess bool   `json:"notify_on_success"`
-	Fallback      bool   `json:"fbz_fallback_enabled"`
-	FallbackURL   string `json:"fbz_api_base_url"`
-	FallbackToken string `json:"fbz_admin_api_token"`
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil
+		}
+		v, err := strconv.Atoi(s)
+		if err != nil {
+			return err
+		}
+		*f = flexInt(v)
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		return err
+	}
+	*f = flexInt(v)
+	return nil
 }
 
-var cidPattern = regexp.MustCompile(`^[0-9]{1,32}$`)
+type flexString string
+
+func (f *flexString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*f = flexString(strings.TrimSpace(s))
+		return nil
+	}
+	var num json.Number
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&num); err != nil {
+		return err
+	}
+	*f = flexString(strings.TrimSpace(num.String()))
+	return nil
+}
+
+type config struct {
+	AppID         flexInt `json:"tg_api_id"`
+	AppHash       string  `json:"tg_api_hash"`
+	Session       string  `json:"tg_session_string"`
+	Bot           string  `json:"bot_username"`
+	TGProxy       string  `json:"tg_proxy_url"`
+	HostProxy     string  `json:"_proxyUrl"`
+	SearchTimeout flexInt `json:"search_timeout_seconds"`
+	MaxPages      flexInt `json:"max_pages"`
+	MinInterval   flexInt `json:"min_interval_seconds"`
+	EnableMagnet  bool    `json:"enable_magnet"`
+}
 
 func readConfig(values map[string]json.RawMessage) (config, error) {
-	c := config{Bot: "ayclub_bot", SearchTimeout: 25, MaxPages: 3, MinInterval: 5, Anchor: true, Filter: true,
-		ED2K: true, Magnet: true, AllowPack: true, MissingHook: true, Sweep: true,
-		Waiting: 6, Airing: 12, Ended: 72, MaxRetries: 2, NotifyChannel: "ops", NotifySuccess: true}
+	c := config{
+		Bot:           "ayclub_bot",
+		SearchTimeout: 24,
+		MaxPages:      3,
+		MinInterval:   5,
+		EnableMagnet:  true,
+	}
+	if len(values) == 0 {
+		return c, nil
+	}
 	raw, err := json.Marshal(values)
 	if err != nil {
 		return c, err
@@ -64,16 +102,24 @@ func readConfig(values map[string]json.RawMessage) (config, error) {
 	return c, nil
 }
 
-func (c *config) validate() error {
-	c.AppHash, c.Session, c.Cookie = strings.TrimSpace(c.AppHash), strings.TrimSpace(c.Session), strings.TrimSpace(c.Cookie)
-	c.Target, c.OfflineTarget = strings.TrimSpace(c.Target), strings.TrimSpace(c.OfflineTarget)
-	if c.AppID <= 0 || c.AppHash == "" || c.AppHash == "****" || !cloud115.ValidCookie(c.Cookie) || c.Cookie == "****" ||
-		!cidPattern.MatchString(c.Target) || (c.OfflineTarget != "" && !cidPattern.MatchString(c.OfflineTarget)) {
-		return errors.New("请填写有效的 Telegram API ID、API Hash、会话、115 Cookie 与目标目录 CID")
+func (c *config) botName() string {
+	name := strings.TrimPrefix(strings.TrimSpace(c.Bot), "@")
+	if name == "" {
+		return "ayclub_bot"
 	}
-	session, err := aiying.ImportString(c.Session, c.AppID)
+	return name
+}
+
+func (c *config) validate() error {
+	c.AppHash = strings.TrimSpace(c.AppHash)
+	c.Session = strings.TrimSpace(c.Session)
+	c.Bot = c.botName()
+	if c.AppID <= 0 || int64(c.AppID) > 1<<31-1 || c.AppHash == "" || c.AppHash == "****" || c.Session == "" || c.Session == "****" {
+		return errors.New("请先在「Telegram 配置」填写有效的 Telegram API ID、API Hash 与 StringSession")
+	}
+	session, err := aiying.NormalizeStringSession(c.Session, int32(c.AppID))
 	if err != nil {
-		return errors.New("Telegram StringSession 无效")
+		return errors.New("Telegram StringSession 无效，请填写 Telethon (1...) 或 Gogram (1BvX...) 格式")
 	}
 	c.Session = session
 	if !aiying.ValidateBot(c.Bot) {
@@ -84,24 +130,15 @@ func (c *config) validate() error {
 		c.TGProxy = strings.TrimSpace(c.HostProxy)
 	}
 	if !aiying.ValidateProxy(c.TGProxy) {
-		return errors.New("Telegram 代理无效")
-	}
-	c.CloudProxy = strings.TrimSpace(c.CloudProxy)
-	if c.CloudProxy != "" {
-		u, err := url.Parse(c.CloudProxy)
-		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") ||
-			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-			return errors.New("115 代理无效")
-		}
+		return errors.New("Telegram 代理无效，仅支持 HTTP、SOCKS5 或 direct")
 	}
 	for _, v := range []struct {
 		key             string
 		value, min, max int
 	}{
-		{"search_timeout_seconds", c.SearchTimeout, 5, 180}, {"max_pages", c.MaxPages, 1, 20},
-		{"min_interval_seconds", c.MinInterval, 1, 300}, {"waiting_cooldown_hours", c.Waiting, 1, 24 * 365},
-		{"airing_backoff_hours", c.Airing, 1, 24 * 365}, {"ended_backoff_hours", c.Ended, 1, 24 * 365},
-		{"max_retries", c.MaxRetries, 0, 100},
+		{"search_timeout_seconds", int(c.SearchTimeout), 5, 27},
+		{"max_pages", int(c.MaxPages), 1, 10},
+		{"min_interval_seconds", int(c.MinInterval), 1, 60},
 	} {
 		if v.value < v.min || v.value > v.max {
 			return fmt.Errorf("%s 必须在 %d 至 %d 之间", v.key, v.min, v.max)
@@ -110,12 +147,25 @@ func (c *config) validate() error {
 	return nil
 }
 
-func (c config) telegram(timeout time.Duration) aiying.Config {
-	return aiying.Config{Enabled: true, AppID: c.AppID, AppHash: c.AppHash, Session: c.Session, Proxy: c.TGProxy, Bot: c.Bot,
-		Timeout: timeout, MinInterval: time.Duration(c.MinInterval) * time.Second, MaxPages: c.MaxPages,
-		AllowPack: c.AllowPack, EnableMagnet: c.Magnet}
-}
-
-func (c config) waitingUntil(now time.Time) time.Time {
-	return now.Add(time.Duration(c.Waiting) * time.Hour)
+func (c config) telegram() aiying.Config {
+	timeoutSec := int(c.SearchTimeout)
+	if timeoutSec <= 0 {
+		timeoutSec = 24
+	}
+	if timeoutSec > 25 {
+		timeoutSec = 25
+	}
+	return aiying.Config{
+		Enabled:      true,
+		AppID:        int32(c.AppID),
+		AppHash:      c.AppHash,
+		Session:      c.Session,
+		Proxy:        c.TGProxy,
+		Bot:          c.botName(),
+		Timeout:      time.Duration(timeoutSec) * time.Second,
+		MinInterval:  time.Duration(c.MinInterval) * time.Second,
+		MaxPages:     int(c.MaxPages),
+		AllowPack:    true,
+		EnableMagnet: c.EnableMagnet,
+	}
 }

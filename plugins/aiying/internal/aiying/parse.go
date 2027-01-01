@@ -1,6 +1,7 @@
 package aiying
 
 import (
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/hex"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"dev.09a.aiying/internal/cloud115"
 	"dev.09a.aiying/internal/resources"
 )
 
@@ -39,6 +39,7 @@ type Candidate struct {
 	Season   int
 	Episodes []int
 	Through  int
+	RawText  string
 }
 
 var (
@@ -61,80 +62,260 @@ var (
 	tvLabel        = regexp.MustCompile(`(?i)[\[【]\s*(?:电视剧|剧集|连续剧|短剧|国产剧|美剧|韩剧|日剧|动漫|综艺|tv)\s*[\]】]`)
 )
 
+func isFullTVQuery(q resources.Query) bool {
+	return q.MediaType == "tv" && !q.SeasonSpecified && q.Season == 0 && len(q.Episodes) == 0
+}
+
+type parsedED2K struct {
+	candidate Candidate
+	sizeBytes uint64
+	hash      string
+}
+
+func parseED2KLink(link string) (name string, size uint64, normalizedURL string, md4Hex string, ok bool) {
+	if ed2kLink.FindString(link) != link || !strings.HasSuffix(link, "|/") {
+		return "", 0, "", "", false
+	}
+	fields := strings.Split(link, "|")
+	if len(fields) < 6 {
+		return "", 0, "", "", false
+	}
+	parsedSize, err := strconv.ParseUint(fields[3], 10, 64)
+	parsedName, nameErr := url.PathUnescape(fields[2])
+	if err != nil || nameErr != nil || parsedSize == 0 || parsedSize > 1<<63-1 || len(parsedName) > 1024 || !utf8.ValidString(parsedName) ||
+		strings.Trim(parsedName, " ") != parsedName || parsedName == "" || parsedName == "." || parsedName == ".." ||
+		strings.ContainsAny(parsedName, "/\\|%:\"<>\x60") || strings.IndexFunc(parsedName, func(r rune) bool {
+		return unicode.Is(unicode.C, r) || (r != ' ' && unicode.IsSpace(r))
+	}) >= 0 {
+		return "", 0, "", "", false
+	}
+	normalizedName := strings.ReplaceAll(url.QueryEscape(parsedName), "+", "%20")
+	aich := ""
+	if len(fields) == 7 {
+		aich = "|h=" + strings.ToUpper(strings.TrimPrefix(strings.ToLower(fields[5]), "h="))
+	}
+	md4 := strings.ToLower(fields[4])
+	return parsedName, parsedSize, fmt.Sprintf("ed2k://|file|%s|%d|%s%s|/", normalizedName, parsedSize, strings.ToUpper(fields[4]), aich), md4, true
+}
+
+func formatBytesSize(size uint64) string {
+	switch {
+	case size >= 1<<40:
+		return fmt.Sprintf("%.2f TB", float64(size)/(1<<40))
+	case size >= 1<<30:
+		return fmt.Sprintf("%.2f GB", float64(size)/(1<<30))
+	case size >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(size)/(1<<20))
+	default:
+		return fmt.Sprintf("%.2f GB", float64(size)/(1<<30))
+	}
+}
+
 func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candidate {
 	type located struct {
 		candidate Candidate
 		offset    int
 	}
+	fullTV := isFullTVQuery(q)
+	enableMagnet := len(magnet) > 0 && magnet[0]
+
 	var found []located
-	add := func(label, link, extra string, offset int) {
+	buildCandidate := func(label, link, extra string) (Candidate, uint64, string, bool) {
 		label = strings.TrimSpace(label)
+		extra = strings.TrimSpace(extra)
 		c := Candidate{Title: label}
-		if strings.HasPrefix(strings.ToLower(link), "ed2k://") {
-			if ed2kLink.FindString(link) != link || !strings.HasSuffix(link, "|/") {
-				return
+		var ed2kBytes uint64
+		var ed2kHash string
+		lowerLink := strings.ToLower(link)
+		if strings.HasPrefix(lowerLink, "ed2k://") {
+			name, size, normURL, hash, ok := parseED2KLink(link)
+			if !ok {
+				return Candidate{}, 0, "", false
 			}
-			fields := strings.Split(link, "|")
-			size, err := strconv.ParseUint(fields[3], 10, 64)
-			name, nameErr := url.PathUnescape(fields[2])
-			if err != nil || nameErr != nil || size == 0 || size > 1<<63-1 || len(name) > 1024 || !utf8.ValidString(name) ||
-				strings.Trim(name, " ") != name || name == "" || name == "." || name == ".." ||
-				strings.ContainsAny(name, "/\\|%:\"<>\x60") || strings.IndexFunc(name, func(r rune) bool {
-				return unicode.Is(unicode.C, r) || (r != ' ' && unicode.IsSpace(r))
-			}) >= 0 {
-				return
-			}
-			normalizedName := strings.ReplaceAll(url.QueryEscape(name), "+", "%20")
-			aich := ""
-			if len(fields) == 7 {
-				aich = "|h=" + strings.ToUpper(strings.TrimPrefix(strings.ToLower(fields[5]), "h="))
-			}
-			c.Title, c.Kind, c.URL = name, "ed2k", fmt.Sprintf("ed2k://|file|%s|%d|%s%s|/", normalizedName, size, strings.ToUpper(fields[4]), aich)
+			c.Title, c.Kind, c.URL = name, "ed2k", normURL
 			c.Size = fmt.Sprintf("%.2f GB", float64(size)/(1<<30))
-		} else if strings.HasPrefix(strings.ToLower(link), "magnet:") {
-			if len(magnet) == 0 || !magnet[0] || magnetHash(link) == "" {
-				return
+			c.RawText = strings.TrimSpace(label + " " + name + " " + extra)
+			ed2kBytes, ed2kHash = size, hash
+		} else if strings.HasPrefix(lowerLink, "magnet:") {
+			if !enableMagnet || magnetHash(link) == "" {
+				return Candidate{}, 0, "", false
 			}
 			c.Kind, c.URL = "magnet", link
+			if c.Title == "" {
+				c.Title = extractMagnetDN(link)
+			}
+			if c.Title == "" && extra != "" {
+				c.Title = strings.TrimSpace(passcode.ReplaceAllString(extra, ""))
+			}
+			c.RawText = strings.TrimSpace(label + " " + c.Title + " " + extra)
 		} else {
 			if !strings.Contains(link, "://") {
 				link = "https://" + link
 			}
-			_, code, password := cloud115.ParsePublicShareURL(link)
+			_, code, password := ParsePublicShareURL(link)
 			if code == "" {
-				return
+				return Candidate{}, 0, "", false
 			}
 			u, _ := url.Parse(link)
 			c.Kind, c.URL, c.Password = "115", "https://"+strings.TrimPrefix(strings.ToLower(u.Host), "www.")+"/s/"+code, password
 			if c.Password == "" {
 				c.Password = firstMatch(passcode, label+" "+extra)
 			}
+			if c.Title == "" && extra != "" {
+				c.Title = strings.TrimSpace(passcode.ReplaceAllString(extra, ""))
+			}
+			c.RawText = strings.TrimSpace(label + " " + extra)
 		}
 		identity := c.Title
-		if c.Kind == "ed2k" {
+		if c.Kind == "ed2k" && label != "" {
 			identity += " " + label
+		} else if extra != "" {
+			identity += " " + extra
 		}
 		if !matchesTitle(identity, q) {
-			return
+			return Candidate{}, 0, "", false
 		}
-		if !matchScope(&c, c.Title, q, allowPack) || (c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
-			return
+		scopeText := c.Title
+		if fullTV && extra != "" {
+			scopeText = strings.TrimSpace(c.Title + " " + extra)
+		}
+		if !matchScope(&c, scopeText, q, allowPack) || (!fullTV && c.Kind != "115" && q.MediaType == "tv" && len(c.Episodes) == 0) {
+			return Candidate{}, 0, "", false
 		}
 		c.Quality = qualityLabel.FindString(c.Title + " " + extra)
 		if c.Size == "" {
 			c.Size = sizeLabel.FindString(c.Title + " " + extra)
 		}
-		found = append(found, located{c, offset})
+		return c, ed2kBytes, ed2kHash, true
 	}
-	for _, e := range m.Entities {
-		if e.Label != "" && e.Label != e.URL {
-			add(e.Label, e.URL, "", e.Offset)
+
+	add := func(label, link, extra string, offset int) {
+		if c, _, _, ok := buildCandidate(label, link, extra); ok {
+			found = append(found, located{c, offset})
 		}
 	}
+
+	for _, e := range m.Entities {
+		if e.Label != "" && e.Label != e.URL {
+			extra := ""
+			if e.Offset >= 0 && e.Offset+len(e.Label) <= len(m.Text) && m.Text[e.Offset:e.Offset+len(e.Label)] == e.Label {
+				rest := m.Text[e.Offset+len(e.Label):]
+				if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+					rest = rest[:nl]
+				}
+				if !hasResourceLink(rest) {
+					extra = strings.TrimSpace(rest)
+				}
+			}
+			add(e.Label, e.URL, extra, e.Offset)
+		}
+	}
+
 	lines := strings.Split(m.Text, "\n")
 	offset := 0
+	var ed2kGroup []parsedED2K
+	var ed2kHeading string
+	var ed2kOffset int
+
+	flushED2KGroup := func() {
+		if len(ed2kGroup) == 0 {
+			return
+		}
+		defer func() {
+			ed2kGroup = nil
+			ed2kHeading = ""
+			ed2kOffset = 0
+		}()
+		if len(ed2kGroup) == 1 {
+			found = append(found, located{ed2kGroup[0].candidate, ed2kOffset})
+			return
+		}
+		urls := make([]string, 0, len(ed2kGroup))
+		rawNames := make([]string, 0, len(ed2kGroup))
+		seenHash := map[string]bool{}
+		var totalBytes uint64
+		var allEpisodes []int
+		commonSeason := 0
+		seasonMixed := false
+		quality := ""
+		for _, item := range ed2kGroup {
+			if item.hash != "" && seenHash[item.hash] {
+				continue
+			}
+			if item.hash != "" {
+				seenHash[item.hash] = true
+			}
+			urls = append(urls, item.candidate.URL)
+			rawNames = append(rawNames, item.candidate.Title)
+			totalBytes += item.sizeBytes
+			allEpisodes = append(allEpisodes, item.candidate.Episodes...)
+			if item.candidate.Season > 0 {
+				if commonSeason == 0 {
+					commonSeason = item.candidate.Season
+				} else if commonSeason != item.candidate.Season {
+					seasonMixed = true
+				}
+			}
+			if quality == "" && item.candidate.Quality != "" {
+				quality = item.candidate.Quality
+			}
+		}
+		if len(urls) == 1 {
+			found = append(found, located{ed2kGroup[0].candidate, ed2kOffset})
+			return
+		}
+		slices.Sort(allEpisodes)
+		allEpisodes = slices.Compact(allEpisodes)
+		if seasonMixed {
+			commonSeason = 0
+		}
+		title := strings.TrimSpace(ed2kHeading)
+		if title == "" || hasResourceLink(title) {
+			title = fmt.Sprintf("%s 等 %d 个文件", ed2kGroup[0].candidate.Title, len(urls))
+		} else {
+			title = fmt.Sprintf("%s (%d 个文件)", title, len(urls))
+		}
+		merged := Candidate{
+			Title:    title,
+			URL:      strings.Join(urls, "\n"),
+			Kind:     "ed2k",
+			Quality:  quality,
+			Size:     formatBytesSize(totalBytes),
+			Season:   commonSeason,
+			Episodes: allEpisodes,
+			RawText:  strings.TrimSpace(ed2kHeading + "\n" + strings.Join(rawNames, "\n")),
+		}
+		if commonSeason > 0 {
+			merged.Scope = fmt.Sprintf("S%02d", commonSeason)
+			if len(allEpisodes) == 0 {
+				merged.Scope += " 全季"
+			} else {
+				for _, ep := range allEpisodes {
+					merged.Scope += fmt.Sprintf(" E%02d", ep)
+				}
+			}
+		}
+		found = append(found, located{merged, ed2kOffset})
+	}
+
 	for i, line := range lines {
 		links := resourceLinks.FindAllStringIndex(line, -1)
+		if len(links) == 0 {
+			flushED2KGroup()
+			offset += len(line) + 1
+			continue
+		}
+		lineHasOnlyED2K := true
+		for _, span := range links {
+			if !strings.HasPrefix(strings.ToLower(line[span[0]:span[1]]), "ed2k://") {
+				lineHasOnlyED2K = false
+				break
+			}
+		}
+		if !lineHasOnlyED2K {
+			flushED2KGroup()
+		}
+
 		for j, span := range links {
 			if span[0] > 0 && strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-@/", rune(line[span[0]-1])) {
 				continue
@@ -143,9 +324,18 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if j > 0 {
 				start = links[j-1][1]
 			}
+			rawLink := line[span[0]:span[1]]
+			isED2K := strings.HasPrefix(strings.ToLower(rawLink), "ed2k://")
 			label := strings.TrimSpace(line[start:span[0]])
-			if label == "" && i > 0 {
-				label = strings.TrimSpace(lines[i-1])
+			if label == "" {
+				if isED2K && len(ed2kGroup) > 0 {
+					label = ed2kHeading
+				} else if i > 0 {
+					prev := strings.TrimSpace(lines[i-1])
+					if !hasResourceLink(prev) {
+						label = prev
+					}
+				}
 			}
 			end := len(line)
 			if j+1 < len(links) {
@@ -155,16 +345,44 @@ func Parse(m Message, q resources.Query, allowPack bool, magnet ...bool) []Candi
 			if j == len(links)-1 && i+1 < len(lines) && passcode.MatchString(strings.TrimSpace(lines[i+1])) && !hasResourceLink(lines[i+1]) {
 				extra += " " + lines[i+1]
 			}
-			add(label, line[span[0]:span[1]], extra, offset+span[0])
+
+			if isED2K && lineHasOnlyED2K {
+				// If a new non-empty label appears on a new line while an ED2K group is open, start a new group.
+				if j == 0 && strings.TrimSpace(line[start:span[0]]) != "" && len(ed2kGroup) > 0 {
+					flushED2KGroup()
+				}
+				if c, sz, hash, ok := buildCandidate(label, rawLink, extra); ok {
+					if len(ed2kGroup) == 0 {
+						ed2kHeading = label
+						ed2kOffset = offset + span[0]
+					}
+					ed2kGroup = append(ed2kGroup, parsedED2K{candidate: c, sizeBytes: sz, hash: hash})
+				}
+				continue
+			}
+			add(label, rawLink, extra, offset+span[0])
 		}
 		offset += len(line) + 1
 	}
+	flushED2KGroup()
+
 	slices.SortStableFunc(found, func(a, b located) int { return a.offset - b.offset })
 	out := make([]Candidate, 0, len(found))
 	for _, row := range found {
 		out = append(out, row.candidate)
 	}
 	return out
+}
+
+func extractMagnetDN(raw string) string {
+	if !strings.HasPrefix(strings.ToLower(raw), "magnet:?") {
+		return ""
+	}
+	values, err := url.ParseQuery(raw[len("magnet:?"):])
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(values.Get("dn"))
 }
 
 func hasResourceLink(text string) bool {
@@ -175,11 +393,30 @@ func hasResourceLink(text string) bool {
 func (c Candidate) Fingerprint() string {
 	switch c.Kind {
 	case "115":
-		_, code, _ := cloud115.ParsePublicShareURL(c.URL)
+		_, code, _ := ParsePublicShareURL(c.URL)
 		if code != "" {
 			return "115:" + code
 		}
 	case "ed2k":
+		if strings.Contains(c.URL, "\n") {
+			var hashes []string
+			for _, line := range strings.Split(c.URL, "\n") {
+				fields := strings.Split(strings.TrimSpace(line), "|")
+				if len(fields) >= 6 {
+					hash, err := hex.DecodeString(fields[4])
+					if err == nil && len(hash) == 16 {
+						hashes = append(hashes, hex.EncodeToString(hash))
+					}
+				}
+			}
+			if len(hashes) > 0 {
+				slices.Sort(hashes)
+				hashes = slices.Compact(hashes)
+				sum := sha256.Sum256([]byte(strings.Join(hashes, ",")))
+				return "ed2k-batch:" + hex.EncodeToString(sum[:16])
+			}
+			return ""
+		}
 		fields := strings.Split(c.URL, "|")
 		if len(fields) >= 6 {
 			hash, err := hex.DecodeString(fields[4])
@@ -244,6 +481,9 @@ func matchesTitle(label string, q resources.Query) bool {
 		}
 		return true
 	}
+	if strings.TrimSpace(q.Title) == "" {
+		return true
+	}
 	normalize := func(s string) string {
 		return strings.Map(func(r rune) rune {
 			if unicode.IsLetter(r) || unicode.IsNumber(r) {
@@ -264,23 +504,36 @@ func matchesTitle(label string, q resources.Query) bool {
 }
 
 func matchScope(c *Candidate, label string, q resources.Query, allowPack bool) bool {
+	fullTV := isFullTVQuery(q)
 	season := 0
 	explicitSeason := false
+	multiSeason := false
 	for _, m := range seasonLabel.FindAllStringSubmatch(label, -1) {
 		n, _ := strconv.Atoi(m[1] + m[2])
 		if n == 0 && m[2] != "" {
 			n = chineseSeason(m[2])
 		}
 		if explicitSeason && n != season {
-			return false
+			if !fullTV {
+				return false
+			}
+			multiSeason = true
+			continue
 		}
 		season, explicitSeason = n, true
+	}
+	if multiSeason {
+		season = 0
+		explicitSeason = false
 	}
 	episodes := []int{}
 	episodeText := ongoingLabel.ReplaceAllString(label, " ")
 	for _, span := range episodeLabel.FindAllStringIndex(episodeText, -1) {
 		if episodeTail.MatchString(episodeText[span[1]:]) {
-			return false
+			if !fullTV {
+				return false
+			}
+			continue
 		}
 		m := episodeLabel.FindStringSubmatch(episodeText[span[0]:span[1]])
 		first, _ := strconv.Atoi(m[1] + m[3])
@@ -289,22 +542,44 @@ func matchScope(c *Candidate, label string, q resources.Query, allowPack bool) b
 			last = first
 		}
 		if first == 0 || last < first || last-first > 100 {
-			return false
+			if !fullTV {
+				return false
+			}
+			continue
 		}
 		for ep := first; ep <= last; ep++ {
 			episodes = append(episodes, ep)
 		}
 	}
 	if q.MediaType == "movie" {
-		return !explicitSeason && len(episodes) == 0 && !tvLabel.MatchString(label)
+		return !explicitSeason && !multiSeason && len(episodes) == 0 && !tvLabel.MatchString(label)
 	}
 	if q.MediaType == "tv" && movieLabel.MatchString(label) {
 		return false
 	}
+	if fullTV {
+		if len(episodes) == 0 {
+			c.Through, _ = strconv.Atoi(firstMatch(ongoingLabel, label))
+			if c.Through == 0 {
+				c.Through, _ = strconv.Atoi(firstMatch(packTotalLabel, label))
+			}
+		}
+		slices.Sort(episodes)
+		c.Season, c.Episodes = season, slices.Compact(episodes)
+		if explicitSeason {
+			c.Scope = fmt.Sprintf("S%02d", season)
+			if len(c.Episodes) == 0 {
+				c.Scope += " 全季"
+			}
+			for _, ep := range c.Episodes {
+				c.Scope += fmt.Sprintf(" E%02d", ep)
+			}
+		}
+		return true
+	}
 	pack := packLabel.MatchString(label)
 	if !explicitSeason && q.MediaType == "tv" && q.Season == 1 && allowPack && (pack || ongoingLabel.MatchString(label)) {
 		season, pack, explicitSeason = 1, true, true
-
 	}
 	if (q.SeasonSpecified || q.Season > 0) && season != q.Season {
 		return false

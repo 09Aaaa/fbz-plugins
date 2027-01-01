@@ -12,13 +12,13 @@
 ├── tools/
 │   ├── fbz-plugin.mjs         # CLI：init / validate / validate-all / pack / pack-all / sign / verify / keygen
 │   ├── lib/
-│   │   ├── manifest-schema.mjs # manifest.json 校验（25 权限 / 75 钩子 / WASI-only / 菜单 / 配置 / UI / exec）
+│   │   ├── manifest-schema.mjs # manifest.json 校验（26 权限 / 76 钩子 / WASI-only / 菜单 / 配置 / UI / exec）
 │   │   ├── crypto.mjs          # Ed25519 密钥与 fbz-plugin-package-v1 签名/验签
 │   │   └── zip.mjs             # 确定性纯 Node ZIP 打包与解包（CRC32 + deflateRaw）
 │   └── tests/                  # node:test 单元与端到端冒烟测试
 ├── templates/
 │   └── http-node-starter/      # HTTP Node.js 插件启动模板
-├── plugins/                    # 实际业务插件目录（每个子目录一个插件）
+├── plugins/                    # 实际业务插件目录（如 plugins/aiying 原生资源源插件）
 └── .github/workflows/
     ├── ci.yml                  # CI：测试、校验、冒烟打包
     └── release-plugin.yml      # 发布：按 plugin/<slug>/v<version> 打包、签名并创建 Release

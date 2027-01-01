@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
 )
 
@@ -19,7 +19,7 @@ func TestHostAPI(t *testing.T) {
 		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/plugin/config":
-			fmt.Fprint(w, `{"values":{"auto_dispatch":false}}`)
+			fmt.Fprint(w, `{"values":{"bot_username":"ayclub_bot"}}`)
 		case "GET /api/plugin/libraries":
 			fmt.Fprint(w, `{"libraries":[{"id":9223372036854775807}]}`)
 		case "GET /api/plugin/libraries/9223372036854775807/items":
@@ -48,7 +48,7 @@ func TestHostAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg, err := h.Config(ctx); err != nil || string(cfg["auto_dispatch"]) != "false" {
+	if cfg, err := h.Config(ctx); err != nil || string(cfg["bot_username"]) != `"ayclub_bot"` {
 		t.Fatal(cfg, err)
 	}
 	libs, err := h.Libraries(ctx)
@@ -77,52 +77,56 @@ func TestHostAPI(t *testing.T) {
 	}
 }
 
-func TestFallbackRedirectAndBodyLimit(t *testing.T) {
-	var leaked atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { leaked.Add(1) }))
-	defer target.Close()
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Emby-Token") != "fixture-admin" || r.URL.Path != "/api/admin/missing-episodes" {
-			t.Error("wrong admin read request")
-		}
-		switch r.URL.Query().Get("cursor") {
-		case "redirect":
-			http.Redirect(w, r, target.URL, 307)
-		case "large":
-			fmt.Fprint(w, strings.Repeat(" ", maxHostBody+1))
-		default:
-			fmt.Fprint(w, `{"episodes":[{"seriesId":"s","seasonNumber":0,"episodeNumber":1,"status":"missing"}],"nextCursor":"next"}`)
-		}
+func TestHostAPILoopbackNormalization(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"values":{"bot_username":"ayclub_bot"}}`)
 	}))
-	defer source.Close()
-	api, err := NewFallbackAPI(source.URL, "fixture-admin")
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, next, err := api.Missing(context.Background(), "")
-	if err != nil || len(rows) != 1 || next != "next" {
-		t.Fatal(rows, next, err)
+	port := u.Port()
+
+	// http://0.0.0.0:<port> normalizes to http://127.0.0.1:<port> and connects cleanly.
+	h4, err := NewHostAPI("http://0.0.0.0:"+port, "tok")
+	if err != nil {
+		t.Fatalf("NewHostAPI rejected 0.0.0.0: %v", err)
 	}
-	for _, cursor := range []string{"redirect", "large"} {
-		if _, _, err := api.Missing(context.Background(), cursor); err == nil || strings.Contains(err.Error(), "fixture-admin") {
-			t.Fatal(err)
-		}
+	if h4.base != "http://127.0.0.1:"+port {
+		t.Fatalf("expected http://127.0.0.1:%s, got %s", port, h4.base)
 	}
-	if leaked.Load() != 0 {
-		t.Fatal("followed cross-origin redirect")
+	if cfg, err := h4.Config(context.Background()); err != nil || string(cfg["bot_username"]) != `"ayclub_bot"` {
+		t.Fatalf("normalized HostAPI request failed: cfg=%v err=%v", cfg, err)
+	}
+
+	// http://[::]:<port> normalizes to http://[::1]:<port>.
+	h6, err := NewConfiguredHostAPI("http://[::]:8096", "tok")
+	if err != nil {
+		t.Fatalf("NewConfiguredHostAPI rejected [::]: %v", err)
+	}
+	if h6.base != "http://[::1]:8096" {
+		t.Fatalf("expected http://[::1]:8096, got %s", h6.base)
+	}
+
+	// Bad paths on 0.0.0.0 are still rejected by newAPI.
+	if _, err := NewHostAPI("http://0.0.0.0:8080/a/../b", "tok"); err == nil {
+		t.Fatal("accepted path traversal on 0.0.0.0")
+	}
+	if _, err := NewHostAPI("http://0.0.0.0:8080?x=1", "tok"); err == nil {
+		t.Fatal("accepted query string on 0.0.0.0")
 	}
 }
 
 func TestSSRFAndSchemeGuards(t *testing.T) {
-	// Forbidden literal IPs & invalid paths rejected across all constructors.
+	// Forbidden literal IPs & invalid paths rejected across HostAPI constructors.
 	forbidden := []string{
 		"http://169.254.169.254",
 		"https://169.254.169.254",
 		"http://100.100.100.200",
 		"https://100.100.100.200",
 		"http://100.64.0.1",
-		"http://0.0.0.0:8080",
-		"http://[::]:8080",
 		"http://[fe80::1]:8080",
 		"http://[::ffff:169.254.169.254]",
 		"https://[::ffff:100.100.100.200]",
@@ -139,9 +143,6 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 		if _, err := NewConfiguredHostAPI(raw, "tok"); err == nil {
 			t.Errorf("NewConfiguredHostAPI accepted forbidden target %q", raw)
 		}
-		if _, err := NewFallbackAPI(raw, "tok"); err == nil {
-			t.Errorf("NewFallbackAPI accepted forbidden target %q", raw)
-		}
 	}
 
 	// Untrusted HostAPI rejects public IP over both http and https.
@@ -150,18 +151,9 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 			t.Errorf("NewHostAPI accepted public target %q", pub)
 		}
 	}
-	// ConfiguredHostAPI and FallbackAPI reject plaintext http to public IP, allow https to public IP and http to private/loopback.
-	if _, err := NewFallbackAPI("http://198.51.100.10", "tok"); err == nil {
-		t.Error("NewFallbackAPI accepted plaintext http to public IP")
-	}
+	// ConfiguredHostAPI rejects plaintext http to public IP, allows https to public IP.
 	if _, err := NewConfiguredHostAPI("http://198.51.100.10", "tok"); err == nil {
 		t.Error("NewConfiguredHostAPI accepted plaintext http to public IP")
-	}
-	if _, err := NewFallbackAPI("https://198.51.100.10", "tok"); err != nil {
-		t.Errorf("NewFallbackAPI rejected https to public IP: %v", err)
-	}
-	if _, err := NewFallbackAPI("http://10.0.0.5:8096", "tok"); err != nil {
-		t.Errorf("NewFallbackAPI rejected http to private IP: %v", err)
 	}
 	if _, err := NewConfiguredHostAPI("https://198.51.100.10", "tok"); err != nil {
 		t.Errorf("NewConfiguredHostAPI rejected https to public IP: %v", err)
@@ -180,7 +172,7 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 		t.Fatal("expected NewHostAPI instances to reuse sharedLocalOnlyTransport")
 	}
 
-	// Verify DialContext DNS-level SSRF enforcement (metadata, CGNAT, IPv4-mapped, public HTTP).
+	// Verify DialContext DNS-level SSRF enforcement (metadata, CGNAT, IPv4-mapped, unspecified, public HTTP).
 	origLookup := lookupNetIP
 	t.Cleanup(func() { lookupNetIP = origLookup })
 
@@ -192,7 +184,8 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 		{"metadata", true, []netip.Addr{netip.MustParseAddr("169.254.169.254")}},
 		{"aliyun cgnat", true, []netip.Addr{netip.MustParseAddr("100.100.100.200")}},
 		{"v4-mapped metadata", true, []netip.Addr{netip.MustParseAddr("::ffff:169.254.169.254")}},
-		{"unspecified", true, []netip.Addr{netip.MustParseAddr("0.0.0.0")}},
+		{"unspecified ipv4", true, []netip.Addr{netip.MustParseAddr("0.0.0.0")}},
+		{"unspecified ipv6", true, []netip.Addr{netip.MustParseAddr("::")}},
 		{"public on localOnly", false, []netip.Addr{netip.MustParseAddr("198.51.100.20")}},
 	}
 	for _, tc := range dnsCases {
@@ -211,7 +204,7 @@ func TestSSRFAndSchemeGuards(t *testing.T) {
 	srv := NewServer(ServerOptions{PluginSecret: "sec"}, func(_ context.Context, _ Invocation) (any, error) {
 		return map[string]bool{"ok": true}, nil
 	})
-	req := httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(`{"handler":"scheduler.onTick","hostBaseUrl":"https://198.51.100.10"}`))
+	req := httptest.NewRequest(http.MethodPost, "/dispatch", strings.NewReader(`{"handler":"aiying.action","hostBaseUrl":"https://198.51.100.10"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-FBZ-Plugin-Secret", "sec")
 	req.Header.Set("X-FBZ-Plugin-Token", "short-token")

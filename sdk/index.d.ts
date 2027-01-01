@@ -79,7 +79,7 @@ export type FilterClause =
 
 export interface UiBlock {
   id: string;
-  type: "alert" | "metrics" | "table" | "qr" | "action_button" | "form" | "request_queue";
+  type: "alert" | "metrics" | "table" | "qr" | "action_button" | "form" | "request_queue" | "resource_source";
   title: string;
   description?: string;
   props: Record<string, unknown>;
@@ -88,6 +88,11 @@ export interface UiBlock {
 export interface UiFormOptions {
   menuKey?: string;
   globalOnly?: boolean;
+}
+
+export interface UiResourceSourceOptions {
+  menuKey?: string;
+  description?: string;
 }
 
 export function createPluginServer(options?: PluginServerOptions): PluginServerInstance;
@@ -149,5 +154,6 @@ export const uiBlocks: Readonly<{
   actionButton(id: string, title: string, label: string, actionUrl: string): UiBlock;
   form(id: string, title: string, options?: UiFormOptions): UiBlock;
   requestQueue(id: string, title: string, menuKey: string, actionLabel: string, seasonSubscription?: boolean): UiBlock;
+  resourceSource(id: string, title: string, pluginId: string, options?: UiResourceSourceOptions): UiBlock;
   forMenu<T extends UiBlock>(menuKey: string, block: T): T;
 }>;

@@ -42,11 +42,13 @@ function runCli(args, env = process.env) {
   });
 }
 
-test("manifest schema exposes exact 25 permissions, 75 hooks, and 2 WASI-only hooks", () => {
-  assert.equal(OFFICIAL_PERMISSIONS.length, 25);
-  assert.equal(new Set(OFFICIAL_PERMISSIONS).size, 25);
-  assert.equal(OFFICIAL_HOOKS.length, 75);
-  assert.equal(new Set(OFFICIAL_HOOKS).size, 75);
+test("manifest schema exposes exact 26 permissions, 76 hooks, and 2 WASI-only hooks", () => {
+  assert.equal(OFFICIAL_PERMISSIONS.length, 26);
+  assert.equal(new Set(OFFICIAL_PERMISSIONS).size, 26);
+  assert.equal(OFFICIAL_PERMISSIONS.includes("cloud.bridge"), true);
+  assert.equal(OFFICIAL_HOOKS.length, 76);
+  assert.equal(new Set(OFFICIAL_HOOKS).size, 76);
+  assert.equal(OFFICIAL_HOOKS.includes("resource.source.action"), true);
   assert.deepEqual([...WASI_ONLY_HOOKS], ["scan.filename.resolve", "wash.evaluate"]);
 });
 
@@ -429,6 +431,133 @@ test("validateManifest enforces hosting.request.dispatch constraints", () => {
     ],
   });
   assert.equal(validateManifest(dupDispatch).valid, false);
+});
+
+test("validateManifest enforces resource.source.action and resource_source UI block constraints", () => {
+  function buildResourceSourceManifest(overrides = {}) {
+    return buildValidNativeManifest({
+      permissions: [{ key: "admin.menu" }, { key: "cloud.bridge" }],
+      hooks: [{ event: "resource.source.action", handler: "source.action", mode: "sync", timeoutMs: 28000 }],
+      menu: [
+        {
+          key: "dev.09a.native-demo.hub",
+          label: "资源中心",
+          path: "/admin/plugins/dev.09a.native-demo/hub",
+          weight: 10,
+        },
+      ],
+      uiBlocks: [
+        {
+          id: "workspace",
+          type: "resource_source",
+          title: "资源补全工作台",
+          description: "原生资源源工作台",
+          props: {
+            menuKey: "dev.09a.native-demo.hub",
+            pluginId: "dev.09a.native-demo",
+          },
+        },
+      ],
+      ...overrides,
+    });
+  }
+
+  // Valid with menuKey
+  assert.equal(validateManifest(buildResourceSourceManifest()).valid, true);
+
+  // Valid without menuKey
+  const noMenuKey = buildResourceSourceManifest({
+    uiBlocks: [
+      {
+        id: "workspace",
+        type: "resource_source",
+        title: "资源补全工作台",
+        props: { pluginId: "dev.09a.native-demo" },
+      },
+    ],
+  });
+  assert.equal(validateManifest(noMenuKey).valid, true);
+
+  // Missing cloud.bridge permission
+  const noCloudBridge = buildResourceSourceManifest({ permissions: [{ key: "admin.menu" }] });
+  const noCloudBridgeRes = validateManifest(noCloudBridge);
+  assert.equal(noCloudBridgeRes.valid, false);
+  assert.ok(noCloudBridgeRes.errors.some((e) => e.includes("cloud.bridge")));
+
+  // Missing or non-sync mode
+  const omittedMode = buildResourceSourceManifest({
+    hooks: [{ event: "resource.source.action", handler: "source.action" }],
+  });
+  assert.equal(validateManifest(omittedMode).valid, false);
+
+  const asyncMode = buildResourceSourceManifest({
+    hooks: [{ event: "resource.source.action", handler: "source.action", mode: "async" }],
+  });
+  assert.equal(validateManifest(asyncMode).valid, false);
+
+  // Duplicate resource.source.action hooks
+  const dupHook = buildResourceSourceManifest({
+    hooks: [
+      { event: "resource.source.action", handler: "source.a", mode: "sync" },
+      { event: "resource.source.action", handler: "source.b", mode: "sync" },
+    ],
+  });
+  assert.equal(validateManifest(dupHook).valid, false);
+
+  // Non-http runtime
+  const wasiRuntime = buildResourceSourceManifest({ runtime: "wasi", entrypoint: "plugin.wasm" });
+  delete wasiRuntime.exec;
+  assert.equal(validateManifest(wasiRuntime).valid, false);
+
+  // Missing exec
+  const noExec = buildResourceSourceManifest();
+  delete noExec.exec;
+  const noExecRes = validateManifest(noExec);
+  assert.equal(noExecRes.valid, false);
+  assert.ok(noExecRes.errors.some((e) => e.includes("manifest.exec")));
+
+  // resource_source UI block with mismatched pluginId
+  const wrongPluginId = buildResourceSourceManifest({
+    uiBlocks: [
+      {
+        id: "workspace",
+        type: "resource_source",
+        title: "资源补全工作台",
+        props: { menuKey: "dev.09a.native-demo.hub", pluginId: "dev.09a.other" },
+      },
+    ],
+  });
+  assert.equal(validateManifest(wrongPluginId).valid, false);
+
+  // resource_source UI block missing pluginId
+  const missingPluginId = buildResourceSourceManifest({
+    uiBlocks: [
+      {
+        id: "workspace",
+        type: "resource_source",
+        title: "资源补全工作台",
+        props: { menuKey: "dev.09a.native-demo.hub" },
+      },
+    ],
+  });
+  assert.equal(validateManifest(missingPluginId).valid, false);
+
+  // resource_source UI block with undeclared menuKey
+  const badMenuKey = buildResourceSourceManifest({
+    uiBlocks: [
+      {
+        id: "workspace",
+        type: "resource_source",
+        title: "资源补全工作台",
+        props: { menuKey: "dev.09a.native-demo.unknown", pluginId: "dev.09a.native-demo" },
+      },
+    ],
+  });
+  assert.equal(validateManifest(badMenuKey).valid, false);
+
+  // resource_source UI block without resource.source.action hook
+  const noHook = buildResourceSourceManifest({ hooks: [] });
+  assert.equal(validateManifest(noHook).valid, false);
 });
 
 test("validateManifest checks menu.weight, configSchema types/metadata/showWhen, and uiBlocks rules", () => {

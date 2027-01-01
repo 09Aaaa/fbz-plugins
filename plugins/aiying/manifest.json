@@ -1,10 +1,10 @@
 {
   "id": "dev.09a.aiying",
-  "name": "爱影资源自动补全 (AiYing)",
-  "version": "0.1.0",
+  "name": "爱影 (AiYing) 资源补全与订阅",
+  "version": "0.2.0",
   "apiVersion": "1",
   "runtime": "http",
-  "entrypoint": "http://127.0.0.1:19210/hook",
+  "entrypoint": "http://127.0.0.1:19210/dispatch",
   "exec": {
     "kind": "native",
     "binaries": {
@@ -12,8 +12,8 @@
       "aarch64-unknown-linux-gnu": "bin/fbz-aiying-linux-arm64"
     },
     "sha256": {
-      "x86_64-unknown-linux-gnu": "6c05c0cdb976172d24a9548f1f0a5497d71175527254fdbeb9fac641ad3a1c54",
-      "aarch64-unknown-linux-gnu": "ce8d3f36f9d1c07d97de1dfe5a231e614b69f33ade4af2c801c7695c0e9dfc5a"
+      "x86_64-unknown-linux-gnu": "bb90cc1ae7dd92042cf1c72552308f6b3a9b4cec59f8ec880ad3899b853fc17f",
+      "aarch64-unknown-linux-gnu": "31148f166e38510a638fbd6adefc1f87b6a22ce477a82cc10ac482ce0716bcc0"
     }
   },
   "permissions": [
@@ -21,139 +21,47 @@
       "key": "admin.menu"
     },
     {
-      "key": "network.http"
-    },
-    {
-      "key": "library.read"
-    },
-    {
-      "key": "media.read"
-    },
-    {
-      "key": "scheduler.register"
-    },
-    {
-      "key": "notification.send"
+      "key": "cloud.bridge"
     }
   ],
   "hooks": [
     {
-      "event": "hosting.request.dispatch",
-      "handler": "requests.dispatch",
+      "event": "resource.source.action",
+      "handler": "aiying.action",
       "mode": "sync",
-      "timeoutMs": 30000
-    },
-    {
-      "event": "media.missing_episodes.detected",
-      "handler": "missing.onDetected",
-      "mode": "async",
-      "timeoutMs": 30000
-    },
-    {
-      "event": "scheduler.tick",
-      "handler": "scheduler.onTick",
-      "mode": "async",
-      "timeoutMs": 30000
-    }
-  ],
-  "schedules": [
-    {
-      "key": "dev.09a.aiying.fallback_sweep",
-      "scheduleKind": "interval",
-      "scheduleValue": "30m",
-      "handler": "scheduler.onTick",
-      "enabledByDefault": true
+      "timeoutMs": 28000
     }
   ],
   "menu": [
     {
-      "key": "dev.09a.aiying.overview",
-      "label": "爱影总览",
-      "path": "/admin/plugins/dev.09a.aiying",
+      "key": "dev.09a.aiying.hub",
+      "label": "爱影补集与订阅",
+      "path": "/admin/plugins/dev.09a.aiying/hub",
       "weight": 10
     },
     {
-      "key": "dev.09a.aiying.queue",
-      "label": "求片队列",
-      "path": "/admin/plugins/dev.09a.aiying/queue",
-      "weight": 20,
-      "parentKey": "dev.09a.aiying.overview"
-    },
-    {
       "key": "dev.09a.aiying.settings",
-      "label": "参数配置",
+      "label": "Telegram 配置",
       "path": "/admin/plugins/dev.09a.aiying/settings",
-      "weight": 30,
-      "parentKey": "dev.09a.aiying.overview"
+      "parentKey": "dev.09a.aiying.hub",
+      "weight": 20
     }
   ],
   "uiBlocks": [
     {
-      "id": "setup",
-      "type": "alert",
-      "title": "接入 Telegram",
+      "id": "workspace",
+      "type": "resource_source",
+      "title": "爱影 (AiYing) 资源补全与自动追更",
+      "description": "通过 Telegram @ayclub_bot 检索 115 / ED2K / 磁力资源，100% 复用 FBZ 已绑定的 115 / 光鸭 / 123 账号、默认存储路由、拆包转存、115 免转存分享与离线入库。",
       "props": {
-        "menuKey": "dev.09a.aiying.overview",
-        "message": "配置页支持粘贴 Telethon 1... 或 Gogram 1BvX... StringSession。也可运行 fbz-aiying login 或 import-session 导出。",
-        "tone": "info"
-      }
-    },
-    {
-      "id": "runtime",
-      "type": "metrics",
-      "title": "运行能力",
-      "props": {
-        "menuKey": "dev.09a.aiying.overview",
-        "items": [
-          {
-            "label": "运行时",
-            "value": "原生 Go"
-          },
-          {
-            "label": "资源来源",
-            "value": "爱影 Telegram Bot"
-          },
-          {
-            "label": "补全方式",
-            "value": "115 分享转存与离线"
-          }
-        ]
-      }
-    },
-    {
-      "id": "open-settings",
-      "type": "action_button",
-      "title": "参数配置",
-      "props": {
-        "menuKey": "dev.09a.aiying.overview",
-        "actionUrl": "/admin/plugins/dev.09a.aiying/settings",
-        "label": "打开配置"
-      }
-    },
-    {
-      "id": "open-queue",
-      "type": "action_button",
-      "title": "求片队列",
-      "props": {
-        "menuKey": "dev.09a.aiying.overview",
-        "actionUrl": "/admin/plugins/dev.09a.aiying/queue",
-        "label": "打开求片队列"
-      }
-    },
-    {
-      "id": "requests",
-      "type": "request_queue",
-      "title": "求片队列",
-      "props": {
-        "menuKey": "dev.09a.aiying.queue",
-        "actionLabel": "派发至爱影搜索转存",
-        "seasonSubscription": true
+        "menuKey": "dev.09a.aiying.hub",
+        "pluginId": "dev.09a.aiying"
       }
     },
     {
       "id": "settings",
       "type": "form",
-      "title": "参数配置",
+      "title": "Telegram 与爱影连接配置",
       "props": {
         "menuKey": "dev.09a.aiying.settings",
         "globalOnly": true
@@ -165,237 +73,71 @@
       "key": "tg_api_id",
       "label": "Telegram API ID",
       "type": "number",
-      "group": "Telegram 与爱影",
+      "group": "Telegram 账号",
       "required": true
     },
     {
       "key": "tg_api_hash",
       "label": "Telegram API Hash",
       "type": "secret",
-      "group": "Telegram 与爱影",
+      "group": "Telegram 账号",
       "required": true
     },
     {
       "key": "tg_session_string",
       "label": "Telegram StringSession",
       "type": "secret",
-      "group": "Telegram 与爱影",
+      "group": "Telegram 账号",
       "required": true,
-      "helpText": "支持 Telethon 1... 和 Gogram 1BvX... 格式。"
+      "helpText": "兼容 Telethon (1...) 与 Gogram (1BvX...) StringSession。也可通过 fbz-aiying login 或 import-session 导出。"
     },
     {
       "key": "bot_username",
       "label": "爱影 Bot 用户名",
       "type": "string",
-      "group": "Telegram 与爱影",
+      "group": "搜索与限流",
       "default": "ayclub_bot"
     },
     {
       "key": "tg_proxy_url",
       "label": "Telegram 代理",
       "type": "string",
-      "group": "Telegram 与爱影",
-      "helpText": "支持 HTTP、SOCKS5 或 direct。留空沿用 FBZ 注入的代理。"
+      "group": "搜索与限流",
+      "helpText": "支持 HTTP、SOCKS5 或 direct；留空自动复用 FBZ 宿主注入的代理 (_proxyUrl)。"
     },
     {
       "key": "search_timeout_seconds",
       "label": "搜索超时（秒）",
       "type": "number",
-      "group": "Telegram 与爱影",
-      "default": 25,
+      "group": "搜索与限流",
+      "default": 24,
       "min": 5,
-      "max": 180
+      "max": 27
     },
     {
       "key": "max_pages",
-      "label": "最多搜索页数",
+      "label": "最多翻页数",
       "type": "number",
-      "group": "Telegram 与爱影",
+      "group": "搜索与限流",
       "default": 3,
       "min": 1,
-      "max": 20
+      "max": 10
     },
     {
       "key": "min_interval_seconds",
-      "label": "搜索间隔（秒）",
+      "label": "最小搜索间隔（秒）",
       "type": "number",
-      "group": "Telegram 与爱影",
+      "group": "搜索与限流",
       "default": 5,
       "min": 1,
-      "max": 300
+      "max": 60
     },
     {
-      "key": "cloud115_cookie",
-      "label": "115 Cookie",
-      "type": "secret",
-      "group": "115 转存与离线",
-      "required": true
-    },
-    {
-      "key": "cloud115_target_cid",
-      "label": "转存目标目录 CID",
-      "type": "string",
-      "group": "115 转存与离线",
-      "required": true
-    },
-    {
-      "key": "cloud115_offline_cid",
-      "label": "离线目录 CID",
-      "type": "string",
-      "group": "115 转存与离线"
-    },
-    {
-      "key": "cloud115_create_category_dir",
-      "label": "创建电影和剧集分类目录",
+      "key": "enable_magnet",
+      "label": "包含磁力链接结果",
       "type": "boolean",
-      "group": "115 转存与离线",
-      "default": false
-    },
-    {
-      "key": "cloud115_create_tmdb_anchor_dir",
-      "label": "创建 TMDB 锚点目录",
-      "type": "boolean",
-      "group": "115 转存与离线",
+      "group": "搜索与限流",
       "default": true
-    },
-    {
-      "key": "cloud115_enable_episode_filter",
-      "label": "启用选集拆包",
-      "type": "boolean",
-      "group": "115 转存与离线",
-      "default": true
-    },
-    {
-      "key": "cloud115_enable_ed2k_offline",
-      "label": "允许电驴离线下载",
-      "type": "boolean",
-      "group": "115 转存与离线",
-      "default": true
-    },
-    {
-      "key": "cloud115_enable_magnet_offline",
-      "label": "允许磁力离线下载",
-      "type": "boolean",
-      "group": "115 转存与离线",
-      "default": true
-    },
-    {
-      "key": "cloud115_offline_dry_run",
-      "label": "跳过离线提交",
-      "type": "boolean",
-      "group": "115 转存与离线",
-      "default": false
-    },
-    {
-      "key": "cloud115_proxy_url",
-      "label": "115 代理",
-      "type": "string",
-      "group": "115 转存与离线"
-    },
-    {
-      "key": "auto_dispatch",
-      "label": "启用求片自动派发",
-      "type": "boolean",
-      "group": "求片与补缺策略",
-      "default": false
-    },
-    {
-      "key": "allow_whole_season_for_partial",
-      "label": "部分缺集时搜索整季包",
-      "type": "boolean",
-      "group": "求片与补缺策略",
-      "default": true
-    },
-    {
-      "key": "enable_missing_hook",
-      "label": "启用缺集事件",
-      "type": "boolean",
-      "group": "求片与补缺策略",
-      "default": true
-    },
-    {
-      "key": "enable_scheduled_sweep",
-      "label": "启用定时巡检",
-      "type": "boolean",
-      "group": "求片与补缺策略",
-      "default": true
-    },
-    {
-      "key": "waiting_cooldown_hours",
-      "label": "待入库冷却（小时）",
-      "type": "number",
-      "group": "求片与补缺策略",
-      "default": 6,
-      "min": 1,
-      "max": 8760
-    },
-    {
-      "key": "airing_backoff_hours",
-      "label": "连载缺集冷却（小时）",
-      "type": "number",
-      "group": "求片与补缺策略",
-      "default": 12,
-      "min": 1,
-      "max": 8760
-    },
-    {
-      "key": "ended_backoff_hours",
-      "label": "完结缺集冷却（小时）",
-      "type": "number",
-      "group": "求片与补缺策略",
-      "default": 72,
-      "min": 1,
-      "max": 8760
-    },
-    {
-      "key": "max_retries",
-      "label": "缺集搜索重试上限",
-      "type": "number",
-      "group": "求片与补缺策略",
-      "default": 2,
-      "min": 0,
-      "max": 100
-    },
-    {
-      "key": "notify_channel",
-      "label": "通知渠道",
-      "type": "string",
-      "group": "求片与补缺策略",
-      "default": "ops"
-    },
-    {
-      "key": "notify_on_success",
-      "label": "发送成功通知",
-      "type": "boolean",
-      "group": "求片与补缺策略",
-      "default": true
-    },
-    {
-      "key": "fbz_fallback_enabled",
-      "label": "拉取历史缺集",
-      "type": "boolean",
-      "group": "全库缺集兜底（可选）",
-      "default": false
-    },
-    {
-      "key": "fbz_api_base_url",
-      "label": "FBZ API 地址",
-      "type": "url",
-      "group": "全库缺集兜底（可选）",
-      "showWhen": {
-        "field": "fbz_fallback_enabled",
-        "equals": true
-      }
-    },
-    {
-      "key": "fbz_admin_api_token",
-      "label": "FBZ 管理 API Token",
-      "type": "secret",
-      "group": "全库缺集兜底（可选）",
-      "showWhen": {
-        "field": "fbz_fallback_enabled",
-        "equals": true
-      }
     }
   ]
 }

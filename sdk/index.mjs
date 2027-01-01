@@ -338,7 +338,7 @@ export const filter = Object.freeze({
 });
 
 /**
- * Builders for the 7 official FBZ plugin UI block types plus menu binding helper.
+ * Builders for the 8 official FBZ plugin UI block types plus menu binding helper.
  */
 export const uiBlocks = Object.freeze({
   alert: (id, title, tone, message, extra = {}) => ({
@@ -394,6 +394,17 @@ export const uiBlocks = Object.freeze({
       seasonSubscription,
     },
   }),
+  resourceSource: (id, title, pluginId, { menuKey, description } = {}) => {
+    const props = { pluginId };
+    if (menuKey !== undefined) props.menuKey = menuKey;
+    return {
+      id,
+      type: "resource_source",
+      title,
+      ...(description === undefined ? {} : { description }),
+      props,
+    };
+  },
   forMenu: (menuKey, block) => ({
     ...block,
     props: {

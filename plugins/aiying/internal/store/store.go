@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -17,11 +16,32 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const (
+	DefaultCacheTTL = 24 * time.Hour
+	MaxCacheEntries = 5000
+)
+
 type Store struct {
 	db        *sql.DB
 	lock      *os.File
 	closeOnce sync.Once
 	closeErr  error
+}
+
+type CachedResource struct {
+	Slug       string
+	Kind       string
+	PanType    string
+	URL        string
+	AccessCode string
+	FullURL    string
+	Title      string
+	SizeText   string
+	MediaType  string
+	TMDBID     int
+	RawText    string
+	CreatedAt  time.Time
+	ExpiresAt  time.Time
 }
 
 func Open(dir string) (*Store, error) {
@@ -65,11 +85,6 @@ func Open(dir string) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
-	if _, err := db.Exec(`ALTER TABLE request_dispatches ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''`); err != nil &&
-		!strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-		_ = s.Close()
-		return nil, err
-	}
 	return s, nil
 }
 
@@ -86,52 +101,23 @@ CREATE TABLE IF NOT EXISTS aiying_quota (
   snapshot TEXT NOT NULL,
   last_query_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS request_dispatches (
-  request_id TEXT PRIMARY KEY,
-  idempotency_key TEXT NOT NULL DEFAULT '',
-  tmdb_id INTEGER NOT NULL,
-  media_type TEXT NOT NULL,
-  scope TEXT NOT NULL,
-  status TEXT NOT NULL,
-  response TEXT NOT NULL DEFAULT '',
-  active_until INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS dispatch_media ON request_dispatches(tmdb_id,media_type,status);
-CREATE TABLE IF NOT EXISTS missing_episode_tasks (
-  series_id TEXT NOT NULL,
-  season_number INTEGER NOT NULL,
-  episode_number INTEGER NOT NULL,
-  library_id TEXT NOT NULL,
-  tmdb_id INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS resource_cache (
+  slug TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  pan_type TEXT NOT NULL,
+  url TEXT NOT NULL,
+  access_code TEXT NOT NULL DEFAULT '',
+  full_url TEXT NOT NULL,
   title TEXT NOT NULL,
-  year INTEGER NOT NULL,
-  air_date TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  cooldown_until INTEGER NOT NULL DEFAULT 0,
-  retries INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(series_id,season_number,episode_number)
+  size_text TEXT NOT NULL DEFAULT '',
+  media_type TEXT NOT NULL,
+  tmdb_id INTEGER NOT NULL,
+  raw_text TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS missing_due ON missing_episode_tasks(status,cooldown_until,updated_at);
-CREATE INDEX IF NOT EXISTS missing_media ON missing_episode_tasks(tmdb_id,season_number,status);
-CREATE TABLE IF NOT EXISTS transfer_marks (
-  resource_key TEXT PRIMARY KEY,
-  series_id TEXT NOT NULL,
-  season_number INTEGER NOT NULL,
-  episodes TEXT NOT NULL,
-  status TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS fallback_sweep (
-  id INTEGER PRIMARY KEY CHECK (id=1),
-  cursor TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS limit_notices (
-  reason TEXT NOT NULL,
-  until_time INTEGER NOT NULL,
-  PRIMARY KEY(reason,until_time)
-);
+CREATE INDEX IF NOT EXISTS idx_resource_cache_expires ON resource_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_resource_cache_created ON resource_cache(created_at);
 `
 
 func (s *Store) LoadQuota(ctx context.Context) (aiying.Snapshot, time.Time, error) {
@@ -162,42 +148,116 @@ func (s *Store) SaveQuota(ctx context.Context, state aiying.Snapshot, last time.
 	return err
 }
 
-func (s *Store) RecoverDispatches(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE request_dispatches SET status='unconfirmed',updated_at=?
-		WHERE status='processing'`, now.Unix())
-	return err
+func (s *Store) PutResources(ctx context.Context, items []CachedResource, now time.Time) error {
+	return s.putResourcesWithLimit(ctx, items, now, MaxCacheEntries)
 }
 
-func (s *Store) ClaimNotice(ctx context.Context, reason string, until, now time.Time) (bool, error) {
+func (s *Store) putResourcesWithLimit(ctx context.Context, items []CachedResource, now time.Time, maxEntries int) error {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if maxEntries <= 0 {
+		maxEntries = MaxCacheEntries
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM limit_notices WHERE until_time<=?`, now.Unix()); err != nil {
-		return false, err
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM resource_cache WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO limit_notices VALUES (?,?) ON CONFLICT DO NOTHING`, reason, until.Unix())
-	if err != nil {
-		return false, err
+
+	const upsertSQL = `
+INSERT INTO resource_cache (
+  slug, kind, pan_type, url, access_code, full_url, title, size_text,
+  media_type, tmdb_id, raw_text, created_at, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(slug) DO UPDATE SET
+  kind=excluded.kind,
+  pan_type=excluded.pan_type,
+  url=excluded.url,
+  access_code=excluded.access_code,
+  full_url=excluded.full_url,
+  title=excluded.title,
+  size_text=excluded.size_text,
+  media_type=excluded.media_type,
+  tmdb_id=excluded.tmdb_id,
+  raw_text=excluded.raw_text,
+  created_at=excluded.created_at,
+  expires_at=excluded.expires_at`
+
+	for _, item := range items {
+		if item.Slug == "" {
+			continue
+		}
+		created := item.CreatedAt
+		if created.IsZero() {
+			created = now
+		}
+		expires := item.ExpiresAt
+		if expires.IsZero() {
+			expires = created.Add(DefaultCacheTTL)
+		}
+		fullURL := item.FullURL
+		if fullURL == "" {
+			fullURL = item.URL
+		}
+		if _, err := tx.ExecContext(ctx, upsertSQL,
+			item.Slug, item.Kind, item.PanType, item.URL, item.AccessCode, fullURL,
+			item.Title, item.SizeText, item.MediaType, item.TMDBID, item.RawText,
+			created.Unix(), expires.Unix(),
+		); err != nil {
+			return err
+		}
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM resource_cache WHERE slug IN (
+		SELECT slug FROM resource_cache
+		ORDER BY created_at DESC, slug DESC
+		LIMIT -1 OFFSET ?
+	)`, maxEntries); err != nil {
+		return err
 	}
-	return n == 1, tx.Commit()
+
+	return tx.Commit()
 }
 
-func (s *Store) FallbackCursor(ctx context.Context) (string, error) {
-	var cursor string
-	err := s.db.QueryRowContext(ctx, "SELECT cursor FROM fallback_sweep WHERE id=1").Scan(&cursor)
+func (s *Store) GetResource(ctx context.Context, slug string, now time.Time) (CachedResource, bool, error) {
+	if slug == "" {
+		return CachedResource{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var item CachedResource
+	var createdUnix, expiresUnix int64
+	err := s.db.QueryRowContext(ctx, `SELECT
+		slug, kind, pan_type, url, access_code, full_url, title, size_text,
+		media_type, tmdb_id, raw_text, created_at, expires_at
+		FROM resource_cache WHERE slug = ?`, slug).Scan(
+		&item.Slug, &item.Kind, &item.PanType, &item.URL, &item.AccessCode, &item.FullURL,
+		&item.Title, &item.SizeText, &item.MediaType, &item.TMDBID, &item.RawText,
+		&createdUnix, &expiresUnix,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return CachedResource{}, false, nil
 	}
-	return cursor, err
+	if err != nil {
+		return CachedResource{}, false, err
+	}
+	item.CreatedAt = time.Unix(createdUnix, 0).UTC()
+	item.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
+	if expiresUnix <= now.Unix() {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM resource_cache WHERE slug = ?`, slug)
+		return CachedResource{}, false, nil
+	}
+	return item, true, nil
 }
 
-func (s *Store) SaveFallbackCursor(ctx context.Context, cursor string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO fallback_sweep VALUES (1,?) ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor`, cursor)
-	return err
+func (s *Store) CountResources(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resource_cache`).Scan(&count)
+	return count, err
 }

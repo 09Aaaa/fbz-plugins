@@ -302,4 +302,31 @@ test("filter and uiBlocks builders produce expected shapes", () => {
 
   const tableNoDesc = uiBlocks.table("t2", "Rows", [], []);
   assert.equal("description" in tableNoDesc, false);
+
+  const rsFull = uiBlocks.resourceSource("workspace", "爱影工作台", "dev.09a.aiying", {
+    menuKey: "dev.09a.aiying.hub",
+    description: "原生资源源工作台",
+  });
+  assert.deepEqual(rsFull, {
+    id: "workspace",
+    type: "resource_source",
+    title: "爱影工作台",
+    description: "原生资源源工作台",
+    props: {
+      pluginId: "dev.09a.aiying",
+      menuKey: "dev.09a.aiying.hub",
+    },
+  });
+
+  const rsMinimal = uiBlocks.resourceSource("workspace2", "工作台", "dev.09a.aiying");
+  assert.deepEqual(rsMinimal, {
+    id: "workspace2",
+    type: "resource_source",
+    title: "工作台",
+    props: {
+      pluginId: "dev.09a.aiying",
+    },
+  });
+  assert.equal("description" in rsMinimal, false);
+  assert.equal("menuKey" in rsMinimal.props, false);
 });

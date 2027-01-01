@@ -1,5 +1,6 @@
 export const OFFICIAL_PERMISSIONS = Object.freeze([
   "admin.menu",
+  "cloud.bridge",
   "library.read",
   "library.write",
   "media.read",
@@ -55,10 +56,11 @@ export const OFFICIAL_HOOKS = Object.freeze([
   "subtitle.downloaded",
   "lyrics.provider.query",
   "danmaku.provider.query",
-  // Online / music / novel sources (3)
+  // Online / music / novel / resource sources (4)
   "external.source.query",
   "music.source.query",
   "novel.source.query",
+  "resource.source.action",
   // Notification & chart providers (2)
   "notification.provider",
   "chart.provider.fetch",
@@ -158,6 +160,7 @@ const UI_BLOCK_TYPES = new Set([
   "action_button",
   "form",
   "request_queue",
+  "resource_source",
 ]);
 const FILTER_COMBINATORS = new Set(["all", "any", "not"]);
 const FILTER_LEAF_OPS = new Set([
@@ -469,6 +472,8 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
   // hooks
   let requestDispatchCount = 0;
   let hasRequestDispatchHook = false;
+  let resourceSourceActionCount = 0;
+  let hasResourceSourceActionHook = false;
   if (manifest.hooks !== undefined) {
     if (!Array.isArray(manifest.hooks)) {
       errors.push("hooks must be an array");
@@ -493,6 +498,13 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           requestDispatchCount += 1;
           if (mode !== "sync") {
             errors.push(`hooks[${idx}] for "hosting.request.dispatch" must explicitly set mode: "sync"`);
+          }
+        }
+        if (event === "resource.source.action") {
+          hasResourceSourceActionHook = true;
+          resourceSourceActionCount += 1;
+          if (mode !== "sync") {
+            errors.push(`hooks[${idx}] for "resource.source.action" must explicitly set mode: "sync"`);
           }
         }
         if (typeof handler !== "string" || handler.trim().length === 0) {
@@ -536,6 +548,21 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
         }
         if (manifest.exec === undefined) {
           errors.push('hook "hosting.request.dispatch" requires a valid manifest.exec declaration');
+        }
+      }
+
+      if (hasResourceSourceActionHook) {
+        if (resourceSourceActionCount > 1) {
+          errors.push('hooks must declare at most one "resource.source.action" entry');
+        }
+        if (runtime !== "http") {
+          errors.push('hook "resource.source.action" requires runtime "http"');
+        }
+        if (!declaredPermissions.has("cloud.bridge")) {
+          errors.push('hook "resource.source.action" requires declaring permission "cloud.bridge"');
+        }
+        if (manifest.exec === undefined) {
+          errors.push('hook "resource.source.action" requires a valid manifest.exec declaration');
         }
       }
     }
@@ -807,6 +834,16 @@ export function validateManifest(manifest, { rawSizeBytes } = {}) {
           }
           if (!hasRequestDispatchHook) {
             errors.push(`uiBlocks[${idx}] of type "request_queue" requires declaring hook "hosting.request.dispatch"`);
+          }
+        }
+        if (type === "resource_source") {
+          if (typeof props?.pluginId !== "string" || props.pluginId.trim().length === 0) {
+            errors.push(`uiBlocks[${idx}].props.pluginId must be a non-empty string for type "resource_source"`);
+          } else if (typeof id === "string" && props.pluginId !== id) {
+            errors.push(`uiBlocks[${idx}].props.pluginId "${props.pluginId}" must equal manifest.id "${id}"`);
+          }
+          if (!hasResourceSourceActionHook) {
+            errors.push(`uiBlocks[${idx}] of type "resource_source" requires declaring hook "resource.source.action"`);
           }
         }
       });

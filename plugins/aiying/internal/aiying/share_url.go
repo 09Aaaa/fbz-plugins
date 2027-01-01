@@ -1,4 +1,4 @@
-package cloud115
+package aiying
 
 import (
 	"net/url"
@@ -7,12 +7,13 @@ import (
 	"unicode"
 )
 
-var publicShareCode = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
-var publicSharePath = regexp.MustCompile(`^/s/[A-Za-z0-9_-]+/?$`)
-var publicSharePasscode = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+var (
+	publicSharePath     = regexp.MustCompile(`^/s/[A-Za-z0-9_-]+/?$`)
+	publicSharePasscode = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+)
 
-// ParsePublicShareURL cleans URLs extracted from text and validates the whole
-// share address before using it for an unattended lookup or transfer.
+// ParsePublicShareURL cleans 115 share URLs extracted from text and validates the
+// host, path, and optional password parameter before caching or unlocking.
 func ParsePublicShareURL(raw string) (clean, code, passcode string) {
 	raw = strings.TrimSpace(raw)
 	if i := strings.IndexFunc(raw, func(r rune) bool {
