@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1148,4 +1149,277 @@ func TestGogramConnectionsConcurrentResetDuringDialDoesNotDeadlockOrLeak(t *test
 	if cur != nil {
 		t.Fatal("stale conversation leaked into pools.current after Reset")
 	}
+}
+
+func TestLatestDeadlineCapsDynamicProviderByContextHardDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider func() (time.Time, bool)
+	}{
+		{
+			name: "late_28s_waiter_capped_by_5s_work_hard_deadline",
+			provider: func() (time.Time, bool) {
+				return time.Now().Add(28 * time.Second), true
+			},
+		},
+		{
+			name: "no_deadline_waiter_capped_by_5s_work_hard_deadline",
+			provider: func() (time.Time, bool) {
+				return time.Time{}, false
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opens atomic.Int32
+			var logs bytes.Buffer
+			e := NewEngine(func(context.Context, Config) (Conversation, error) {
+				opens.Add(1)
+				return &fakeConversation{messages: []Message{{ID: 11, Text: "Show https://115.com/s/x"}}}, nil
+			})
+			e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+
+			baseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			hardDL, _ := baseCtx.Deadline()
+			workCtx := WithDeadlineProvider(baseCtx, tc.provider)
+
+			gotDL, ok := LatestDeadline(workCtx)
+			if !ok || !gotDL.Equal(hardDL) {
+				t.Fatalf("LatestDeadline(workCtx) = (%v, %v), want (%v, true)", gotDL, ok, hardDL)
+			}
+
+			_, err := e.Search(workCtx, testConfig(), resources.Query{Title: "Capped5s", MediaType: "tv", TMDBID: 961})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected context.DeadlineExceeded when effective deadline is 5s < 6s, got %v", err)
+			}
+			state, _ := e.Status()
+			if opens.Load() != 0 || state.Queries != 0 {
+				t.Fatalf("expected 0 opens and 0 quota queries, got opens=%d queries=%d", opens.Load(), state.Queries)
+			}
+			if !strings.Contains(logs.String(), `"stage":"deadline_guard"`) {
+				t.Fatalf("expected deadline_guard warning log, got %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestSearchSlowQuotaPersistLeavesInsufficientDeadlineRollsBackAndSkipsSend(t *testing.T) {
+	now := time.Now()
+	today := now.In(china).Format("2006-01-02")
+	prevLast := now.Add(-10 * time.Second)
+
+	var sendCalls, closeCalls atomic.Int32
+	var logs bytes.Buffer
+	e := NewEngine(func(context.Context, Config) (Conversation, error) {
+		return &fakeIdempotentConversation{
+			fakeConversation: fakeConversation{
+				onSend: func(context.Context) error {
+					sendCalls.Add(1)
+					return nil
+				},
+				closed: func() { closeCalls.Add(1) },
+			},
+			onSendID: func(context.Context, int64) (int32, error) {
+				sendCalls.Add(1)
+				return 10, nil
+			},
+		}, nil
+	})
+	e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+	e.RestoreQuota(Snapshot{Day: today, Queries: 2}, prevLast)
+
+	type persistedRecord struct {
+		snap Snapshot
+		last time.Time
+	}
+	var recMu sync.Mutex
+	var records []persistedRecord
+	e.SetQuotaRecorder(func(_ context.Context, snap Snapshot, stamp time.Time) error {
+		recMu.Lock()
+		callIdx := len(records) + 1
+		records = append(records, persistedRecord{snap: snap, last: stamp})
+		recMu.Unlock()
+		if callIdx == 1 {
+			// Slow initial pre-send quota persistence consumes 350ms of 6.2s budget, leaving ~5.85s < 6s.
+			time.Sleep(350 * time.Millisecond)
+		}
+		return nil
+	})
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 6200*time.Millisecond)
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.Timeout = 10 * time.Second
+	_, err := e.Search(parentCtx, cfg, resources.Query{Title: "SlowPersist", MediaType: "tv", TMDBID: 962})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded after slow quota persist left <6s, got %v", err)
+	}
+	if sendCalls.Load() != 0 || closeCalls.Load() != 1 {
+		t.Fatalf("expected 0 Send calls and 1 Close call, got sends=%d closes=%d", sendCalls.Load(), closeCalls.Load())
+	}
+
+	e.mu.Lock()
+	memState := e.snapshotLocked()
+	memLast := e.last
+	pending := e.pendingPersist
+	e.mu.Unlock()
+	if memState.Queries != 2 || !memLast.Equal(prevLast) || pending {
+		t.Fatalf("in-memory pre-accounting did not roll back cleanly: queries=%d (want 2) last=%v (want %v) pending=%v",
+			memState.Queries, memLast, prevLast, pending)
+	}
+
+	recMu.Lock()
+	gotRecords := append([]persistedRecord(nil), records...)
+	recMu.Unlock()
+	if len(gotRecords) != 2 {
+		t.Fatalf("expected 2 quotaRecorder writes (pre-send increment + rollback), got %d: %+v", len(gotRecords), gotRecords)
+	}
+	if gotRecords[0].snap.Queries != 3 {
+		t.Fatalf("expected 1st persist write to have pre-accounted Queries=3, got %+v", gotRecords[0])
+	}
+	if gotRecords[1].snap.Queries != 2 || !gotRecords[1].last.Equal(prevLast) {
+		t.Fatalf("expected 2nd persist write to roll back to Queries=2 and prevLast=%v, got %+v", prevLast, gotRecords[1])
+	}
+	if !strings.Contains(logs.String(), `"stage":"persist_deadline_guard"`) {
+		t.Fatalf("expected persist_deadline_guard warning log, got %s", logs.String())
+	}
+}
+
+func TestSearchPreRPCTunnelAuthInvalidDoesNotRetryAndRollsBackQuota(t *testing.T) {
+	wrapped := preSendUnauthorizedError{}
+	if !errors.Is(wrapped, resources.Unauthorized) || resources.Reason(wrapped) != resources.Unauthorized {
+		t.Fatalf("preSendUnauthorizedError must unwrap to resources.Unauthorized: Is=%v Reason=%v",
+			errors.Is(wrapped, resources.Unauthorized), resources.Reason(wrapped))
+	}
+	if !isConfirmedUnsent(wrapped) || isTransientTransportError(wrapped) {
+		t.Fatalf("preSendUnauthorizedError flags mismatch: confirmedUnsent=%v transient=%v",
+			isConfirmedUnsent(wrapped), isTransientTransportError(wrapped))
+	}
+
+	newAuthInvalidOnlineConv := func(rpcCalls *atomic.Int32) *gogramConversation {
+		tctx, tcancel := context.WithCancel(context.Background())
+		fctx, ffail := context.WithCancelCause(tctx)
+		done := make(chan struct{})
+		close(done)
+		tunnel := &tunnelState{stop: tcancel, failure: fctx, fail: ffail}
+		tunnel.authInvalid.Store(true)
+		return &gogramConversation{
+			client: &telegramClient{
+				tunnel:      tunnel,
+				connectDone: done,
+			},
+			peer:        &tg.InputPeerUser{UserID: 999, AccessHash: 1},
+			isConnected: func() bool { return true },
+			onClose:     func(gc *gogramConversation) { gc.client.tunnel.stop() },
+			sendRPC: func(context.Context, *tg.MessagesSendMessageParams) (any, error) {
+				rpcCalls.Add(1)
+				return &tg.UpdateShortSentMessage{ID: 10}, nil
+			},
+		}
+	}
+
+	t.Run("first_send_pre_rpc_auth_invalid_no_retry_and_rolls_back", func(t *testing.T) {
+		now := time.Date(2026, 7, 10, 14, 0, 0, 0, china)
+		today := now.Format("2006-01-02")
+		prevLast := now.Add(-15 * time.Second)
+
+		var opens, rpcCalls atomic.Int32
+		e := NewEngine(func(context.Context, Config) (Conversation, error) {
+			opens.Add(1)
+			return newAuthInvalidOnlineConv(&rpcCalls), nil
+		})
+		e.now = func() time.Time { return now }
+		e.RestoreQuota(Snapshot{Day: today, Queries: 2}, prevLast)
+
+		var savedSnap Snapshot
+		var savedLast time.Time
+		var persistCalls atomic.Int32
+		e.SetQuotaRecorder(func(_ context.Context, snap Snapshot, stamp time.Time) error {
+			persistCalls.Add(1)
+			savedSnap, savedLast = snap, stamp
+			return nil
+		})
+
+		_, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "AuthInvalid1", MediaType: "movie", TMDBID: 963})
+		if !errors.Is(err, resources.Unauthorized) || resources.Reason(err) != resources.Unauthorized {
+			t.Fatalf("expected resources.Unauthorized, got err=%v reason=%v", err, resources.Reason(err))
+		}
+		if opens.Load() != 1 || rpcCalls.Load() != 0 {
+			t.Fatalf("expected 1 open (no retry) and 0 sendRPC calls, got opens=%d rpcCalls=%d", opens.Load(), rpcCalls.Load())
+		}
+
+		e.mu.Lock()
+		memState := e.snapshotLocked()
+		memLast := e.last
+		e.mu.Unlock()
+		if memState.Queries != 2 || !memLast.Equal(prevLast) {
+			t.Fatalf("in-memory Queries/last not rolled back: queries=%d (want 2) last=%v (want %v)", memState.Queries, memLast, prevLast)
+		}
+		if persistCalls.Load() != 2 || savedSnap.Queries != 2 || !savedLast.Equal(prevLast) {
+			t.Fatalf("persisted Queries/last not rolled back: persistCalls=%d savedSnap=%+v savedLast=%v (want prevLast=%v)",
+				persistCalls.Load(), savedSnap, savedLast, prevLast)
+		}
+	})
+
+	t.Run("retry_send_pre_rpc_auth_invalid_no_further_retry_and_rolls_back", func(t *testing.T) {
+		now := time.Date(2026, 7, 10, 14, 0, 0, 0, china)
+		today := now.Format("2006-01-02")
+		prevLast := now.Add(-15 * time.Second)
+
+		var opens, rpcCalls atomic.Int32
+		e := NewEngine(func(context.Context, Config) (Conversation, error) {
+			n := opens.Add(1)
+			if n == 1 {
+				// Attempt 1 disconnects before RPC (confirmed unsent), triggering single reconnect.
+				tctx, tcancel := context.WithCancel(context.Background())
+				fctx, ffail := context.WithCancelCause(tctx)
+				done := make(chan struct{})
+				close(done)
+				return &gogramConversation{
+					client: &telegramClient{
+						tunnel:      &tunnelState{stop: tcancel, failure: fctx, fail: ffail},
+						connectDone: done,
+					},
+					peer:        &tg.InputPeerUser{UserID: 999, AccessHash: 1},
+					isConnected: func() bool { return false },
+					onClose:     func(gc *gogramConversation) { gc.client.tunnel.stop() },
+				}, nil
+			}
+			// Attempt 2 appears online but tunnel.authInvalid is already set before RPC.
+			return newAuthInvalidOnlineConv(&rpcCalls), nil
+		})
+		e.now = func() time.Time { return now }
+		e.RestoreQuota(Snapshot{Day: today, Queries: 2}, prevLast)
+
+		var savedSnap Snapshot
+		var savedLast time.Time
+		var persistCalls atomic.Int32
+		e.SetQuotaRecorder(func(_ context.Context, snap Snapshot, stamp time.Time) error {
+			persistCalls.Add(1)
+			savedSnap, savedLast = snap, stamp
+			return nil
+		})
+
+		_, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "AuthInvalid2", MediaType: "movie", TMDBID: 964})
+		if !errors.Is(err, resources.Unauthorized) || resources.Reason(err) != resources.Unauthorized {
+			t.Fatalf("expected resources.Unauthorized on retry pre-RPC authInvalid, got err=%v reason=%v", err, resources.Reason(err))
+		}
+		if opens.Load() != 2 || rpcCalls.Load() != 0 {
+			t.Fatalf("expected 2 opens (1 reconnect, 0 retries after Unauthorized) and 0 sendRPC calls, got opens=%d rpcCalls=%d",
+				opens.Load(), rpcCalls.Load())
+		}
+
+		e.mu.Lock()
+		memState := e.snapshotLocked()
+		memLast := e.last
+		e.mu.Unlock()
+		if memState.Queries != 2 || !memLast.Equal(prevLast) {
+			t.Fatalf("in-memory Queries/last not rolled back after retry authInvalid: queries=%d last=%v", memState.Queries, memLast)
+		}
+		if persistCalls.Load() != 2 || savedSnap.Queries != 2 || !savedLast.Equal(prevLast) {
+			t.Fatalf("persisted Queries/last not rolled back after retry authInvalid: persistCalls=%d savedSnap=%+v savedLast=%v",
+				persistCalls.Load(), savedSnap, savedLast)
+		}
+	})
 }

@@ -35,16 +35,25 @@ func WithDeadlineProvider(ctx context.Context, fn func() (time.Time, bool)) cont
 	return context.WithValue(ctx, deadlineProviderKey{}, fn)
 }
 
-// LatestDeadline returns the dynamic latest live waiter deadline if present
-// on ctx, falling back to ctx.Deadline().
+// LatestDeadline returns the effective deadline for ctx: when a dynamic
+// deadline provider is attached, its result is capped by ctx.Deadline() so it
+// never exceeds the underlying work context's hard deadline.
 func LatestDeadline(ctx context.Context) (time.Time, bool) {
 	if ctx == nil {
 		return time.Time{}, false
 	}
+	hard, hasHard := ctx.Deadline()
 	if fn, ok := ctx.Value(deadlineProviderKey{}).(func() (time.Time, bool)); ok && fn != nil {
-		return fn()
+		dyn, hasDyn := fn()
+		if !hasDyn {
+			return hard, hasHard
+		}
+		if hasHard && hard.Before(dyn) {
+			return hard, true
+		}
+		return dyn, true
 	}
-	return ctx.Deadline()
+	return hard, hasHard
 }
 
 type SearchResult struct {
@@ -377,7 +386,7 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 			acctTimeout := 2 * time.Second
 			if parentDeadline, ok := LatestDeadline(parentCtx); ok {
 				if rem := time.Until(parentDeadline); rem > 0 {
-					acctTimeout = min(acctTimeout, rem)
+					acctTimeout = max(min(acctTimeout, rem), 500*time.Millisecond)
 				} else {
 					acctTimeout = 500 * time.Millisecond
 				}
@@ -398,7 +407,7 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 	acctTimeout := 2 * time.Second
 	if parentDeadline, ok := LatestDeadline(parentCtx); ok {
 		if rem := time.Until(parentDeadline); rem > 0 {
-			acctTimeout = min(acctTimeout, rem)
+			acctTimeout = max(min(acctTimeout, rem), 500*time.Millisecond)
 		} else {
 			acctTimeout = 500 * time.Millisecond
 		}
@@ -513,6 +522,7 @@ func (e *Engine) exchange(ctx context.Context, parentCtx context.Context, cfg Co
 	e.mu.Lock()
 	e.active = true
 	e.snapshotLocked()
+	prevDay := e.state.Day
 	prevLast := e.last
 	e.state.Queries++
 	e.last = e.now()
@@ -521,7 +531,7 @@ func (e *Engine) exchange(ctx context.Context, parentCtx context.Context, cfg Co
 	rolledBack := false
 	rollbackPreAccounting := func() {
 		e.mu.Lock()
-		if e.state.Queries > 0 {
+		if e.state.Day == prevDay && e.state.Queries > 0 {
 			e.state.Queries--
 		}
 		e.last = prevLast
@@ -535,6 +545,14 @@ func (e *Engine) exchange(ctx context.Context, parentCtx context.Context, cfg Co
 		return SearchResult{}, "quota_persist", resources.Failed, rolledBack
 	}
 
+	// Node (b2): Re-verify live caller HTTP deadline AFTER pre-send quota
+	// persistence and BEFORE initial Send() so a slow SQLite write never sends
+	// a query when < 6s remains, rolling back persisted pre-accounting.
+	if err := checkRemainingDeadline(parentCtx); err != nil {
+		rollbackPreAccounting()
+		return SearchResult{}, "persist_deadline_guard", err, rolledBack
+	}
+
 	sendOnce := func(c Conversation) (int32, bool, error) {
 		if idem, ok := c.(idempotentSender); ok {
 			id, sendErr := idem.SendWithRandomID(ctx, title, randomID)
@@ -545,12 +563,12 @@ func (e *Engine) exchange(ctx context.Context, parentCtx context.Context, cfg Co
 	}
 
 	sent, usedIdemID, err := sendOnce(conv)
-	provenUnsent := sent == 0 && (errors.Is(err, ErrPreSendDisconnected) || errors.Is(err, resources.NoMatch))
-	// Never retry if msgID > 0 (even if accompanied by an error/EOF).
+	provenUnsent := sent == 0 && isConfirmedUnsent(err)
+	// Never retry if msgID > 0 (even if accompanied by an error/EOF) or on Unauthorized.
 	// When msgID == 0 and a transient transport error occurs, ONLY retry once if:
 	// (a) the same Telegram RandomID can be reused for server-side deduplication, OR
 	// (b) the error is proven to be a pre-send disconnect before any bytes left.
-	if err != nil && sent == 0 && isTransientTransportError(err) && ctx.Err() == nil &&
+	if err != nil && sent == 0 && !errors.Is(err, resources.Unauthorized) && isTransientTransportError(err) && ctx.Err() == nil &&
 		(usedIdemID || errors.Is(err, ErrPreSendDisconnected)) {
 		if e.logger != nil {
 			e.logger.WarnContext(ctx, "Aiying Telegram send hit transient transport error; reconnecting for single retry",
@@ -589,7 +607,7 @@ func (e *Engine) exchange(ctx context.Context, parentCtx context.Context, cfg Co
 			sent, err = conv.Send(ctx, title)
 		}
 		if err != nil {
-			if provenUnsent && sent == 0 && errors.Is(err, ErrPreSendDisconnected) {
+			if provenUnsent && sent == 0 && isConfirmedUnsent(err) {
 				rollbackPreAccounting()
 			}
 			return SearchResult{}, "send_retry", err, rolledBack

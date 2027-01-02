@@ -36,6 +36,21 @@ var (
 	ErrPreSendDisconnected = errors.New("telegram disconnected before send")
 )
 
+type preSendUnauthorizedError struct{}
+
+func (preSendUnauthorizedError) Error() string { return resources.Unauthorized.Error() }
+func (preSendUnauthorizedError) Unwrap() error { return resources.Unauthorized }
+
+func isConfirmedUnsent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var preAuth preSendUnauthorizedError
+	return errors.As(err, &preAuth) ||
+		errors.Is(err, ErrPreSendDisconnected) ||
+		errors.Is(err, resources.NoMatch)
+}
+
 func isTransientTransportError(err error) bool {
 	if err == nil {
 		return false
@@ -508,7 +523,7 @@ func (c *gogramConversation) SendWithRandomID(ctx context.Context, text string, 
 	if preErr := c.client.requestError(nil); preErr != nil {
 		c.broken.Store(true)
 		if errors.Is(preErr, resources.Unauthorized) {
-			return 0, preErr
+			return 0, preSendUnauthorizedError{}
 		}
 		return 0, fmt.Errorf("%w: %w", resources.Failed, ErrPreSendDisconnected)
 	}

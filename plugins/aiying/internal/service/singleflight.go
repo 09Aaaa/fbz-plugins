@@ -21,13 +21,26 @@ type flightResult struct {
 }
 
 type searchFlight struct {
+	mu              *sync.Mutex
 	done            chan struct{}
 	workCtx         context.Context
 	cancel          context.CancelFunc
 	completed       bool
+	requireLive     bool
 	nextWaiterID    uint64
 	waiterDeadlines map[uint64]waiterDeadline
 	result          flightResult
+}
+
+func (c *searchFlight) isRequireLive() bool {
+	if c == nil {
+		return false
+	}
+	if c.mu != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+	}
+	return c.requireLive
 }
 
 func (c *searchFlight) addWaiterLocked(ctx context.Context) uint64 {
@@ -48,7 +61,9 @@ type searchFlightGroup struct {
 // Key invariants:
 //   - The leader executes fn with an independent bounded workCtx (never derived
 //     from the initiating caller's ctx) plus a dynamic LatestDeadline provider
-//     reflecting the latest deadline among all currently live waiters.
+//     returning min(workHardDeadline, latestLiveWaiterDeadline).
+//   - If any caller creates or joins a flight with requireLive=true,
+//     call.requireLive is latched under g.mu so the leader skips search_cache.
 //   - If an existing flight's workCtx is already expired/canceled under g.mu,
 //     it is evicted immediately and replaced with a fresh flight.
 //   - When the last live waiter leaves on ctx.Done(), the map entry is evicted
@@ -58,7 +73,8 @@ func (g *searchFlightGroup) Do(
 	ctx context.Context,
 	key string,
 	budget time.Duration,
-	fn func(context.Context) flightResult,
+	requireLive bool,
+	fn func(context.Context, *searchFlight) flightResult,
 	onPanic func() ActionResponse,
 ) (flightResult, bool) {
 	if budget <= 0 {
@@ -70,7 +86,7 @@ func (g *searchFlightGroup) Do(
 		}
 	}
 	if key == "" {
-		return runSafely(ctx, fn, onPanic), true
+		return runSafely(ctx, &searchFlight{requireLive: requireLive}, fn, onPanic), true
 	}
 
 	g.mu.Lock()
@@ -83,6 +99,9 @@ func (g *searchFlightGroup) Do(
 			// is still unwinding; evict immediately and start a fresh flight.
 			delete(g.calls, key)
 		} else {
+			if requireLive {
+				call.requireLive = true
+			}
 			waiterID := call.addWaiterLocked(ctx)
 			g.mu.Unlock()
 			return g.wait(ctx, key, call, waiterID)
@@ -91,34 +110,41 @@ func (g *searchFlightGroup) Do(
 
 	baseCtx, workCancel := context.WithTimeout(context.Background(), budget)
 	call := &searchFlight{
+		mu:              &g.mu,
 		done:            make(chan struct{}),
 		workCtx:         baseCtx,
 		cancel:          workCancel,
+		requireLive:     requireLive,
 		waiterDeadlines: make(map[uint64]waiterDeadline, 2),
 	}
 	waiterID := call.addWaiterLocked(ctx)
 	g.calls[key] = call
 	g.mu.Unlock()
 
-	latestDeadline := func() (time.Time, bool) {
+	effectiveDeadline := func() (time.Time, bool) {
+		hardDeadline, hasHard := baseCtx.Deadline()
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		if len(call.waiterDeadlines) == 0 {
-			return baseCtx.Deadline()
+			return hardDeadline, hasHard
 		}
 		var latest time.Time
 		for _, wd := range call.waiterDeadlines {
 			if !wd.hasDeadline {
-				// At least one live waiter has no caller deadline; let cfg.Timeout / workCtx bound it.
-				return time.Time{}, false
+				// At least one live waiter has no caller deadline (+∞);
+				// cap by baseCtx's hard work deadline.
+				return hardDeadline, hasHard
 			}
 			if latest.IsZero() || wd.deadline.After(latest) {
 				latest = wd.deadline
 			}
 		}
+		if hasHard && (latest.IsZero() || hardDeadline.Before(latest)) {
+			return hardDeadline, true
+		}
 		return latest, !latest.IsZero()
 	}
-	workCtx := aiying.WithDeadlineProvider(baseCtx, latestDeadline)
+	workCtx := aiying.WithDeadlineProvider(baseCtx, effectiveDeadline)
 
 	go func() {
 		var res flightResult
@@ -136,19 +162,19 @@ func (g *searchFlightGroup) Do(
 			workCancel()
 			close(call.done)
 		}()
-		res = fn(workCtx)
+		res = fn(workCtx, call)
 	}()
 
 	return g.wait(ctx, key, call, waiterID)
 }
 
-func runSafely(ctx context.Context, fn func(context.Context) flightResult, onPanic func() ActionResponse) (res flightResult) {
+func runSafely(ctx context.Context, call *searchFlight, fn func(context.Context, *searchFlight) flightResult, onPanic func() ActionResponse) (res flightResult) {
 	defer func() {
 		if r := recover(); r != nil {
 			res = flightResult{resp: onPanic(), fromCache: false}
 		}
 	}()
-	return fn(ctx)
+	return fn(ctx, call)
 }
 
 func (g *searchFlightGroup) wait(ctx context.Context, key string, call *searchFlight, waiterID uint64) (flightResult, bool) {

@@ -553,16 +553,23 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		return errResponse("internal_error", "爱影搜索内部异常，请稍后重试")
 	}
 
-	runFlight := func(flightKey string, bypassCache bool) (flightResult, bool) {
-		return s.flights.Do(
+	const maxRefreshFlightAttempts = 4
+	var (
+		res       flightResult
+		completed bool
+	)
+	for attempt := 0; attempt < maxRefreshFlightAttempts; attempt++ {
+		res, completed = s.flights.Do(
 			ctx,
-			flightKey,
+			cacheKey,
 			defaultSearchFlightBudget,
-			func(workCtx context.Context) flightResult {
+			payload.Refresh,
+			func(workCtx context.Context, call *searchFlight) flightResult {
 				// Double-check search_cache inside the singleflight leader so a caller
 				// that missed the fast-path check right before an earlier leader saved
-				// cache does not burn a duplicate Telegram query.
-				if !bypassCache {
+				// cache does not burn a duplicate Telegram query, unless any coalesced
+				// caller requires a live refresh.
+				if !call.isRequireLive() {
 					if cachedResp, ok := s.lookupSearchCache(workCtx, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL); ok {
 						return flightResult{resp: cachedResp, fromCache: true}
 					}
@@ -574,13 +581,12 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 			},
 			onPanic,
 		)
+		if !completed || !payload.Refresh || !res.fromCache {
+			break
+		}
 	}
-
-	res, completed := runFlight(cacheKey, payload.Refresh)
 	if completed && payload.Refresh && res.fromCache {
-		// Refresh caller joined a non-refresh flight that returned cached data;
-		// re-run on an isolated live key to bypass search_cache.
-		res, completed = runFlight("live|"+cacheKey, true)
+		return s.mapSearchError(resources.Failed)
 	}
 	if !completed {
 		if s.logger != nil {
