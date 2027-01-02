@@ -11,15 +11,49 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"dev.09a.aiying/internal/aiying"
 	"dev.09a.aiying/internal/fbz"
+	"dev.09a.aiying/internal/logx"
 	"dev.09a.aiying/internal/resources"
+	"dev.09a.aiying/internal/share115"
 	"dev.09a.aiying/internal/store"
 )
+
+type fakeShare115 struct {
+	mu       sync.Mutex
+	calls    int
+	lastCode string
+	lastPwd  string
+	snap     share115.Snapshot
+	err      error
+	fn       func(ctx context.Context, shareCode, receiveCode string) (share115.Snapshot, error)
+}
+
+func (f *fakeShare115) Snapshot(ctx context.Context, shareCode, receiveCode string) (share115.Snapshot, error) {
+	f.mu.Lock()
+	f.calls++
+	f.lastCode = shareCode
+	f.lastPwd = receiveCode
+	fn := f.fn
+	snap := f.snap
+	err := f.err
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, shareCode, receiveCode)
+	}
+	return snap, err
+}
+
+func (f *fakeShare115) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
 
 type fakeSearcher struct {
 	results    []aiying.Candidate
@@ -93,9 +127,10 @@ func newTestService(t *testing.T, search searcher) (*Service, string) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	svc := &Service{
-		db:     db,
-		search: search,
-		now:    func() time.Time { return time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC) },
+		db:       db,
+		search:   search,
+		share115: &fakeShare115{snap: share115.Snapshot{ShareTitle: "Fake 115 Share", ShareState: 1}},
+		now:      func() time.Time { return time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC) },
 	}
 	return svc, dir
 }
@@ -570,15 +605,28 @@ func TestSearchContractTaggingRankingBudgetAndUnlock(t *testing.T) {
 		t.Fatalf("expected invalid_argument for malformed missingEpisodes, got %+v", badMissing)
 	}
 
-	// 3. preview_files on 115 -> preview_unsupported (restored regression)
+	// 3. 115 reports canPreviewFiles=true and supports preview_files; magnet returns preview_unsupported.
+	if first["canPreviewFiles"] != true {
+		t.Fatalf("expected 115 item canPreviewFiles=true, got %+v", first["canPreviewFiles"])
+	}
 	slug115 := first["slug"].(string)
 	prev115 := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
 		"action":  "preview_files",
 		"actor":   map[string]any{"fbzUserId": "u-1"},
 		"payload": map[string]any{"slug": slug115},
 	}, false, false)
-	if prev115["ok"] != false || prev115["errorCode"] != "preview_unsupported" {
-		t.Fatalf("expected preview_unsupported for 115, got %+v", prev115)
+	if prev115["ok"] != true || prev115["data"].(map[string]any)["provider"] != "115" ||
+		prev115["data"].(map[string]any)["validateStatus"] != "valid" {
+		t.Fatalf("expected valid 115 preview_files response, got %+v", prev115)
+	}
+	magnetSlug := sixth["slug"].(string)
+	prevMagnet := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": magnetSlug},
+	}, false, false)
+	if prevMagnet["ok"] != false || prevMagnet["errorCode"] != "preview_unsupported" {
+		t.Fatalf("expected preview_unsupported for magnet, got %+v", prevMagnet)
 	}
 
 	// 4. unlock on 115 survives restart and appends ?password=ab12
@@ -1177,11 +1225,15 @@ type e2eConv struct {
 	pages    []aiying.Message
 	idx      int
 	clickErr error
+	nextErr  error
 }
 
 func (c *e2eConv) Send(context.Context, string) (int32, error) { return 100, nil }
 func (c *e2eConv) Next(ctx context.Context, _ int32, _ *aiying.Message) (aiying.Message, error) {
 	if c.idx >= len(c.pages) {
+		if c.nextErr != nil {
+			return aiying.Message{}, c.nextErr
+		}
 		<-ctx.Done()
 		return aiying.Message{}, ctx.Err()
 	}
@@ -1268,11 +1320,11 @@ func TestEndToEndPartialPaginationNeverCachesTruncatedFirstPage(t *testing.T) {
 	// 2. Page 1 succeeds + Page 2 Next times out -> returns Page 1 item, search_cache STILL has 0 rows!
 	timeoutEngine := aiying.NewEngine(func(context.Context, aiying.Config) (aiying.Conversation, error) {
 		opens++
-		return &e2eConv{pages: []aiying.Message{page1}}, nil
+		return &e2eConv{pages: []aiying.Message{page1}, nextErr: context.DeadlineExceeded}, nil
 	})
 	svc.search = timeoutEngine
 	svc.engine = timeoutEngine
-	tCtx, cancel := context.WithTimeout(ctx, 3200*time.Millisecond) // leaves ~200ms after 3s syncBudgetReserve
+	tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	r2 := invokeJSONCtx(t, tCtx, svc, fbz.Invocation{Config: cfg}, map[string]any{
 		"action":  "search",
@@ -2418,5 +2470,447 @@ func TestWrappedPasscodeDesensitizationDuplicatePageNoCacheAndHashedTitleCacheKe
 	}, false, false)
 	if unlockXuwu10["ok"] != true || unlockXuwu10["data"].(map[string]any)["accessCode"] != "ab12" {
 		t.Fatalf("expected unlock accessCode=='ab12' for '片名：虚无 提取码 ab12', got %+v", unlockXuwu10)
+	}
+}
+
+func TestPreviewFiles115ContractSortingParentDirSeasonAndCaching(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+
+	f115 := &fakeShare115{
+		snap: share115.Snapshot{
+			ShareTitle: "三体 全季 4K",
+			ShareState: 1,
+			Files: []share115.File{
+				{FileID: "10", Name: "05.nfo", Path: "Season 2/05.nfo", Size: 200, Extension: "nfo", SHA1: ""},
+				{FileID: "11", Name: "06.mkv", Path: "Season 2/06.mkv", Size: 2000, Extension: "mkv", SHA1: "AABBCC11"},
+				{FileID: "12", Name: "05.ass", Path: "Season 2/05.ass", Size: 300, Extension: "ass", SHA1: ""},
+				{FileID: "13", Name: "05.mkv", Path: "Season 2/05.mkv", Size: 5000, Extension: "mkv", SHA1: "DDEEFF22"},
+				{FileID: "14", Name: "EP07.mkv", Path: "S02/EP07.mkv", Size: 4000, Extension: "mkv", SHA1: "112233AA"},
+				{FileID: "15", Name: "第08集.mkv", Path: "第2季/第08集.mkv", Size: 4500, Extension: "mkv", SHA1: ""},
+				{FileID: "16", Name: "Show.S01E05.mkv", Path: "Season 2/Show.S01E05.mkv", Size: 3500, Extension: "mkv", SHA1: ""},
+			},
+		},
+	}
+	svc.share115 = f115
+
+	slug := "aiying-115-previewtest"
+	if err := svc.db.PutResources(context.Background(), []store.CachedResource{{
+		Slug:       slug,
+		Kind:       "115",
+		PanType:    "115",
+		URL:        "https://115cdn.com/s/shareCode99",
+		AccessCode: "pwd9",
+		FullURL:    "https://115cdn.com/s/shareCode99?password=pwd9",
+		Title:      "三体",
+		MediaType:  "tv",
+		TMDBID:     108545,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action": "preview_files",
+		"actor":  map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{
+			"slug":            slug,
+			"missingEpisodes": []string{"S02E05", "S02E07", "S02E08"},
+		},
+	}, false, false)
+	if resp["ok"] != true {
+		t.Fatalf("115 preview_files failed: %+v", resp)
+	}
+	if f115.Calls() != 1 || f115.lastCode != "shareCode99" || f115.lastPwd != "pwd9" {
+		t.Fatalf("unexpected share115 call: calls=%d code=%q pwd=%q", f115.Calls(), f115.lastCode, f115.lastPwd)
+	}
+
+	d := resp["data"].(map[string]any)
+	if d["provider"] != "115" || d["shareTitle"] != "三体 全季 4K" || d["shareState"] != float64(1) ||
+		d["shareStateLabel"] != "正常" || d["resultType"] != "files" || d["validateStatus"] != "valid" ||
+		d["validateMessage"] != nil || d["fileCount"] != float64(7) || d["videoCount"] != float64(5) ||
+		d["totalBytes"] != float64(19500) || d["matchedMissingCount"] != float64(3) {
+		t.Fatalf("unexpected 115 preview top-level contract: %+v", d)
+	}
+	wantAll := []any{"S01E05", "S02E05", "S02E06", "S02E07", "S02E08"}
+	wantMatched := []any{"S02E05", "S02E07", "S02E08"}
+	if !reflect.DeepEqual(d["allDetectedEpisodes"], wantAll) || !reflect.DeepEqual(d["matchedMissingEpisodes"], wantMatched) {
+		t.Fatalf("episodes mismatch: all=%v matched=%v", d["allDetectedEpisodes"], d["matchedMissingEpisodes"])
+	}
+
+	// Verify exact sorting: matchesMissing DESC, isVideo DESC, path ASC, with reassigned 0-based index.
+	files := d["files"].([]any)
+	wantOrder := []string{
+		"S02/EP07.mkv",            // matchesMissing=true, isVideo=true
+		"Season 2/05.mkv",         // matchesMissing=true, isVideo=true
+		"第2季/第08集.mkv",            // matchesMissing=true, isVideo=true
+		"Season 2/05.ass",         // matchesMissing=true, isVideo=false
+		"Season 2/06.mkv",         // matchesMissing=false, isVideo=true
+		"Season 2/Show.S01E05.mkv", // matchesMissing=false, isVideo=true (explicit S01E05 not overridden!)
+		"Season 2/05.nfo",         // matchesMissing=false, isVideo=false (non-media never matched!)
+	}
+	for i, wantPath := range wantOrder {
+		f := files[i].(map[string]any)
+		if f["index"] != float64(i) || f["path"] != wantPath {
+			t.Fatalf("files[%d] got index=%v path=%v want index=%d path=%q", i, f["index"], f["path"], i, wantPath)
+		}
+	}
+	// Check lowercase sha1 and null sha1, plus fileId string.
+	f1 := files[1].(map[string]any)
+	if f1["fileId"] != "13" || f1["sha1"] != "ddeeff22" || f1["isVideo"] != true || f1["matchesMissing"] != true {
+		t.Fatalf("files[1] contract mismatch: %+v", f1)
+	}
+	f3 := files[3].(map[string]any)
+	if f3["fileId"] != "12" || f3["sha1"] != nil || f3["isSubtitle"] != true || f3["matchesMissing"] != true {
+		t.Fatalf("files[3] subtitle contract mismatch: %+v", f3)
+	}
+	f6 := files[6].(map[string]any)
+	if f6["matchesMissing"] != false || len(f6["episodes"].([]any)) != 0 {
+		t.Fatalf("non-media .nfo file should not match episodes: %+v", f6)
+	}
+
+	// Verify preview_cache row contains NO share URL, share_code, or receive_code.
+	cachedPrev, ok, err := svc.db.GetPreviewCache(context.Background(), slug, now)
+	if err != nil || !ok {
+		t.Fatalf("expected preview_cache row: ok=%v err=%v", ok, err)
+	}
+	for _, secret := range []string{"115cdn.com", "shareCode99", "pwd9"} {
+		if strings.Contains(cachedPrev.FilesJSON, secret) || strings.Contains(cachedPrev.ShareTitle, secret) || strings.Contains(cachedPrev.ValidateMessage, secret) {
+			t.Fatalf("preview_cache leaked %q: %+v", secret, cachedPrev)
+		}
+	}
+
+	// Second call with DIFFERENT missingEpisodes hits preview_cache (0 extra share115 calls) and re-matches!
+	resp2 := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action": "preview_files",
+		"actor":  map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{
+			"slug":            slug,
+			"missingEpisodes": []string{"S02E06"},
+		},
+	}, false, false)
+	if resp2["ok"] != true || f115.Calls() != 1 || !reflect.DeepEqual(resp2["data"].(map[string]any)["matchedMissingEpisodes"], []any{"S02E06"}) {
+		t.Fatalf("preview_cache hit mismatch: calls=%d resp=%+v", f115.Calls(), resp2)
+	}
+
+	// refresh:true bypasses preview_cache and calls share115 again.
+	resp3 := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action": "preview_files",
+		"actor":  map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{
+			"slug":    slug,
+			"refresh": true,
+		},
+	}, false, false)
+	if resp3["ok"] != true || f115.Calls() != 2 {
+		t.Fatalf("refresh:true did not bypass preview_cache: calls=%d resp=%+v", f115.Calls(), resp3)
+	}
+}
+
+func TestPreviewFiles115InvalidPasscodeRateLimitUpstreamAndDryRun(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	var logBuf bytes.Buffer
+	svc, _ := newTestService(t, &fakeSearcher{})
+	svc.now = func() time.Time { return now }
+	svc.logger = logx.New(logx.Options{Writer: &logBuf})
+
+	f115 := &fakeShare115{}
+	svc.share115 = f115
+
+	seedSlug := func(slug, code, pwd string) {
+		t.Helper()
+		if err := svc.db.PutResources(context.Background(), []store.CachedResource{{
+			Slug:       slug,
+			Kind:       "115",
+			PanType:    "115",
+			URL:        "https://115cdn.com/s/" + code,
+			AccessCode: pwd,
+			FullURL:    "https://115cdn.com/s/" + code + "?password=" + pwd,
+			Title:      "Test Show",
+			MediaType:  "tv",
+			TMDBID:     42,
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(24 * time.Hour),
+		}}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. dryRun & readOnly MUST NOT call webapi.115.com.
+	seedSlug("slug-dry", "dryCode1", "dryPwd")
+	for _, tc := range []struct {
+		name      string
+		envDry    bool
+		envRO     bool
+		payExtra  map[string]any
+	}{
+		{"envelope dryRun", true, false, nil},
+		{"envelope readOnly", false, true, nil},
+		{"payload dryRun", false, false, map[string]any{"dryRun": true}},
+		{"payload readOnly", false, false, map[string]any{"readOnly": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pl := map[string]any{"slug": "slug-dry"}
+			for k, v := range tc.payExtra {
+				pl[k] = v
+			}
+			r := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+				"action":  "preview_files",
+				"actor":   map[string]any{"fbzUserId": "u-1"},
+				"payload": pl,
+			}, tc.envDry, tc.envRO)
+			if r["ok"] != true || r["data"].(map[string]any)["dryRun"] != true {
+				t.Fatalf("%s unexpected resp: %+v", tc.name, r)
+			}
+		})
+	}
+	if f115.Calls() != 0 {
+		t.Fatalf("dryRun/readOnly triggered %d share115 calls", f115.Calls())
+	}
+
+	// 2. ErrShareInvalid -> okResponse validateStatus=invalid, shareState=0, cached for 60m.
+	seedSlug("slug-dead", "deadCode1", "pwd1")
+	f115.err = share115.ErrShareInvalid
+	deadRes := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": "slug-dead"},
+	}, false, false)
+	dd := deadRes["data"].(map[string]any)
+	if deadRes["ok"] != true || dd["validateStatus"] != "invalid" || dd["shareState"] != float64(0) ||
+		dd["fileCount"] != float64(0) || dd["videoCount"] != float64(0) || len(dd["files"].([]any)) != 0 {
+		t.Fatalf("unexpected invalid share preview response: %+v", deadRes)
+	}
+	// Cached at +45m (60m TTL for invalid shares).
+	svc.now = func() time.Time { return now.Add(45 * time.Minute) }
+	_ = invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": "slug-dead"},
+	}, false, false)
+	if f115.Calls() != 1 {
+		t.Fatalf("expected invalid share to stay cached at +45m, calls=%d", f115.Calls())
+	}
+	svc.now = func() time.Time { return now }
+
+	// 3. ErrInvalidPasscode -> okResponse validateStatus=invalid, shareState=0.
+	seedSlug("slug-badpwd", "pwdCode1", "badp")
+	f115.err = share115.ErrInvalidPasscode
+	badPwdRes := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": "slug-badpwd"},
+	}, false, false)
+	if badPwdRes["ok"] != true || badPwdRes["data"].(map[string]any)["validateStatus"] != "invalid" ||
+		badPwdRes["data"].(map[string]any)["shareState"] != float64(0) {
+		t.Fatalf("unexpected invalid passcode response: %+v", badPwdRes)
+	}
+
+	// 4. ErrRateLimited -> errResponse("rate_limited") and NOT cached, logs sanitized.
+	seedSlug("slug-rl", "rlSecretCode", "rlSecretPwd")
+	f115.err = share115.ErrRateLimited
+	rlRes := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": "slug-rl"},
+	}, false, false)
+	if rlRes["ok"] != false || rlRes["errorCode"] != "rate_limited" {
+		t.Fatalf("expected rate_limited, got %+v", rlRes)
+	}
+	if _, ok, _ := svc.db.GetPreviewCache(context.Background(), "slug-rl", now); ok {
+		t.Fatal("rate_limited error must not be written to preview_cache")
+	}
+
+	// 5. ErrUpstream -> errResponse("upstream_error") and NOT cached.
+	seedSlug("slug-up", "upSecretCode", "upSecretPwd")
+	f115.err = share115.ErrUpstream
+	upRes := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": "slug-up"},
+	}, false, false)
+	if upRes["ok"] != false || upRes["errorCode"] != "upstream_error" {
+		t.Fatalf("expected upstream_error, got %+v", upRes)
+	}
+	if _, ok, _ := svc.db.GetPreviewCache(context.Background(), "slug-up", now); ok {
+		t.Fatal("upstream_error must not be written to preview_cache")
+	}
+
+	// Ensure logs never contain share_code or receive_code.
+	logs := logBuf.String()
+	for _, secret := range []string{"rlSecretCode", "rlSecretPwd", "upSecretCode", "upSecretPwd"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("preview logs leaked %q: %s", secret, logs)
+		}
+	}
+}
+
+func TestLegacySearchCacheUpgrades115CanPreviewFilesWithoutTGQuery(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+
+	// Seed resource_cache and a v0.2.1-era search_cache where 115 items had canPreviewFiles:false.
+	if err := svc.db.PutResources(context.Background(), []store.CachedResource{
+		{Slug: "s-115-ok", Kind: "115", PanType: "115", URL: "https://115cdn.com/s/ok115", Title: "Valid 115", MediaType: "tv", TMDBID: 555, CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour)},
+		{Slug: "s-115-dead", Kind: "115", PanType: "115", URL: "https://115cdn.com/s/dead115", Title: "Dead 115", MediaType: "tv", TMDBID: 555, CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour)},
+		{Slug: "s-mag", Kind: "magnet", PanType: "magnet", URL: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", Title: "Mag", MediaType: "tv", TMDBID: 555, CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour)},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyItems := []SearchItem{
+		{Slug: "s-115-ok", Title: "Valid 115", PanType: "115", ValidateStatus: "pending", CanPreviewFiles: false},
+		{Slug: "s-115-dead", Title: "Dead 115", PanType: "115", ValidateStatus: "invalid", CanPreviewFiles: false},
+		{Slug: "s-mag", Title: "Mag", PanType: "magnet", ValidateStatus: "pending", CanPreviewFiles: false},
+	}
+	rawItems, _ := json.Marshal(legacyItems)
+	cacheKey := buildSearchCacheKey("tv", 555, "ayclub_bot", true, 3, 50, 0, nil, "")
+	if err := svc.db.PutSearchCache(context.Background(), store.CachedSearch{
+		CacheKey:  cacheKey,
+		MediaType: "tv",
+		TMDBID:    "555",
+		ItemsJSON: string(rawItems),
+		Total:     len(legacyItems),
+		CreatedAt: now,
+		ExpiresAt: now.Add(24 * time.Hour),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 555},
+	}, false, false)
+	if resp["ok"] != true || fs.calls != 0 {
+		t.Fatalf("expected cached response with 0 TG calls, calls=%d resp=%+v", fs.calls, resp)
+	}
+	d := resp["data"].(map[string]any)
+	if d["cached"] != true {
+		t.Fatalf("expected cached=true, got %+v", d)
+	}
+	items := d["items"].([]any)
+	if items[0].(map[string]any)["canPreviewFiles"] != true {
+		t.Fatalf("legacy 115 pending item was not upgraded to canPreviewFiles=true: %+v", items[0])
+	}
+	if items[1].(map[string]any)["canPreviewFiles"] != false {
+		t.Fatalf("invalid 115 item must stay canPreviewFiles=false: %+v", items[1])
+	}
+	if items[2].(map[string]any)["canPreviewFiles"] != false {
+		t.Fatalf("magnet item must stay canPreviewFiles=false: %+v", items[2])
+	}
+}
+
+type blockingSearcher struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSearcher) Search(ctx context.Context, _ aiying.Config, q resources.Query) (aiying.SearchResult, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.started)
+	}
+	select {
+	case <-b.release:
+		return aiying.SearchResult{
+			Candidates: []aiying.Candidate{{
+				Kind:  "115",
+				Title: q.Title + " 4K",
+				URL:   "https://115cdn.com/s/sf12345",
+			}},
+			Complete: true,
+		}, nil
+	case <-ctx.Done():
+		return aiying.SearchResult{}, ctx.Err()
+	}
+}
+
+func (b *blockingSearcher) Status() (aiying.Snapshot, bool) { return aiying.Snapshot{}, false }
+
+func TestSearchSingleflightCoalescesConcurrentSameCacheKey(t *testing.T) {
+	bs := &blockingSearcher{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc, _ := newTestService(t, bs)
+	cfg := validConfigMap(nil)
+
+	const n = 5
+	results := make([]map[string]any, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = invokeJSON(t, svc, cfg, map[string]any{
+				"action":  "search",
+				"actor":   map[string]any{"fbzUserId": fmt.Sprintf("u-%d", idx)},
+				"payload": map[string]any{"mediaType": "tv", "tmdbId": 77777, "title": "Coalesced Show"},
+			}, false, false)
+		}(i)
+	}
+
+	<-bs.started
+	// Give sibling goroutines time to join the in-flight call.
+	time.Sleep(40 * time.Millisecond)
+	close(bs.release)
+	wg.Wait()
+
+	if bs.calls.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce %d requests into 1 TG search, got %d", n, bs.calls.Load())
+	}
+	for i, r := range results {
+		if r["ok"] != true || r["data"].(map[string]any)["total"] != float64(1) {
+			t.Fatalf("caller[%d] unexpected result: %+v", i, r)
+		}
+	}
+
+	// Independent waiter cancellation: canceling caller 1 must NOT abort caller 2.
+	bs2 := &blockingSearcher{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc2, _ := newTestService(t, bs2)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var r1, r2 map[string]any
+	var wg2 sync.WaitGroup
+	wg2.Add(2)
+	go func() {
+		defer wg2.Done()
+		r1 = invokeJSONCtx(t, ctx1, svc2, fbz.Invocation{Config: cfg}, map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-a"},
+			"payload": map[string]any{"mediaType": "tv", "tmdbId": 88888, "title": "Independent Cancel"},
+		})
+	}()
+	<-bs2.started
+	go func() {
+		defer wg2.Done()
+		r2 = invokeJSONCtx(t, context.Background(), svc2, fbz.Invocation{Config: cfg}, map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-b"},
+			"payload": map[string]any{"mediaType": "tv", "tmdbId": 88888, "title": "Independent Cancel"},
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel1()
+	time.Sleep(30 * time.Millisecond)
+	close(bs2.release)
+	wg2.Wait()
+
+	if bs2.calls.Load() != 1 {
+		t.Fatalf("expected 1 TG search on independent cancel, got %d", bs2.calls.Load())
+	}
+	if r1["ok"] != false || r1["errorCode"] != "timeout" {
+		t.Fatalf("canceled caller expected timeout, got %+v", r1)
+	}
+	if r2["ok"] != true || r2["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("surviving caller should still succeed, got %+v", r2)
 	}
 }

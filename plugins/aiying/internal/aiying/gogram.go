@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"reflect"
@@ -13,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf16"
 
@@ -25,10 +29,86 @@ var floodWait = regexp.MustCompile(`FLOOD_(?:PREMIUM_)?WAIT_?([0-9]+)`)
 var migration = regexp.MustCompile(`(?:PHONE|NETWORK|USER)_MIGRATE_([1-5])`)
 
 var (
-	ErrPasswordRequired = errors.New("请输入 Telegram 两步验证密码")
-	ErrLogin            = errors.New("Telegram 登录失败，请检查凭据、验证码和代理")
-	ErrProxy            = errors.New("Telegram 代理须为 HTTP、SOCKS5 或 direct")
+	ErrPasswordRequired   = errors.New("请输入 Telegram 两步验证密码")
+	ErrLogin              = errors.New("Telegram 登录失败，请检查凭据、验证码和代理")
+	ErrProxy              = errors.New("Telegram 代理须为 HTTP、SOCKS5 或 direct")
+	ErrTransientTransport = errors.New("telegram transient transport error")
 )
+
+func isTransientTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, resources.Unauthorized) {
+		return false
+	}
+	var flood FloodWait
+	if errors.As(err, &flood) {
+		return false
+	}
+	if errors.Is(err, ErrTransientTransport) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"eof",
+		"connection reset",
+		"broken pipe",
+		"use of closed network connection",
+		"tls:",
+		"handshake",
+		"socket",
+		"connection aborted",
+		"not connected",
+		"client is closed",
+		"transport",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func transientErrorCategory(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "eof"
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return "connection_reset"
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return "broken_pipe"
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return "closed_socket"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "tls:") || strings.Contains(msg, "handshake"):
+		return "tls_error"
+	case strings.Contains(msg, "connection reset"):
+		return "connection_reset"
+	case strings.Contains(msg, "broken pipe"):
+		return "broken_pipe"
+	case strings.Contains(msg, "eof"):
+		return "eof"
+	case strings.Contains(msg, "socket") || strings.Contains(msg, "closed"):
+		return "socket_closed"
+	default:
+		return "transient_transport"
+	}
+}
 
 type LoginChallenge struct {
 	Session      string
@@ -133,7 +213,7 @@ func openClient(ctx context.Context, cfg Config, dc int) (*telegramClient, error
 	raw, err := tg.NewClient(tg.ClientConfig{
 		AppID: cfg.AppID, AppHash: cfg.AppHash, StringSession: cfg.Session, Proxy: tunnel.url, DataCenter: dc,
 		MemorySession: true, NoPreconnect: true, DisableCache: true, NoUpdates: true, TransportMode: "abridged",
-		LogLevel: tg.LogDisable, Timeout: timeout, ReqTimeout: timeout,
+		LogLevel: tg.LogDisable, Timeout: timeout, ReqTimeout: 15 * time.Second,
 	})
 	if err != nil {
 		tunnel.stop()
@@ -191,6 +271,7 @@ type GogramConnections struct {
 	mu       sync.Mutex
 	current  *gogramConversation
 	key      gogramConfig
+	gen      uint64
 	rejected bool
 	connect  func(context.Context, Config) (*gogramConversation, error)
 }
@@ -203,6 +284,7 @@ type gogramConfig struct {
 func (p *GogramConnections) Reset() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.gen++
 	p.disconnect()
 	p.key = gogramConfig{}
 	p.rejected = false
@@ -217,49 +299,84 @@ func (p *GogramConnections) disconnect() {
 
 func (p *GogramConnections) Open(ctx context.Context, cfg Config) (Conversation, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	key := gogramConfig{cfg.AppID, cfg.AppHash, cfg.Session, cfg.Proxy, cfg.Bot}
 	if p.key != key {
+		p.gen++
 		p.disconnect()
 		p.key, p.rejected = key, false
 	}
 	if p.current != nil {
 		err := p.current.client.requestError(nil)
-		if err == nil && p.current.client.IsConnected() {
-			return p.current, nil
+		if !p.current.broken.Load() && err == nil && p.current.client.IsConnected() {
+			conv := p.current
+			p.mu.Unlock()
+			return conv, nil
 		}
 		p.rejected = errors.Is(err, resources.Unauthorized)
 		p.disconnect()
+		p.gen++
 	}
 	if p.rejected {
+		p.mu.Unlock()
 		return nil, resources.Unauthorized
 	}
 	connect := p.connect
 	if connect == nil {
 		connect = openGogram
 	}
+	gen := p.gen
+	p.mu.Unlock()
+
 	conv, err := connect(ctx, cfg)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gen != gen || p.key != key {
+		// Reset() or a config change occurred while dialing; close the stale connection.
+		if conv != nil && conv.client != nil {
+			conv.client.Close()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
 	if err != nil {
 		p.rejected = errors.Is(err, resources.Unauthorized)
 		return nil, err
 	}
-	p.current = conv
+	if p.current != nil {
+		if !p.current.broken.Load() && p.current.client.requestError(nil) == nil && p.current.client.IsConnected() {
+			if conv != nil && conv.client != nil {
+				conv.client.Close()
+			}
+			return p.current, nil
+		}
+		p.disconnect()
+	}
 	conv.onClose = p.release
+	p.current = conv
 	return conv, nil
 }
 
 func (p *GogramConnections) release(conv *gogramConversation) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current != conv || conv == nil || conv.client == nil {
+	if conv == nil || conv.client == nil {
+		return
+	}
+	if p.current != conv {
+		// Conversation was already replaced or reset; ensure its client is terminated.
+		conv.client.Close()
 		return
 	}
 	err := conv.client.requestError(nil)
-	if err == nil && conv.client.IsConnected() {
+	if !conv.broken.Load() && err == nil && conv.client.IsConnected() {
 		return
 	}
 	p.rejected = errors.Is(err, resources.Unauthorized)
 	p.disconnect()
+	p.gen++
 }
 
 func openGogram(ctx context.Context, cfg Config) (*gogramConversation, error) {
@@ -298,6 +415,7 @@ type gogramConversation struct {
 	client  *telegramClient
 	peer    *tg.InputPeerUser
 	onClose func(*gogramConversation)
+	broken  atomic.Bool
 }
 
 // The connection belongs to GogramConnections; returning a healthy conversation
@@ -324,6 +442,9 @@ func (c *gogramConversation) Send(ctx context.Context, text string) (int32, erro
 		Peer: c.peer, Message: text, RandomID: id, NoWebpage: true,
 	})
 	if err = c.client.requestError(err); err != nil {
+		if isTransientTransportError(err) || errors.Is(err, resources.Unauthorized) || errors.Is(err, resources.Failed) {
+			c.broken.Store(true)
+		}
 		return 0, err
 	}
 	var updates []tg.Update
@@ -358,6 +479,9 @@ func (c *gogramConversation) Next(ctx context.Context, sent int32, previous *Mes
 	for {
 		value, err := c.client.MakeRequestCtx(request, &tg.MessagesGetHistoryParams{Peer: c.peer, MinID: sent, Limit: 12})
 		if err = c.client.requestError(err); err != nil {
+			if isTransientTransportError(err) || errors.Is(err, resources.Unauthorized) || errors.Is(err, resources.Failed) {
+				c.broken.Store(true)
+			}
 			return Message{}, err
 		}
 		var rows []tg.Message
@@ -439,7 +563,12 @@ func (c *gogramConversation) Click(ctx context.Context, m Message, b Button) err
 	if err != nil && strings.Contains(err.Error(), "BOT_RESPONSE_TIMEOUT") {
 		err = nil
 	}
-	return c.client.requestError(err)
+	if err = c.client.requestError(err); err != nil {
+		if isTransientTransportError(err) || errors.Is(err, resources.Unauthorized) || errors.Is(err, resources.Failed) {
+			c.broken.Store(true)
+		}
+	}
+	return err
 }
 
 func snapshotMessage(m *tg.MessageObj) Message {
@@ -486,6 +615,9 @@ func telegramError(err error) error {
 	}
 	if seconds, _ := strconv.Atoi(firstMatch(floodWait, err.Error())); seconds > 0 {
 		return FloodWait(time.Duration(min(seconds, 86400*30)) * time.Second)
+	}
+	if isTransientTransportError(err) {
+		return fmt.Errorf("%w: %w", resources.Failed, ErrTransientTransport)
 	}
 	return resources.Failed
 }

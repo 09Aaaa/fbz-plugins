@@ -16,7 +16,13 @@ import (
 	"dev.09a.aiying/internal/fbz"
 	"dev.09a.aiying/internal/logx"
 	"dev.09a.aiying/internal/resources"
+	"dev.09a.aiying/internal/share115"
 	"dev.09a.aiying/internal/store"
+)
+
+const (
+	previewValidCacheTTL   = 30 * time.Minute
+	previewInvalidCacheTTL = 60 * time.Minute
 )
 
 var chinaTZ = time.FixedZone("Asia/Shanghai", 8*3600)
@@ -26,11 +32,17 @@ type searcher interface {
 	Status() (aiying.Snapshot, bool)
 }
 
+type share115Snapshotter interface {
+	Snapshot(ctx context.Context, shareCode, receiveCode string) (share115.Snapshot, error)
+}
+
 type Service struct {
 	db          *store.Store
 	search      searcher
 	engine      *aiying.Engine
 	connections *aiying.GogramConnections
+	share115    share115Snapshotter
+	flights     searchFlightGroup
 	now         func() time.Time
 	logger      *logx.Logger
 }
@@ -50,6 +62,7 @@ func New(ctx context.Context, db *store.Store, logger *logx.Logger) (*Service, e
 		search:      engine,
 		engine:      engine,
 		connections: connections,
+		share115:    share115.NewClient(),
 		now:         time.Now,
 		logger:      logger,
 	}, nil
@@ -179,7 +192,7 @@ func (s *Service) Handle(ctx context.Context, in fbz.Invocation) (any, error) {
 	case "auth_start", "auth_poll", "auth_revoke":
 		return errResponse("unsupported_action", "爱影插件通过 Telegram StringSession 认证，请在左侧「Telegram 配置」页面填写、更新或清空凭据"), nil
 	case "preview_files":
-		return s.handlePreviewFiles(ctx, req.Payload), nil
+		return s.handlePreviewFiles(ctx, req.Payload, noNetwork), nil
 	case "unlock":
 		return s.handleUnlock(ctx, req.Payload), nil
 	case "auth_status":
@@ -397,6 +410,14 @@ func sanitizeSearchItems(items []SearchItem, tmdbID int) {
 	}
 }
 
+func normalizeSearchItemPreviewFlags(items []SearchItem) {
+	for i := range items {
+		if items[i].PanType == "115" {
+			items[i].CanPreviewFiles = items[i].ValidateStatus != "invalid"
+		}
+	}
+}
+
 func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actionRequest, noNetwork bool) ActionResponse {
 	var payload searchPayload
 	if len(req.Payload) > 0 && json.Unmarshal(req.Payload, &payload) != nil {
@@ -452,6 +473,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 					}
 					if valid {
 						sanitizeSearchItems(cachedItems, int(payload.TMDBID))
+						normalizeSearchItemPreviewFlags(cachedItems)
 						panCounts := map[string]int{}
 						for _, item := range cachedItems {
 							panCounts[item.PanType]++
@@ -472,6 +494,15 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 
 	tgCfg, err := cfg.telegram(ctx)
 	if err != nil {
+		if s.logger != nil {
+			s.logger.WarnContext(ctx, "Aiying search rejected before Telegram dispatch",
+				"stage", "budget_check",
+				"error_code", string(resources.Reason(err)),
+				"reason", "insufficient_request_budget",
+				"media_type", mediaType,
+				"tmdb_id", int(payload.TMDBID),
+			)
+		}
 		return s.mapSearchError(resources.Reason(err))
 	}
 
@@ -486,6 +517,35 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		Limit:           limit,
 	}
 
+	resp, completed := s.flights.Do(ctx, cacheKey, func(flightCtx context.Context) ActionResponse {
+		return s.executeLiveSearch(flightCtx, cfg, tgCfg, q, cacheKey, mediaType, int(payload.TMDBID), hitTTL, emptyTTL)
+	})
+	if !completed {
+		if s.logger != nil {
+			s.logger.WarnContext(ctx, "Aiying search waiter canceled while coalesced flight in progress",
+				"stage", "singleflight_wait",
+				"error_code", string(resources.Timeout),
+				"reason", "waiter_context_done",
+				"media_type", mediaType,
+				"tmdb_id", int(payload.TMDBID),
+			)
+		}
+		return s.mapSearchError(resources.Timeout)
+	}
+	return resp
+}
+
+func (s *Service) executeLiveSearch(
+	ctx context.Context,
+	cfg config,
+	tgCfg aiying.Config,
+	q resources.Query,
+	cacheKey string,
+	mediaType string,
+	tmdbID int,
+	hitTTL time.Duration,
+	emptyTTL time.Duration,
+) ActionResponse {
 	res, err := s.search.Search(ctx, tgCfg, q)
 	if err != nil {
 		code := resources.Reason(err)
@@ -496,7 +556,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 					if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
 						CacheKey:  cacheKey,
 						MediaType: mediaType,
-						TMDBID:    strconv.Itoa(int(payload.TMDBID)),
+						TMDBID:    strconv.Itoa(tmdbID),
 						ItemsJSON: "[]",
 						Total:     0,
 						CreatedAt: now,
@@ -512,7 +572,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 			}
 			return okResponse(map[string]any{
 				"mediaType": mediaType,
-				"tmdbId":    int(payload.TMDBID),
+				"tmdbId":    tmdbID,
 				"total":     0,
 				"items":     []SearchItem{},
 				"panCounts": map[string]int{},
@@ -544,7 +604,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 
 	for _, c := range candidates {
 		meta := panMetaForKind(c.Kind)
-		slug := makeSlug(mediaType, int(payload.TMDBID), c)
+		slug := makeSlug(mediaType, tmdbID, c)
 		fullURL := buildFullURL(meta.PanType, c.URL, c.Password)
 		title := aiying.SanitizeDisplayText(c.Title)
 		cleanRawMultiline := aiying.SanitizeMultilineText(c.RawText)
@@ -560,7 +620,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		tags := extractTags(cForTags, mediaType)
 		score := scoreItem(meta.PanType, tags)
 		if title == "" {
-			title = fmt.Sprintf("爱影资源 #%d", int(payload.TMDBID))
+			title = fmt.Sprintf("爱影资源 #%d", tmdbID)
 		}
 		var shareSize *string
 		if sizeText != "" {
@@ -629,7 +689,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 			Title:      title,
 			SizeText:   sizeText,
 			MediaType:  mediaType,
-			TMDBID:     int(payload.TMDBID),
+			TMDBID:     tmdbID,
 			RawText:    cleanRawText,
 			CreatedAt:  now,
 			ExpiresAt:  expiresAt,
@@ -651,7 +711,8 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 	for i, sItem := range scored {
 		items[i] = sItem.item
 	}
-	sanitizeSearchItems(items, int(payload.TMDBID))
+	sanitizeSearchItems(items, tmdbID)
+	normalizeSearchItemPreviewFlags(items)
 
 	if len(cached) > 0 {
 		if err := s.db.PutResources(ctx, cached, now); err != nil {
@@ -666,7 +727,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 					if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
 						CacheKey:  cacheKey,
 						MediaType: mediaType,
-						TMDBID:    strconv.Itoa(int(payload.TMDBID)),
+						TMDBID:    strconv.Itoa(tmdbID),
 						ItemsJSON: string(encoded),
 						Total:     len(items),
 						CreatedAt: now,
@@ -685,7 +746,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 				if saveErr := s.db.PutSearchCache(ctx, store.CachedSearch{
 					CacheKey:  cacheKey,
 					MediaType: mediaType,
-					TMDBID:    strconv.Itoa(int(payload.TMDBID)),
+					TMDBID:    strconv.Itoa(tmdbID),
 					ItemsJSON: "[]",
 					Total:     0,
 					CreatedAt: now,
@@ -703,7 +764,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 
 	return okResponse(map[string]any{
 		"mediaType": mediaType,
-		"tmdbId":    int(payload.TMDBID),
+		"tmdbId":    tmdbID,
 		"total":     len(items),
 		"items":     items,
 		"panCounts": panCounts,
@@ -739,9 +800,12 @@ type previewPayload struct {
 	ResourceSlug    string          `json:"resourceSlug"`
 	Season          *flexInt        `json:"season"`
 	MissingEpisodes json.RawMessage `json:"missingEpisodes"`
+	Refresh         bool            `json:"refresh"`
+	DryRun          bool            `json:"dryRun"`
+	ReadOnly        bool            `json:"readOnly"`
 }
 
-func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) ActionResponse {
+func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, noNetwork bool) ActionResponse {
 	var payload previewPayload
 	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
 		return errResponse("invalid_argument", "预览参数格式无效")
@@ -759,22 +823,185 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage) A
 		return errResponse("invalid_argument", err.Error())
 	}
 
-	res, found, err := s.db.GetResource(ctx, slug, s.now())
+	now := s.now()
+	res, found, err := s.db.GetResource(ctx, slug, now)
 	if err != nil {
 		return errResponse("internal_error", "读取资源缓存失败")
 	}
 	if !found {
 		return errResponse("not_found", "资源缓存已过期，请重新搜索")
 	}
-	if res.PanType != "ed2k" {
-		return errResponse("preview_unsupported", "请直接选择转存或免转存分享，由 FBZ 115 适配器自动拆包缺失集")
-	}
 
 	defaultSeason := 1
 	if payload.Season != nil {
 		defaultSeason = int(*payload.Season)
 	}
-	return okResponse(previewED2K(aiying.CleanDisplayTitle(res.Title), res.URL, missingSet, defaultSeason))
+
+	if res.PanType == "ed2k" {
+		return okResponse(previewED2K(aiying.CleanDisplayTitle(res.Title), res.URL, missingSet, defaultSeason))
+	}
+	if res.PanType != "115" {
+		return errResponse("preview_unsupported", "当前资源类型不支持文件预览")
+	}
+
+	effectiveNoNetwork := noNetwork || payload.DryRun || payload.ReadOnly
+	fallbackTitle := aiying.CleanDisplayTitle(res.Title)
+
+	if !payload.Refresh && !effectiveNoNetwork {
+		if cached, ok, err := s.db.GetPreviewCache(ctx, slug, now); err == nil && ok {
+			var cachedFiles []share115.File
+			if json.Unmarshal([]byte(cached.FilesJSON), &cachedFiles) == nil {
+				title := cached.ShareTitle
+				if strings.TrimSpace(title) == "" {
+					title = fallbackTitle
+				}
+				return okResponse(preview115(
+					title,
+					cached.ShareState,
+					cached.ShareStateLabel,
+					cached.ValidateStatus,
+					cached.ValidateMessage,
+					cachedFiles,
+					missingSet,
+					defaultSeason,
+				))
+			}
+		}
+	}
+
+	if effectiveNoNetwork {
+		return okResponse(map[string]any{
+			"dryRun":                 true,
+			"provider":               "115",
+			"shareTitle":             fallbackTitle,
+			"shareState":             nil,
+			"shareStateLabel":        "",
+			"resultType":             "files",
+			"validateStatus":         nil,
+			"validateMessage":        nil,
+			"fileCount":              0,
+			"videoCount":             0,
+			"totalBytes":             0,
+			"allDetectedEpisodes":    []string{},
+			"matchedMissingEpisodes": []string{},
+			"matchedMissingCount":    0,
+			"files":                  []PreviewFile{},
+		})
+	}
+
+	shareCode, receiveCode, extractErr := share115.ExtractShareInfo(res.URL, res.FullURL, res.AccessCode)
+	if extractErr != nil {
+		label := "链接无效"
+		msg := "115 分享链接格式无效"
+		if errors.Is(extractErr, share115.ErrInvalidPasscode) {
+			label = "提取码错误"
+			msg = "115 分享提取码格式无效"
+		}
+		s.savePreviewCache(ctx, store.CachedPreview{
+			Slug:            slug,
+			Provider:        "115",
+			ShareTitle:      fallbackTitle,
+			ShareState:      0,
+			ShareStateLabel: label,
+			ValidateStatus:  "invalid",
+			ValidateMessage: msg,
+			FilesJSON:       "[]",
+			CreatedAt:       now,
+			ExpiresAt:       now.Add(previewInvalidCacheTTL),
+		}, now)
+		return okResponse(preview115(fallbackTitle, 0, label, "invalid", msg, nil, missingSet, defaultSeason))
+	}
+
+	client := s.share115
+	if client == nil {
+		client = share115.NewClient()
+	}
+	started := s.now()
+	snap, snapErr := client.Snapshot(ctx, shareCode, receiveCode)
+	if snapErr != nil {
+		elapsedMs := s.now().Sub(started).Milliseconds()
+		if errors.Is(snapErr, share115.ErrShareInvalid) || errors.Is(snapErr, share115.ErrInvalidPasscode) {
+			label := "已失效"
+			msg := "115 分享链接已失效或不存在"
+			if errors.Is(snapErr, share115.ErrInvalidPasscode) {
+				label = "提取码错误"
+				msg = "115 分享提取码错误"
+			}
+			nowAfter := s.now()
+			s.savePreviewCache(ctx, store.CachedPreview{
+				Slug:            slug,
+				Provider:        "115",
+				ShareTitle:      fallbackTitle,
+				ShareState:      0,
+				ShareStateLabel: label,
+				ValidateStatus:  "invalid",
+				ValidateMessage: msg,
+				FilesJSON:       "[]",
+				CreatedAt:       nowAfter,
+				ExpiresAt:       nowAfter.Add(previewInvalidCacheTTL),
+			}, nowAfter)
+			return okResponse(preview115(fallbackTitle, 0, label, "invalid", msg, nil, missingSet, defaultSeason))
+		}
+		if errors.Is(snapErr, share115.ErrRateLimited) {
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "Aiying 115 share preview rate limited",
+					"stage", "preview_115",
+					"error_code", "rate_limited",
+					"reason", "share_snap_rate_limited",
+					"elapsed_ms", elapsedMs,
+				)
+			}
+			return errResponse("rate_limited", "115 分享预览触发频控或暂时繁忙，请稍后重试")
+		}
+		if s.logger != nil {
+			s.logger.WarnContext(ctx, "Aiying 115 share preview upstream failed",
+				"stage", "preview_115",
+				"error_code", "upstream_error",
+				"reason", "share_snap_upstream_error",
+				"elapsed_ms", elapsedMs,
+			)
+		}
+		return errResponse("upstream_error", "获取 115 分享文件清单失败，请稍后重试")
+	}
+
+	shareTitle := aiying.SanitizeDisplayText(snap.ShareTitle)
+	if shareTitle == "" {
+		shareTitle = fallbackTitle
+	}
+	shareState := snap.ShareState
+	shareStateLabel := share115.ShareStateLabel(shareState)
+	nowAfter := s.now()
+	if encodedFiles, err := json.Marshal(snap.Files); err == nil {
+		s.savePreviewCache(ctx, store.CachedPreview{
+			Slug:            slug,
+			Provider:        "115",
+			ShareTitle:      shareTitle,
+			ShareState:      shareState,
+			ShareStateLabel: shareStateLabel,
+			ValidateStatus:  "valid",
+			ValidateMessage: "",
+			FilesJSON:       string(encodedFiles),
+			CreatedAt:       nowAfter,
+			ExpiresAt:       nowAfter.Add(previewValidCacheTTL),
+		}, nowAfter)
+	}
+
+	return okResponse(preview115(
+		shareTitle,
+		shareState,
+		shareStateLabel,
+		"valid",
+		"",
+		snap.Files,
+		missingSet,
+		defaultSeason,
+	))
+}
+
+func (s *Service) savePreviewCache(ctx context.Context, entry store.CachedPreview, now time.Time) {
+	if err := s.db.PutPreviewCache(ctx, entry, now); err != nil && s.logger != nil {
+		s.logger.WarnContext(ctx, "Aiying preview cache write failed", "error", err.Error())
+	}
 }
 
 type unlockPayload struct {

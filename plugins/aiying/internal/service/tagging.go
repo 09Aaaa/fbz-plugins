@@ -37,7 +37,7 @@ func panMetaForKind(kind string) panMeta {
 			PanHint:                "支持 FBZ 115 转存、拆包补缺与免转存分享",
 			SupportedByFbz:         true,
 			SupportedDeliveryModes: []string{"transfer_missing", "transfer_full", "share_missing", "share_full"},
-			CanPreviewFiles:        false,
+			CanPreviewFiles:        true,
 		}
 	case "ed2k":
 		return panMeta{

@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -713,5 +715,224 @@ func TestMonthlyQuotaPersistFailureLogsWarningRetainsLockAndRetries(t *testing.T
 	}
 	if recordCalls.Load() < 3 {
 		t.Fatalf("expected persistence retry on locked search, got %d record calls", recordCalls.Load())
+	}
+}
+
+func TestSearchQueueAndMinIntervalDoNotConsumeSearchTimeout(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var opens atomic.Int32
+
+	e := NewEngine(func(context.Context, Config) (Conversation, error) {
+		n := opens.Add(1)
+		if n == 1 {
+			return &fakeConversation{
+				onSend: func(ctx context.Context) error {
+					close(firstStarted)
+					select {
+					case <-releaseFirst:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+				messages: []Message{{ID: 11, Text: "Show1 https://115.com/s/first1"}},
+			}, nil
+		}
+		return &fakeConversation{
+			onSend: func(ctx context.Context) error {
+				// Confirm search 2 still gets a fresh search timeout after waiting > Timeout in queue + min_interval.
+				dl, ok := ctx.Deadline()
+				if !ok || time.Until(dl) < 50*time.Millisecond {
+					return errors.New("search timeout was consumed by queue/min_interval wait")
+				}
+				return nil
+			},
+			messages: []Message{{ID: 12, Text: "Show2 https://115.com/s/second2"}},
+		}, nil
+	})
+
+	cfg := testConfig()
+	cfg.Timeout = 80 * time.Millisecond
+	cfg.MinInterval = 40 * time.Millisecond
+
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, err := e.Search(context.Background(), cfg, resources.Query{Title: "Show1", MediaType: "movie"})
+		errCh1 <- err
+	}()
+	<-firstStarted
+
+	errCh2 := make(chan error, 1)
+	go func() {
+		res, err := e.Search(context.Background(), cfg, resources.Query{Title: "Show2", MediaType: "movie"})
+		if err == nil && len(res.Candidates) != 1 {
+			err = errors.New("missing candidate for search 2")
+		}
+		errCh2 <- err
+	}()
+
+	// Hold slot for 60ms + 40ms min_interval = 100ms > 80ms cfg.Timeout!
+	time.Sleep(60 * time.Millisecond)
+	close(releaseFirst)
+
+	if err := <-errCh1; err != nil {
+		t.Fatalf("search 1 failed: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("search 2 failed (queue/min_interval ate cfg.Timeout): %v", err)
+	}
+	if opens.Load() != 2 {
+		t.Fatalf("expected 2 opens, got %d", opens.Load())
+	}
+}
+
+func TestSearchInsufficientRemainingDeadlineFailsFastWithoutOpen(t *testing.T) {
+	var opens atomic.Int32
+	var logs bytes.Buffer
+	e := NewEngine(func(context.Context, Config) (Conversation, error) {
+		opens.Add(1)
+		return &fakeConversation{messages: []Message{{ID: 11, Text: "Fixture https://115.com/s/x"}}}, nil
+	})
+	e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+
+	cfg := testConfig()
+	cfg.AppHash = "super-secret-hash-xyz"
+	cfg.Session = "1BvXSecretSessionTokenString1234567890abcdef"
+	cfg.Proxy = "http://user:proxypass@192.0.2.5:8080"
+
+	shortParent, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	_, err := e.Search(shortParent, cfg, resources.Query{Title: "Fixture", MediaType: "tv", TMDBID: 108545})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for <6s remaining deadline, got %v", err)
+	}
+	if opens.Load() != 0 {
+		t.Fatalf("expected 0 Telegram opens on insufficient deadline, got %d", opens.Load())
+	}
+	out := logs.String()
+	if !strings.Contains(out, `"stage":"deadline_guard"`) || !strings.Contains(out, `"reason":"insufficient_remaining_deadline"`) {
+		t.Fatalf("expected sanitized deadline_guard warn log, got %s", out)
+	}
+	for _, secret := range []string{"super-secret-hash-xyz", "1BvXSecret", "proxypass", "192.0.2.5"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("search failure log leaked %q: %s", secret, out)
+		}
+	}
+}
+
+func TestSearchSendTransientErrorReconnectsAndRetriesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"eof", io.EOF},
+		{"econnreset", syscall.ECONNRESET},
+		{"tls_error", errors.New("tls: bad record MAC")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opens, closes atomic.Int32
+			var logs bytes.Buffer
+			e := NewEngine(func(context.Context, Config) (Conversation, error) {
+				n := opens.Add(1)
+				return &fakeConversation{
+					onSend: func(context.Context) error {
+						if n == 1 {
+							return tc.err
+						}
+						return nil
+					},
+					closed:   func() { closes.Add(1) },
+					messages: []Message{{ID: 11, Text: "Show https://115.com/s/retried1"}},
+				}, nil
+			})
+			e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+
+			res, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 123})
+			if err != nil || len(res.Candidates) != 1 {
+				t.Fatalf("expected single reconnect retry to succeed, res=%+v err=%v", res, err)
+			}
+			state, _ := e.Status()
+			if opens.Load() != 2 || closes.Load() != 2 || state.Queries != 1 {
+				t.Fatalf("opens=%d closes=%d queries=%d (want 2, 2, 1)", opens.Load(), closes.Load(), state.Queries)
+			}
+		})
+	}
+
+	// Persistent transient failure stops after 1 retry (total 2 opens) and logs redacted warning.
+	var opens atomic.Int32
+	var logs bytes.Buffer
+	e := NewEngine(func(context.Context, Config) (Conversation, error) {
+		opens.Add(1)
+		return &fakeConversation{
+			onSend: func(context.Context) error { return io.EOF },
+		}, nil
+	})
+	e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+	if _, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 456}); err == nil {
+		t.Fatal("expected error when retry Send also fails with EOF")
+	}
+	if opens.Load() != 2 {
+		t.Fatalf("expected at most 1 retry (2 opens), got %d", opens.Load())
+	}
+	if !strings.Contains(logs.String(), `"stage":"send_retry"`) {
+		t.Fatalf("expected send_retry warning log, got %s", logs.String())
+	}
+}
+
+func TestGogramConnectionsConcurrentResetDuringDialDoesNotDeadlockOrLeak(t *testing.T) {
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	var pools GogramConnections
+	pools.connect = func(ctx context.Context, cfg Config) (*gogramConversation, error) {
+		close(dialStarted)
+		<-releaseDial
+		raw, err := tg.NewClient(tg.ClientConfig{AppID: cfg.AppID, AppHash: cfg.AppHash, MemorySession: true, NoPreconnect: true, DisableCache: true, NoUpdates: true, LogLevel: tg.LogDisable})
+		if err != nil {
+			return nil, err
+		}
+		tctx, tcancel := context.WithCancel(context.Background())
+		fctx, ffail := context.WithCancelCause(tctx)
+		done := make(chan struct{})
+		close(done)
+		return &gogramConversation{
+			client: &telegramClient{
+				Client:      raw,
+				tunnel:      &tunnelState{stop: tcancel, failure: fctx, fail: ffail},
+				connectDone: done,
+			},
+		}, nil
+	}
+
+	cfg := Config{AppID: 123, AppHash: "h", Session: "good", Bot: "ayclub_bot"}
+	openDone := make(chan error, 1)
+	go func() {
+		_, err := pools.Open(context.Background(), cfg)
+		openDone <- err
+	}()
+
+	<-dialStarted
+	// Reset must complete immediately without blocking on in-flight dial.
+	resetDone := make(chan struct{})
+	go func() {
+		pools.Reset()
+		close(resetDone)
+	}()
+	select {
+	case <-resetDone:
+	case <-time.After(time.Second):
+		t.Fatal("Reset deadlocked while Open was dialing")
+	}
+
+	close(releaseDial)
+	if err := <-openDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected stale dial after Reset to return context.Canceled, got %v", err)
+	}
+	pools.mu.Lock()
+	cur := pools.current
+	pools.mu.Unlock()
+	if cur != nil {
+		t.Fatal("stale conversation leaked into pools.current after Reset")
 	}
 }

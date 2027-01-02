@@ -15,11 +15,14 @@ import (
 )
 
 const (
-	DefaultSearchLimit = 20
-	MaxSearchLimit     = 50
-	DefaultMaxPages    = 3
-	MaxAllowedPages    = 20
+	DefaultSearchLimit         = 20
+	MaxSearchLimit             = 50
+	DefaultMaxPages            = 3
+	MaxAllowedPages            = 20
+	MinRemainingSearchDeadline = 6 * time.Second
 )
+
+var errInsufficientDeadline = errors.New("insufficient remaining search deadline")
 
 type SearchResult struct {
 	Candidates []Candidate
@@ -246,16 +249,20 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 		cfg.MinInterval = 5 * time.Second
 	}
 	cfg.MaxPages = NormalizeMaxPages(cfg.MaxPages)
-	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
-	defer cancel()
+
+	startedAt := e.now()
+	// Wait for the serialized search slot using parentCtx ONLY so queueing does
+	// not consume cfg.Timeout before this search actually starts.
 	select {
 	case e.slot <- struct{}{}:
 		defer func() { <-e.slot }()
-	case <-ctx.Done():
-		return SearchResult{}, ctx.Err()
+	case <-parentCtx.Done():
+		e.logSearchFailure(parentCtx, q, "queue", parentCtx.Err(), startedAt, e.now().Sub(startedAt))
+		return SearchResult{}, parentCtx.Err()
 	}
-	if ctx.Err() != nil {
-		return SearchResult{}, ctx.Err()
+	if err := parentCtx.Err(); err != nil {
+		e.logSearchFailure(parentCtx, q, "queue", err, startedAt, e.now().Sub(startedAt))
+		return SearchResult{}, err
 	}
 	e.mu.Lock()
 	if e.closed {
@@ -274,15 +281,18 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 		return SearchResult{}, state.BackoffReason
 	}
 	wait := e.last.Add(cfg.MinInterval).Sub(e.now())
-	e.cancel = cancel
+	waitCtx, waitCancel := context.WithCancel(parentCtx)
+	e.cancel = waitCancel
 	e.mu.Unlock()
 	defer func() {
+		waitCancel()
 		e.mu.Lock()
 		e.active, e.cancel = false, nil
 		e.mu.Unlock()
 	}()
 	if retryPersist {
-		if err := e.persistQuota(ctx); err != nil {
+		if err := e.persistQuota(waitCtx); err != nil {
+			e.logSearchFailure(parentCtx, q, "quota_persist", resources.Failed, startedAt, e.now().Sub(startedAt))
 			return SearchResult{}, resources.Failed
 		}
 	}
@@ -290,12 +300,50 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
-		case <-ctx.Done():
-			return SearchResult{}, ctx.Err()
+		case <-waitCtx.Done():
+			e.mu.Lock()
+			closed := e.closed
+			e.mu.Unlock()
+			if closed {
+				return SearchResult{}, resources.Disabled
+			}
+			e.logSearchFailure(parentCtx, q, "min_interval", waitCtx.Err(), startedAt, e.now().Sub(startedAt))
+			return SearchResult{}, waitCtx.Err()
 		case <-timer.C:
 		}
 	}
-	res, err := e.exchange(ctx, cfg, q, title)
+	queueElapsed := e.now().Sub(startedAt)
+	if err := waitCtx.Err(); err != nil {
+		e.mu.Lock()
+		closed := e.closed
+		e.mu.Unlock()
+		if closed {
+			return SearchResult{}, resources.Disabled
+		}
+		e.logSearchFailure(parentCtx, q, "min_interval", err, startedAt, queueElapsed)
+		return SearchResult{}, err
+	}
+	// Guard against starting a TG search that cannot finish within the remaining
+	// caller HTTP deadline (< 6s), avoiding burning Bot quota on doomed queries.
+	if deadline, ok := parentCtx.Deadline(); ok {
+		if time.Until(deadline) < MinRemainingSearchDeadline {
+			e.logSearchFailure(parentCtx, q, "deadline_guard", errInsufficientDeadline, startedAt, queueElapsed)
+			return SearchResult{}, context.DeadlineExceeded
+		}
+	}
+
+	// Start search_timeout_seconds ONLY after acquiring e.slot and finishing min_interval_seconds.
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.Timeout)
+	defer cancel()
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return SearchResult{}, resources.Disabled
+	}
+	e.cancel = cancel
+	e.mu.Unlock()
+
+	res, stage, err := e.exchange(ctx, cfg, q, title)
 	var flood FloodWait
 	if errors.As(err, &flood) {
 		e.block(e.now().Add(time.Duration(flood)), resources.RateLimited)
@@ -314,6 +362,7 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 	defer done()
 	if saveErr := e.persistQuota(accountingCtx); saveErr != nil && err == nil && len(res.Candidates) == 0 {
 		err = resources.Failed
+		stage = "quota_persist"
 		res.Complete = false
 	}
 	if len(res.Candidates) > 0 && err != nil {
@@ -323,15 +372,78 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 			err = nil
 		}
 	}
+	if err != nil {
+		code := resources.Reason(err)
+		// QuotaExhausted & MonthlyQuotaExhausted are already logged by observe().
+		if code != resources.NoMatch && code != resources.Disabled &&
+			code != resources.QuotaExhausted && code != resources.MonthlyQuotaExhausted {
+			e.logSearchFailure(parentCtx, q, stage, err, startedAt, queueElapsed)
+		}
+	}
 	return res, err
 }
 
-func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, title string) (SearchResult, error) {
+func (e *Engine) logSearchFailure(ctx context.Context, q resources.Query, stage string, err error, startedAt time.Time, queueElapsed time.Duration) {
+	if e.logger == nil || err == nil {
+		return
+	}
+	if stage == "" {
+		stage = "exchange"
+	}
+	elapsed := e.now().Sub(startedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if queueElapsed < 0 {
+		queueElapsed = 0
+	}
+	e.logger.WarnContext(ctx, "Aiying Telegram search failed",
+		"stage", stage,
+		"error_code", string(resources.Reason(err)),
+		"reason", safeSearchFailureReason(err),
+		"queue_ms", queueElapsed.Milliseconds(),
+		"elapsed_ms", elapsed.Milliseconds(),
+		"media_type", q.MediaType,
+		"tmdb_id", q.TMDBID,
+	)
+}
+
+func safeSearchFailureReason(err error) string {
+	switch {
+	case errors.Is(err, errInsufficientDeadline):
+		return "insufficient_remaining_deadline"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context_deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	case isTransientTransportError(err):
+		return transientErrorCategory(err)
+	case errors.Is(err, resources.Unauthorized):
+		return "unauthorized"
+	case errors.Is(err, resources.RateLimited):
+		return "rate_limited"
+	default:
+		var flood FloodWait
+		if errors.As(err, &flood) {
+			return "flood_wait"
+		}
+		return string(resources.Reason(err))
+	}
+}
+
+func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, title string) (SearchResult, string, error) {
 	conv, err := e.open(ctx, cfg)
 	if err != nil {
-		return SearchResult{}, err
+		return SearchResult{}, "open", err
 	}
-	defer conv.Close()
+	closeConv := func() {
+		if conv != nil {
+			conv.Close()
+			conv = nil
+		}
+	}
+	defer func() { closeConv() }()
+
 	e.mu.Lock()
 	e.active = true
 	e.snapshotLocked()
@@ -340,15 +452,33 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 	e.mu.Unlock()
 	// Persist quota before the external send, including calls with ambiguous outcomes.
 	if err := e.persistQuota(ctx); err != nil {
-		return SearchResult{}, resources.Failed
+		return SearchResult{}, "quota_persist", resources.Failed
 	}
 
 	sent, err := conv.Send(ctx, title)
-	if err != nil {
-		return SearchResult{}, err
+	if err != nil && isTransientTransportError(err) && ctx.Err() == nil {
+		if e.logger != nil {
+			e.logger.WarnContext(ctx, "Aiying Telegram send hit transient transport error; reconnecting for single retry",
+				"stage", "send",
+				"reason", transientErrorCategory(err),
+				"media_type", q.MediaType,
+				"tmdb_id", q.TMDBID,
+			)
+		}
+		closeConv()
+		conv, err = e.open(ctx, cfg)
+		if err != nil {
+			return SearchResult{}, "send_retry_open", err
+		}
+		sent, err = conv.Send(ctx, title)
+		if err != nil {
+			return SearchResult{}, "send_retry", err
+		}
+	} else if err != nil {
+		return SearchResult{}, "send", err
 	}
 	if sent <= 0 {
-		return SearchResult{}, resources.Failed
+		return SearchResult{}, "send", resources.Failed
 	}
 	out := []Candidate{}
 	seen := map[string]bool{}
@@ -359,31 +489,31 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 	for page := 1; page <= maxPages; page++ {
 		m, err := conv.Next(ctx, sent, previous)
 		if err != nil {
-			return SearchResult{Candidates: out, Complete: false}, err
+			return SearchResult{Candidates: out, Complete: false}, "next", err
 		}
 		if m.ID <= sent {
-			return SearchResult{Candidates: out, Complete: false}, resources.Failed
+			return SearchResult{Candidates: out, Complete: false}, "next", resources.Failed
 		}
 		if err := e.observe(ctx, cfg, m.Text); err != nil {
 			if err == resources.NoMatch {
 				if len(out) > 0 {
-					return SearchResult{Candidates: out, Complete: true}, nil
+					return SearchResult{Candidates: out, Complete: true}, "", nil
 				}
-				return SearchResult{Candidates: nil, Complete: true}, resources.NoMatch
+				return SearchResult{Candidates: nil, Complete: true}, "next", resources.NoMatch
 			}
-			return SearchResult{Candidates: out, Complete: false}, err
+			return SearchResult{Candidates: out, Complete: false}, "next", err
 		}
 		if previous != nil && pageNumber.ReplaceAllString(m.Text, "") == pageNumber.ReplaceAllString(previous.Text, "") &&
 			slices.Equal(m.Entities, previous.Entities) &&
 			slices.Equal(resourceButtonURLs(m.Buttons), resourceButtonURLs(previous.Buttons)) {
 			// Duplicate page content means pagination stalled or failed to advance to a new distinct page;
 			// return collected items to the caller but NEVER mark Complete=true for search_cache.
-			return SearchResult{Candidates: out, Complete: false}, nil
+			return SearchResult{Candidates: out, Complete: false}, "", nil
 		}
 		if declared := firstMatch(pageNumber, m.Text); declared != "" || previous != nil {
 			n, _ := strconv.Atoi(declared)
 			if n != page {
-				return SearchResult{Candidates: out, Complete: false}, resources.Failed
+				return SearchResult{Candidates: out, Complete: false}, "next", resources.Failed
 			}
 		}
 
@@ -396,29 +526,29 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 				}
 			}
 			if len(out) >= limit {
-				return SearchResult{Candidates: out, Complete: true}, nil
+				return SearchResult{Candidates: out, Complete: true}, "", nil
 			}
 		}
 		if page >= maxPages {
-			return SearchResult{Candidates: out, Complete: true}, nil
+			return SearchResult{Candidates: out, Complete: true}, "", nil
 		}
 		button, key, ok := nextButton(m, page)
 		if !ok {
 			if hasNextPageIndicator(m, page) {
-				return SearchResult{Candidates: out, Complete: false}, nil
+				return SearchResult{Candidates: out, Complete: false}, "", nil
 			}
-			return SearchResult{Candidates: out, Complete: true}, nil
+			return SearchResult{Candidates: out, Complete: true}, "", nil
 		}
 		if paginationKey != "" && key != paginationKey {
-			return SearchResult{Candidates: out, Complete: false}, nil
+			return SearchResult{Candidates: out, Complete: false}, "", nil
 		}
 		if err := conv.Click(ctx, m, button); err != nil {
-			return SearchResult{Candidates: out, Complete: false}, err
+			return SearchResult{Candidates: out, Complete: false}, "click", err
 		}
 		paginationKey = key
 		previous = &m
 	}
-	return SearchResult{Candidates: out, Complete: true}, nil
+	return SearchResult{Candidates: out, Complete: true}, "", nil
 }
 
 func hasNextPageIndicator(m Message, currentPage int) bool {

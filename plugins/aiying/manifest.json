@@ -1,7 +1,7 @@
 {
   "id": "dev.09a.aiying",
   "name": "爱影 (AiYing) 资源补全与订阅",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://127.0.0.1:19210/dispatch",
@@ -12,8 +12,8 @@
       "aarch64-unknown-linux-gnu": "bin/fbz-aiying-linux-arm64"
     },
     "sha256": {
-      "x86_64-unknown-linux-gnu": "6fe5f5902d6c2bcd791fe37d1c40b7790301b3319b99a4e1aff0399229326f03",
-      "aarch64-unknown-linux-gnu": "e321e438aca6c54302af851d59d2f8f18bcfc55f96c62cc98d3cfa8ff01dbeae"
+      "x86_64-unknown-linux-gnu": "ac8022bcbdedb41c07ff62c53dba453b8b025cae0de512e63f8e1a83d725e9e3",
+      "aarch64-unknown-linux-gnu": "f2b89dc2a05de42710603a38d4eff324ef386897a9d97a0a5a9127e037fca5af"
     }
   },
   "permissions": [

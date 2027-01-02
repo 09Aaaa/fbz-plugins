@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"dev.09a.aiying/internal/share115"
 )
 
 const (
@@ -38,7 +41,7 @@ type PreviewFile struct {
 type PreviewResult struct {
 	Provider               string        `json:"provider"`
 	ShareTitle             string        `json:"shareTitle"`
-	ShareState             *string       `json:"shareState"`
+	ShareState             *int          `json:"shareState"`
 	ShareStateLabel        string        `json:"shareStateLabel"`
 	ResultType             string        `json:"resultType"`
 	ValidateStatus         *string       `json:"validateStatus"`
@@ -66,9 +69,12 @@ var subtitleExtensions = map[string]bool{
 var (
 	reCoreSxxExx         = regexp.MustCompile(`(?i)(S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:v[0-9]+)?)(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3})(?:v[0-9]+)?)?`)
 	reCoreNxM            = regexp.MustCompile(`(?i)(([0-9]{1,2})x([0-9]{1,3}))(?:\s*[-~–—]\s*([0-9]{1,3}))?`)
-	reCoreExplicitSeason = regexp.MustCompile(`(?i)S([0-9]{1,2})|Season\s*([0-9]{1,2})|第\s*([0-9]{1,2}|[零一二两三四五六七八九十]+)\s*季`)
+	reCoreExplicitSeason = regexp.MustCompile(`(?i)S([0-9]{1,2})|Season[\s._-]*([0-9]{1,2})|第\s*([0-9]{1,2}|[零一二两三四五六七八九十]+)\s*季`)
 	reCoreEP             = regexp.MustCompile(`(?i)(EP?([0-9]{1,3})(?:v[0-9]+)?)(?:\s*[-~–—]\s*EP?([0-9]{1,3})(?:v[0-9]+)?)?`)
 	reCoreCN             = regexp.MustCompile(`第\s*([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?\s*集`)
+	rePureEpisodeStem    = regexp.MustCompile(`^[\[\(【（]?\s*([0-9]{1,3})(?:v[0-9]+)?(?:\s*[-~–—]\s*([0-9]{1,3})(?:v[0-9]+)?)?\s*[\]\)】）]?$`)
+	reLeadingEpisodeStem = regexp.MustCompile(`^[\[\(【（]?\s*([0-9]{1,3})(?:v[0-9]+)?(?:\s*[-~–—]\s*([0-9]{1,3})(?:v[0-9]+)?)?\s*[\]\)】）]?(?:([\s._-]+)(.+))?$`)
+	reDecimalSuffix      = regexp.MustCompile(`^[0-9]{1,2}(?:$|[^0-9])`)
 	reStrictSxxExx       = regexp.MustCompile(`(?i)^S([0-9]{1,2})[ ._-]*E(?:P)?([0-9]{1,3})(?:\s*[-~–—]\s*E?(?:P)?([0-9]{1,3}))?$`)
 	reStrictNxM          = regexp.MustCompile(`(?i)^([0-9]{1,2})x([0-9]{1,3})(?:\s*[-~–—]\s*([0-9]{1,3}))?$`)
 	reEpisodeKeySort     = regexp.MustCompile(`^S([0-9]+)E([0-9]+)$`)
@@ -574,6 +580,228 @@ func previewED2K(shareTitle, rawURL string, missingSet map[string]bool, defaultS
 		ResultType:             "files",
 		ValidateStatus:         nil,
 		ValidateMessage:        nil,
+		FileCount:              len(files),
+		VideoCount:             videoCount,
+		TotalBytes:             totalBytes,
+		AllDetectedEpisodes:    allDetected,
+		MatchedMissingEpisodes: matchedMissing,
+		MatchedMissingCount:    len(matchedMissing),
+		Files:                  files,
+	}
+}
+
+func extractDirectorySeason(dir string) (int, bool) {
+	if strings.TrimSpace(dir) == "" {
+		return 0, false
+	}
+	norm := strings.ReplaceAll(dir, "\\", "/")
+	parts := strings.Split(norm, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" {
+			continue
+		}
+		if markers := extractExplicitFilenameSeasons(seg); len(markers) > 0 {
+			return markers[len(markers)-1].season, true
+		}
+	}
+	return 0, false
+}
+
+// detectPathEpisodeKeys extends detectFilenameEpisodeKeys to support parent
+// directories carrying explicit season numbers paired with bare or EP/CN
+// episode filenames (e.g. "Season 2/05.mkv", "S02/EP05.mkv", "第2季/第05集.mkv").
+func detectPathEpisodeKeys(filePath string, defaultSeason int) []string {
+	if defaultSeason < 0 || defaultSeason > maxPreviewSeason {
+		defaultSeason = 1
+	}
+	norm := strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/")
+	dir := ""
+	baseName := norm
+	if idx := strings.LastIndex(norm, "/"); idx >= 0 {
+		dir = norm[:idx]
+		baseName = norm[idx+1:]
+	}
+
+	effectiveSeason := defaultSeason
+	hasDirSeason := false
+	if dirSeason, ok := extractDirectorySeason(dir); ok {
+		effectiveSeason = dirSeason
+		hasDirSeason = true
+	}
+
+	if keys := detectFilenameEpisodeKeys(baseName, effectiveSeason); len(keys) > 0 {
+		return keys
+	}
+
+	stem := strings.TrimSpace(strings.TrimSuffix(baseName, path.Ext(baseName)))
+	if stem == "" {
+		return []string{}
+	}
+
+	parseRange := func(firstStr, lastStr string) []string {
+		first, err1 := strconv.Atoi(firstStr)
+		if err1 != nil || first < 1 || first > maxPreviewEpisode {
+			return []string{}
+		}
+		last := first
+		if lastStr != "" {
+			v, err2 := strconv.Atoi(lastStr)
+			if err2 != nil || v < first || v > maxPreviewEpisode {
+				return []string{}
+			}
+			last = v
+		}
+		count := last - first + 1
+		if count < 1 || count > maxPreviewRangeSpan {
+			return []string{}
+		}
+		out := make([]string, 0, count)
+		for ep := first; ep <= last; ep++ {
+			out = append(out, formatEpisodeKey(effectiveSeason, ep))
+		}
+		return sortEpisodeKeys(out)
+	}
+
+	if m := rePureEpisodeStem.FindStringSubmatch(stem); len(m) > 0 {
+		return parseRange(m[1], m[2])
+	}
+	if hasDirSeason {
+		if m := reLeadingEpisodeStem.FindStringSubmatch(stem); len(m) > 0 {
+			sep := m[3]
+			rest := m[4]
+			// Avoid matching audio/version decimals such as "5.1" or "2.0".
+			if sep == "." && reDecimalSuffix.MatchString(rest) {
+				return []string{}
+			}
+			return parseRange(m[1], m[2])
+		}
+	}
+	return []string{}
+}
+
+func preview115(
+	shareTitle string,
+	shareState int,
+	shareStateLabel string,
+	validateStatus string,
+	validateMessage string,
+	rawFiles []share115.File,
+	missingSet map[string]bool,
+	defaultSeason int,
+) PreviewResult {
+	files := make([]PreviewFile, 0, len(rawFiles))
+	allDetected := make([]string, 0, len(rawFiles))
+	matchedMissing := make([]string, 0, len(missingSet))
+	var totalBytes int64
+	videoCount := 0
+
+	for _, rf := range rawFiles {
+		name := strings.TrimSpace(rf.Name)
+		if name == "" {
+			continue
+		}
+		filePath := strings.TrimSpace(rf.Path)
+		if filePath == "" {
+			filePath = name
+		}
+		ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rf.Extension), "."))
+		if ext == "" {
+			ext = strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
+		}
+		size := rf.Size
+		if size < 0 {
+			size = 0
+		}
+		isVideo := videoExtensions[ext]
+		isSubtitle := subtitleExtensions[ext]
+		if isVideo {
+			videoCount++
+		}
+		totalBytes += size
+
+		var fileID *string
+		if id := strings.TrimSpace(rf.FileID); id != "" {
+			fileID = &id
+		}
+		var sha1Ptr *string
+		if h := strings.ToLower(strings.TrimSpace(rf.SHA1)); h != "" {
+			sha1Ptr = &h
+		}
+
+		detected := []string{}
+		if isVideo || isSubtitle {
+			detected = detectPathEpisodeKeys(filePath, defaultSeason)
+		}
+		if len(detected) > 0 {
+			allDetected = append(allDetected, detected...)
+		}
+		hitEpisodes := make([]string, 0, len(detected))
+		for _, key := range detected {
+			if missingSet[key] {
+				hitEpisodes = append(hitEpisodes, key)
+				matchedMissing = append(matchedMissing, key)
+			}
+		}
+
+		files = append(files, PreviewFile{
+			FileID:         fileID,
+			Name:           name,
+			Path:           filePath,
+			Size:           size,
+			Extension:      ext,
+			SHA1:           sha1Ptr,
+			IsVideo:        isVideo,
+			IsSubtitle:     isSubtitle,
+			Episodes:       detected,
+			HitEpisodes:    hitEpisodes,
+			MatchesMissing: len(hitEpisodes) > 0,
+		})
+	}
+
+	// Sort: matchesMissing DESC, isVideo DESC, path ASC, then assign 0-based index.
+	slices.SortStableFunc(files, func(a, b PreviewFile) int {
+		if a.MatchesMissing != b.MatchesMissing {
+			if a.MatchesMissing {
+				return -1
+			}
+			return 1
+		}
+		if a.IsVideo != b.IsVideo {
+			if a.IsVideo {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	for i := range files {
+		files[i].Index = i
+	}
+
+	allDetected = sortEpisodeKeys(allDetected)
+	matchedMissing = sortEpisodeKeys(matchedMissing)
+
+	ss := shareState
+	var vs *string
+	if strings.TrimSpace(validateStatus) != "" {
+		v := strings.TrimSpace(validateStatus)
+		vs = &v
+	}
+	var vm *string
+	if strings.TrimSpace(validateMessage) != "" {
+		v := strings.TrimSpace(validateMessage)
+		vm = &v
+	}
+
+	return PreviewResult{
+		Provider:               "115",
+		ShareTitle:             shareTitle,
+		ShareState:             &ss,
+		ShareStateLabel:        shareStateLabel,
+		ResultType:             "files",
+		ValidateStatus:         vs,
+		ValidateMessage:        vm,
 		FileCount:              len(files),
 		VideoCount:             videoCount,
 		TotalBytes:             totalBytes,

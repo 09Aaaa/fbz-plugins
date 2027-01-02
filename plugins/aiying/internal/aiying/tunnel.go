@@ -132,7 +132,7 @@ func startTunnel(parent context.Context, upstream *url.URL) (*tunnelState, error
 			err = copyAbridged(local, peer)
 			if ctx.Err() == nil {
 				if !errors.Is(err, resources.Unauthorized) {
-					err = resources.Failed
+					err = fmt.Errorf("%w: %w", resources.Failed, ErrTransientTransport)
 				}
 				state.report(err)
 			}

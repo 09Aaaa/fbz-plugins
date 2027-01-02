@@ -381,3 +381,134 @@ func TestDeleteSearchCacheAndResourceCacheMaxExpiryRetention(t *testing.T) {
 		t.Fatal("expected sibling k-keep to remain")
 	}
 }
+
+func TestPreviewCacheCRUDExpiryEvictionSanitizedAndRestart(t *testing.T) {
+	s, dir := openTest(t)
+	ctx := context.Background()
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	// Verify schema has no URL or passcode columns on preview_cache.
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(preview_cache)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		cols[name] = true
+	}
+	for _, wantCol := range []string{
+		"slug", "provider", "share_title", "share_state", "share_state_label",
+		"validate_status", "validate_message", "files_json", "created_at", "expires_at",
+	} {
+		if !cols[wantCol] {
+			t.Fatalf("preview_cache missing expected column %q (cols=%v)", wantCol, cols)
+		}
+	}
+	for _, forbiddenCol := range []string{"url", "full_url", "access_code", "receive_code", "share_code", "password"} {
+		if cols[forbiddenCol] {
+			t.Fatalf("preview_cache must not store sensitive column %q", forbiddenCol)
+		}
+	}
+
+	validEntry := CachedPreview{
+		Slug:            "aiying-115-valid",
+		Provider:        "115",
+		ShareTitle:      "三体 S02",
+		ShareState:      1,
+		ShareStateLabel: "正常",
+		ValidateStatus:  "valid",
+		ValidateMessage: "",
+		FilesJSON:       `[{"fileId":"101","name":"05.mkv","path":"Season 2/05.mkv","size":1024,"extension":"mkv","sha1":"abcdef"}]`,
+		CreatedAt:       base,
+		ExpiresAt:       base.Add(30 * time.Minute),
+	}
+	invalidEntry := CachedPreview{
+		Slug:            "aiying-115-dead",
+		Provider:        "115",
+		ShareTitle:      "Dead Share",
+		ShareState:      0,
+		ShareStateLabel: "已失效",
+		ValidateStatus:  "invalid",
+		ValidateMessage: "115 分享链接已失效或不存在",
+		FilesJSON:       "[]",
+		CreatedAt:       base,
+		ExpiresAt:       base.Add(60 * time.Minute),
+	}
+	if err := s.PutPreviewCache(ctx, validEntry, base); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutPreviewCache(ctx, invalidEntry, base); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok, err := s.GetPreviewCache(ctx, validEntry.Slug, base.Add(15*time.Minute))
+	if err != nil || !ok || got.Provider != "115" || got.ShareState != 1 || got.ValidateStatus != "valid" {
+		t.Fatalf("GetPreviewCache mismatch: got=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// Valid entry expires after 30m, while invalid entry stays cached until 60m.
+	if _, ok, err := s.GetPreviewCache(ctx, validEntry.Slug, base.Add(31*time.Minute)); err != nil || ok {
+		t.Fatalf("expected valid preview_cache entry to expire at +31m: ok=%v err=%v", ok, err)
+	}
+	gotDead, ok, err := s.GetPreviewCache(ctx, invalidEntry.Slug, base.Add(45*time.Minute))
+	if err != nil || !ok || gotDead.ValidateStatus != "invalid" || gotDead.ShareState != 0 {
+		t.Fatalf("expected invalid entry to remain at +45m: got=%+v ok=%v err=%v", gotDead, ok, err)
+	}
+
+	// Durability across WAL restart + DeletePreviewCache.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	if _, ok, err := reopened.GetPreviewCache(ctx, invalidEntry.Slug, base.Add(50*time.Minute)); err != nil || !ok {
+		t.Fatalf("preview_cache lost across restart: ok=%v err=%v", ok, err)
+	}
+	if err := reopened.DeletePreviewCache(ctx, invalidEntry.Slug); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := reopened.GetPreviewCache(ctx, invalidEntry.Slug, base.Add(50*time.Minute)); err != nil || ok {
+		t.Fatalf("DeletePreviewCache failed: ok=%v err=%v", ok, err)
+	}
+
+	// Bounded eviction keeps newest maxEntries rows.
+	for i := 0; i < 6; i++ {
+		ts := base.Add(time.Duration(i+1) * time.Minute)
+		if err := reopened.putPreviewCacheWithLimit(ctx, CachedPreview{
+			Slug:            fmt.Sprintf("prev-%02d", i),
+			Provider:        "115",
+			ShareTitle:      fmt.Sprintf("Title %d", i),
+			ShareState:      1,
+			ShareStateLabel: "正常",
+			ValidateStatus:  "valid",
+			ValidateMessage: "",
+			FilesJSON:       "[]",
+			CreatedAt:       ts,
+			ExpiresAt:       ts.Add(30 * time.Minute),
+		}, ts, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cnt, err := reopened.CountPreviewCache(ctx)
+	if err != nil || cnt != 3 {
+		t.Fatalf("expected 3 preview_cache rows after eviction, got %d err=%v", cnt, err)
+	}
+	if _, ok, _ := reopened.GetPreviewCache(ctx, "prev-00", base.Add(10*time.Minute)); ok {
+		t.Fatal("expected oldest prev-00 to be evicted")
+	}
+	if _, ok, _ := reopened.GetPreviewCache(ctx, "prev-05", base.Add(10*time.Minute)); !ok {
+		t.Fatal("expected newest prev-05 to remain")
+	}
+}

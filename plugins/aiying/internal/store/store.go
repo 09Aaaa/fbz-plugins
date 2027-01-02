@@ -54,6 +54,19 @@ type CachedSearch struct {
 	ExpiresAt time.Time
 }
 
+type CachedPreview struct {
+	Slug            string
+	Provider        string
+	ShareTitle      string
+	ShareState      int
+	ShareStateLabel string
+	ValidateStatus  string
+	ValidateMessage string
+	FilesJSON       string
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+}
+
 func Open(dir string) (*Store, error) {
 	absolute, err := filepath.Abs(dir)
 	if err != nil {
@@ -139,6 +152,20 @@ CREATE TABLE IF NOT EXISTS search_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_search_cache_created ON search_cache(created_at);
+CREATE TABLE IF NOT EXISTS preview_cache (
+  slug TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  share_title TEXT NOT NULL,
+  share_state INTEGER NOT NULL,
+  share_state_label TEXT NOT NULL,
+  validate_status TEXT NOT NULL,
+  validate_message TEXT NOT NULL,
+  files_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_preview_cache_expires ON preview_cache(expires_at);
+CREATE INDEX IF NOT EXISTS idx_preview_cache_created ON preview_cache(created_at);
 `
 
 func (s *Store) LoadQuota(ctx context.Context) (aiying.Snapshot, time.Time, error) {
@@ -437,5 +464,122 @@ func (s *Store) DeleteSearchCache(ctx context.Context, cacheKey string) error {
 func (s *Store) CountSearchCache(ctx context.Context) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM search_cache`).Scan(&count)
+	return count, err
+}
+
+func (s *Store) PutPreviewCache(ctx context.Context, entry CachedPreview, now time.Time) error {
+	return s.putPreviewCacheWithLimit(ctx, entry, now, MaxCacheEntries)
+}
+
+func (s *Store) putPreviewCacheWithLimit(ctx context.Context, entry CachedPreview, now time.Time, maxEntries int) error {
+	if entry.Slug == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if maxEntries <= 0 {
+		maxEntries = MaxCacheEntries
+	}
+	created := entry.CreatedAt
+	if created.IsZero() {
+		created = now
+	}
+	expires := entry.ExpiresAt
+	if expires.IsZero() {
+		expires = created.Add(30 * time.Minute)
+	}
+	filesJSON := entry.FilesJSON
+	if filesJSON == "" {
+		filesJSON = "[]"
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM preview_cache WHERE expires_at <= ?`, now.Unix()); err != nil {
+		return err
+	}
+
+	const upsertSQL = `
+INSERT INTO preview_cache (
+  slug, provider, share_title, share_state, share_state_label,
+  validate_status, validate_message, files_json, created_at, expires_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(slug) DO UPDATE SET
+  provider=excluded.provider,
+  share_title=excluded.share_title,
+  share_state=excluded.share_state,
+  share_state_label=excluded.share_state_label,
+  validate_status=excluded.validate_status,
+  validate_message=excluded.validate_message,
+  files_json=excluded.files_json,
+  created_at=excluded.created_at,
+  expires_at=excluded.expires_at`
+
+	if _, err := tx.ExecContext(ctx, upsertSQL,
+		entry.Slug, entry.Provider, entry.ShareTitle, entry.ShareState, entry.ShareStateLabel,
+		entry.ValidateStatus, entry.ValidateMessage, filesJSON, created.Unix(), expires.Unix(),
+	); err != nil {
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM preview_cache WHERE slug IN (
+		SELECT slug FROM preview_cache
+		ORDER BY created_at DESC, slug DESC
+		LIMIT -1 OFFSET ?
+	)`, maxEntries); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) GetPreviewCache(ctx context.Context, slug string, now time.Time) (CachedPreview, bool, error) {
+	if slug == "" {
+		return CachedPreview{}, false, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var entry CachedPreview
+	var createdUnix, expiresUnix int64
+	err := s.db.QueryRowContext(ctx, `SELECT
+		slug, provider, share_title, share_state, share_state_label,
+		validate_status, validate_message, files_json, created_at, expires_at
+		FROM preview_cache WHERE slug = ?`, slug).Scan(
+		&entry.Slug, &entry.Provider, &entry.ShareTitle, &entry.ShareState, &entry.ShareStateLabel,
+		&entry.ValidateStatus, &entry.ValidateMessage, &entry.FilesJSON,
+		&createdUnix, &expiresUnix,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CachedPreview{}, false, nil
+	}
+	if err != nil {
+		return CachedPreview{}, false, err
+	}
+	entry.CreatedAt = time.Unix(createdUnix, 0).UTC()
+	entry.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
+	if expiresUnix <= now.Unix() {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM preview_cache WHERE slug = ? AND expires_at <= ?`, slug, now.Unix())
+		return CachedPreview{}, false, nil
+	}
+	return entry, true, nil
+}
+
+func (s *Store) DeletePreviewCache(ctx context.Context, slug string) error {
+	if slug == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM preview_cache WHERE slug = ?`, slug)
+	return err
+}
+
+func (s *Store) CountPreviewCache(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM preview_cache`).Scan(&count)
 	return count, err
 }
