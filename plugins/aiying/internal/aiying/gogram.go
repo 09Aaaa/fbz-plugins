@@ -414,10 +414,12 @@ func openGogram(ctx context.Context, cfg Config) (*gogramConversation, error) {
 }
 
 type gogramConversation struct {
-	client  *telegramClient
-	peer    *tg.InputPeerUser
-	onClose func(*gogramConversation)
-	broken  atomic.Bool
+	client      *telegramClient
+	peer        *tg.InputPeerUser
+	onClose     func(*gogramConversation)
+	broken      atomic.Bool
+	sendRPC     func(context.Context, *tg.MessagesSendMessageParams) (any, error)
+	isConnected func() bool
 }
 
 // The connection belongs to GogramConnections; returning a healthy conversation
@@ -450,6 +452,40 @@ func (c *gogramConversation) Send(ctx context.Context, text string) (int32, erro
 	return c.SendWithRandomID(ctx, text, id)
 }
 
+func extractSentMessageID(value any, randomID int64, text string) int32 {
+	var updates []tg.Update
+	switch message := value.(type) {
+	case *tg.UpdateShortSentMessage:
+		if message != nil && message.ID > 0 {
+			return message.ID
+		}
+		return 0
+	case *tg.UpdatesObj:
+		if message != nil {
+			updates = message.Updates
+		}
+	case *tg.UpdatesCombined:
+		if message != nil {
+			updates = message.Updates
+		}
+	case *tg.UpdateShort:
+		if message != nil {
+			updates = []tg.Update{message.Update}
+		}
+	}
+	for _, update := range updates {
+		if sent, ok := update.(*tg.UpdateMessageID); ok && sent.RandomID == randomID && sent.ID > 0 {
+			return sent.ID
+		}
+		if sent, ok := update.(*tg.UpdateNewMessage); ok {
+			if m, ok := sent.Message.(*tg.MessageObj); ok && m.Out && m.Message == text && m.ID > 0 {
+				return m.ID
+			}
+		}
+	}
+	return 0
+}
+
 func (c *gogramConversation) SendWithRandomID(ctx context.Context, text string, id int64) (int32, error) {
 	if unsafeSearch.MatchString(text) || strings.ContainsAny(text, "\r\n\x00") {
 		return 0, resources.NoMatch
@@ -461,7 +497,11 @@ func (c *gogramConversation) SendWithRandomID(ctx context.Context, text string, 
 			return 0, err
 		}
 	}
-	if c.broken.Load() || !c.client.IsConnected() {
+	connected := c.isConnected
+	if connected == nil {
+		connected = c.client.IsConnected
+	}
+	if c.broken.Load() || !connected() {
 		c.broken.Store(true)
 		return 0, fmt.Errorf("%w: %w", resources.Failed, ErrPreSendDisconnected)
 	}
@@ -474,35 +514,31 @@ func (c *gogramConversation) SendWithRandomID(ctx context.Context, text string, 
 	}
 	request, cancel := c.client.requestContext(ctx)
 	defer cancel()
-	value, err := c.client.MakeRequestCtx(request, &tg.MessagesSendMessageParams{
+	params := &tg.MessagesSendMessageParams{
 		Peer: c.peer, Message: text, RandomID: id, NoWebpage: true,
-	})
-	if err = c.client.requestError(err); err != nil {
-		if isTransientTransportError(err) || errors.Is(err, resources.Unauthorized) || errors.Is(err, resources.Failed) {
+	}
+	var value any
+	var rpcErr error
+	if c.sendRPC != nil {
+		value, rpcErr = c.sendRPC(request, params)
+	} else {
+		value, rpcErr = c.client.MakeRequestCtx(request, params)
+	}
+	// Parse positive msgID from the SDK response BEFORE inspecting tunnel EOF,
+	// so a post-response tunnel close never overwrites a delivered ID with 0 + EOF.
+	sentID := extractSentMessageID(value, id, text)
+	mappedErr := c.client.requestError(rpcErr)
+	if mappedErr != nil {
+		if isTransientTransportError(mappedErr) || errors.Is(mappedErr, resources.Unauthorized) || errors.Is(mappedErr, resources.Failed) {
 			c.broken.Store(true)
 		}
-		return 0, err
-	}
-	var updates []tg.Update
-	switch message := value.(type) {
-	case *tg.UpdateShortSentMessage:
-		return message.ID, nil
-	case *tg.UpdatesObj:
-		updates = message.Updates
-	case *tg.UpdatesCombined:
-		updates = message.Updates
-	case *tg.UpdateShort:
-		updates = []tg.Update{message.Update}
-	}
-	for _, update := range updates {
-		if sent, ok := update.(*tg.UpdateMessageID); ok && sent.RandomID == id {
-			return sent.ID, nil
+		if sentID > 0 {
+			return sentID, mappedErr
 		}
-		if sent, ok := update.(*tg.UpdateNewMessage); ok {
-			if m, ok := sent.Message.(*tg.MessageObj); ok && m.Out && m.Message == text {
-				return m.ID, nil
-			}
-		}
+		return 0, mappedErr
+	}
+	if sentID > 0 {
+		return sentID, nil
 	}
 	return 0, resources.Failed
 }

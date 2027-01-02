@@ -179,13 +179,12 @@ func (c config) telegram(ctx context.Context) (aiying.Config, error) {
 	if timeout > maxSearchTimeout {
 		timeout = maxSearchTimeout
 	}
+	// Reject callers whose own HTTP budget is already <= syncBudgetReserve,
+	// but do NOT trim the shared singleflight tgCfg.Timeout down to a single
+	// short-deadline initiator; live waiter deadlines are enforced dynamically.
 	if deadline, ok := ctx.Deadline(); ok {
-		allowed := time.Until(deadline) - syncBudgetReserve
-		if allowed <= 0 {
+		if time.Until(deadline) <= syncBudgetReserve {
 			return aiying.Config{}, context.DeadlineExceeded
-		}
-		if timeout > allowed {
-			timeout = allowed
 		}
 	}
 	return aiying.Config{

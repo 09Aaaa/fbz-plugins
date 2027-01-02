@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -998,6 +999,98 @@ func TestSearchOpenSlowLeavesInsufficientDeadlineNoQuotaOrSend(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"stage":"open_deadline_guard"`) {
 		t.Fatalf("expected open_deadline_guard warn log, got %s", logs.String())
+	}
+}
+
+func TestSearchReconnectInsufficientDeadlineSkipsRetryAndRollsBackPreAccounting(t *testing.T) {
+	var opens, sends atomic.Int32
+	var logs bytes.Buffer
+	var lastSaved Snapshot
+	e := NewEngine(func(context.Context, Config) (Conversation, error) {
+		n := opens.Add(1)
+		if n == 2 {
+			// Slow reconnect consumes remaining margin below 6s.
+			time.Sleep(350 * time.Millisecond)
+		}
+		return &fakeConversation{
+			onSend: func(context.Context) error {
+				sends.Add(1)
+				if n == 1 {
+					return ErrPreSendDisconnected
+				}
+				return nil
+			},
+			messages: []Message{{ID: 11, Text: "Show https://115.com/s/never"}},
+		}, nil
+	})
+	e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+	e.SetQuotaRecorder(func(_ context.Context, snap Snapshot, _ time.Time) error {
+		lastSaved = snap
+		return nil
+	})
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 6200*time.Millisecond)
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.Timeout = 10 * time.Second
+	_, err := e.Search(parentCtx, cfg, resources.Query{Title: "RetryBudget", MediaType: "tv", TMDBID: 902})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded when reconnect leaves <6s, got %v", err)
+	}
+	state, _ := e.Status()
+	if opens.Load() != 2 || sends.Load() != 1 || state.Queries != 0 || lastSaved.Queries != 0 {
+		t.Fatalf("expected 2 opens, 1 pre-send fail (0 retry sends), and rolled-back queries=0; got opens=%d sends=%d memQueries=%d savedQueries=%d",
+			opens.Load(), sends.Load(), state.Queries, lastSaved.Queries)
+	}
+	if !strings.Contains(logs.String(), `"stage":"retry_deadline_guard"`) {
+		t.Fatalf("expected retry_deadline_guard warn log, got %s", logs.String())
+	}
+}
+
+func TestGogramSendPositiveIDPreservedAcrossTunnelEOFAndNoRetry(t *testing.T) {
+	newConvWithPostSendEOF := func() *gogramConversation {
+		tctx, tcancel := context.WithCancel(context.Background())
+		fctx, ffail := context.WithCancelCause(tctx)
+		done := make(chan struct{})
+		close(done)
+		tunnel := &tunnelState{stop: tcancel, failure: fctx, fail: ffail}
+		return &gogramConversation{
+			client: &telegramClient{
+				tunnel:      tunnel,
+				connectDone: done,
+			},
+			peer:        &tg.InputPeerUser{UserID: 999, AccessHash: 1},
+			isConnected: func() bool { return true },
+			sendRPC: func(context.Context, *tg.MessagesSendMessageParams) (any, error) {
+				// Simulate tunnel EOF right after the SDK received ID=10.
+				tunnel.report(fmt.Errorf("%w: %w", resources.Failed, ErrTransientTransport))
+				return &tg.UpdateShortSentMessage{ID: 10}, nil
+			},
+		}
+	}
+
+	// 1. Direct SendWithRandomID preserves positive msgID=10 even when tunnel hit EOF.
+	conv := newConvWithPostSendEOF()
+	id, err := conv.SendWithRandomID(context.Background(), "Severance", 12345)
+	if id != 10 || err == nil || !conv.broken.Load() {
+		t.Fatalf("expected positive id=10 with broken=true on post-response tunnel EOF, got id=%d err=%v broken=%v", id, err, conv.broken.Load())
+	}
+	conv.client.tunnel.stop()
+
+	// 2. Engine.Search must NOT retry Send() when positive msgID=10 was returned before tunnel EOF.
+	var opens atomic.Int32
+	e := NewEngine(func(context.Context, Config) (Conversation, error) {
+		opens.Add(1)
+		c := newConvWithPostSendEOF()
+		c.onClose = func(gc *gogramConversation) { gc.client.tunnel.stop() }
+		return c, nil
+	})
+	if _, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Severance", MediaType: "tv", TMDBID: 903}); err == nil {
+		t.Fatal("expected error after post-send tunnel EOF")
+	}
+	if opens.Load() != 1 {
+		t.Fatalf("Engine must NOT retry when Send returned positive ID=10 + tunnel EOF; got opens=%d", opens.Load())
 	}
 }
 

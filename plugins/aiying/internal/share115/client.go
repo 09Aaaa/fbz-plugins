@@ -361,6 +361,10 @@ func (c *Client) Snapshot(ctx context.Context, shareCode, receiveCode string) (S
 						Files:      []File{},
 					}, nil
 				}
+			} else if !IsValidShareState(page.shareState) {
+				// Share transitioned to non-valid state on a subsequent page or
+				// subdirectory; discard collected files and fail as invalid share.
+				return Snapshot{}, fmt.Errorf("%w: share_state=%d", ErrShareInvalid, page.shareState)
 			}
 
 			for _, raw := range page.list {

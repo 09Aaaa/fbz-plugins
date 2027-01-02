@@ -436,8 +436,8 @@ func TestSearchContractTaggingRankingBudgetAndUnlock(t *testing.T) {
 	if fs.lastCfg.Proxy != "http://127.0.0.1:7890" {
 		t.Fatalf("did not reuse _proxyUrl: got %q", fs.lastCfg.Proxy)
 	}
-	if fs.lastCfg.Timeout <= 5*time.Second || fs.lastCfg.Timeout > 7*time.Second {
-		t.Fatalf("expected search timeout trimmed to remaining-3s (~7s), got %v", fs.lastCfg.Timeout)
+	if fs.lastCfg.Timeout != 23*time.Second {
+		t.Fatalf("expected full configured search timeout 23s (never pre-trimmed by caller A), got %v", fs.lastCfg.Timeout)
 	}
 
 	// Without deadline, search_timeout_seconds=27 is clamped to <= 23s (use refresh:true to bypass search_cache).
@@ -2985,7 +2985,7 @@ func TestPreviewCacheSkipsWriteWhenMetadataContainsShareOrPasscode(t *testing.T)
 			wantCached: false,
 		},
 		{
-			name:       "short 2-char passcode bounded match skips cache",
+			name:       "short 2-char passcode substring match skips cache",
 			slug:       "slug-leak-short-pwd",
 			shareCode:  "shareCode55",
 			accessCode: "a9",
@@ -2993,7 +2993,7 @@ func TestPreviewCacheSkipsWriteWhenMetadataContainsShareOrPasscode(t *testing.T)
 				ShareTitle: "Clean",
 				ShareState: 1,
 				Files: []share115.File{
-					{FileID: "5", Name: "ep_a9.mkv", Path: "ep_a9.mkv", Size: 1000, Extension: "mkv"},
+					{FileID: "5", Name: "PasswordA9.mkv", Path: "PasswordA9.mkv", Size: 1000, Extension: "mkv"},
 				},
 			},
 			wantCached: false,
@@ -3222,20 +3222,20 @@ func TestSearchSingleflightDeadlineIsolationAndSoleWaiterEviction(t *testing.T) 
 	defer cancelA()
 
 	var okA, okB bool
-	var respB ActionResponse
+	var resB flightResult
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		_, okA = g.Do(ctxA, "k-iso", 5*time.Second, func(workCtx context.Context) ActionResponse {
+		_, okA = g.Do(ctxA, "k-iso", 5*time.Second, func(workCtx context.Context) flightResult {
 			runs.Add(1)
 			close(started)
 			select {
 			case <-release:
-				return okResponse(map[string]any{"value": "ok"})
+				return flightResult{resp: okResponse(map[string]any{"value": "ok"})}
 			case <-workCtx.Done():
-				return errResponse("timeout", "work canceled")
+				return flightResult{resp: errResponse("timeout", "work canceled")}
 			}
 		}, nil)
 	}()
@@ -3243,9 +3243,9 @@ func TestSearchSingleflightDeadlineIsolationAndSoleWaiterEviction(t *testing.T) 
 
 	go func() {
 		defer wg.Done()
-		respB, okB = g.Do(context.Background(), "k-iso", 5*time.Second, func(context.Context) ActionResponse {
+		resB, okB = g.Do(context.Background(), "k-iso", 5*time.Second, func(context.Context) flightResult {
 			runs.Add(1)
-			return okResponse(map[string]any{"value": "unexpected"})
+			return flightResult{resp: okResponse(map[string]any{"value": "unexpected"})}
 		}, nil)
 	}()
 
@@ -3257,8 +3257,8 @@ func TestSearchSingleflightDeadlineIsolationAndSoleWaiterEviction(t *testing.T) 
 	if okA {
 		t.Fatal("expected Caller A with 40ms deadline to exit on ctx.Done()")
 	}
-	if !okB || !respB.OK || runs.Load() != 1 {
-		t.Fatalf("Caller B should succeed with isolated workCtx (runs=%d okB=%v respB=%+v)", runs.Load(), okB, respB)
+	if !okB || !resB.resp.OK || runs.Load() != 1 {
+		t.Fatalf("Caller B should succeed with isolated workCtx (runs=%d okB=%v respB=%+v)", runs.Load(), okB, resB.resp)
 	}
 
 	// (b) Sole waiter cancels -> map entry is atomically evicted so Caller C immediately
@@ -3270,14 +3270,14 @@ func TestSearchSingleflightDeadlineIsolationAndSoleWaiterEviction(t *testing.T) 
 	ctxSole, cancelSole := context.WithCancel(context.Background())
 	soleDone := make(chan bool, 1)
 	go func() {
-		_, ok := g.Do(ctxSole, "k-evict", 5*time.Second, func(workCtx context.Context) ActionResponse {
+		_, ok := g.Do(ctxSole, "k-evict", 5*time.Second, func(workCtx context.Context) flightResult {
 			soleRuns.Add(1)
 			close(startedSole)
 			<-workCtx.Done()
 			close(workCanceled)
 			// Delay goroutine exit to prove eviction happened atomically on cancel, not in defer!
 			time.Sleep(150 * time.Millisecond)
-			return errResponse("timeout", "stale")
+			return flightResult{resp: errResponse("timeout", "stale")}
 		}, nil)
 		soleDone <- ok
 	}()
@@ -3289,12 +3289,236 @@ func TestSearchSingleflightDeadlineIsolationAndSoleWaiterEviction(t *testing.T) 
 	<-workCanceled
 
 	// Immediately start Caller C while the old goroutine is still sleeping in its cleanup.
-	respC, okC := g.Do(context.Background(), "k-evict", 5*time.Second, func(context.Context) ActionResponse {
+	resC, okC := g.Do(context.Background(), "k-evict", 5*time.Second, func(context.Context) flightResult {
 		soleRuns.Add(1)
-		return okResponse(map[string]any{"fresh": true})
+		return flightResult{resp: okResponse(map[string]any{"fresh": true})}
 	}, nil)
-	if !okC || !respC.OK || soleRuns.Load() != 2 {
-		t.Fatalf("Caller C should launch a fresh execution after sole waiter eviction: okC=%v respC=%+v runs=%d", okC, respC, soleRuns.Load())
+	if !okC || !resC.resp.OK || soleRuns.Load() != 2 {
+		t.Fatalf("Caller C should launch a fresh execution after sole waiter eviction: okC=%v respC=%+v runs=%d", okC, resC.resp, soleRuns.Load())
+	}
+
+	// (c) Expired workCtx under g.mu (short 10ms budget + slow fn unwind) must be
+	// evicted and replaced so late-arriving Caller D launches a fresh execution.
+	expStarted := make(chan struct{})
+	expExpired := make(chan struct{})
+	var expRuns atomic.Int32
+	expADone := make(chan struct{})
+	go func() {
+		defer close(expADone)
+		_, _ = g.Do(context.Background(), "k-expired-budget", 10*time.Millisecond, func(workCtx context.Context) flightResult {
+			expRuns.Add(1)
+			close(expStarted)
+			<-workCtx.Done()
+			close(expExpired)
+			time.Sleep(150 * time.Millisecond)
+			return flightResult{resp: errResponse("timeout", "old expired flight")}
+		}, nil)
+	}()
+	<-expStarted
+	<-expExpired
+
+	resD, okD := g.Do(context.Background(), "k-expired-budget", 5*time.Second, func(context.Context) flightResult {
+		expRuns.Add(1)
+		return flightResult{resp: okResponse(map[string]any{"fresh": true})}
+	}, nil)
+	if !okD || !resD.resp.OK || expRuns.Load() != 2 {
+		t.Fatalf("Caller D should replace expired workCtx flight with fresh run: okD=%v resD=%+v runs=%d", okD, resD, expRuns.Load())
+	}
+	<-expADone
+}
+
+type deadlineAwareSearcher struct {
+	calls        atomic.Int32
+	started      chan struct{}
+	release      chan struct{}
+	seenTimeout  atomic.Int64
+	seenLatestMs atomic.Int64
+}
+
+func (d *deadlineAwareSearcher) Search(ctx context.Context, cfg aiying.Config, q resources.Query) (aiying.SearchResult, error) {
+	if d.calls.Add(1) == 1 {
+		d.seenTimeout.Store(int64(cfg.Timeout))
+		close(d.started)
+	}
+	select {
+	case <-d.release:
+		if dl, ok := aiying.LatestDeadline(ctx); ok {
+			d.seenLatestMs.Store(time.Until(dl).Milliseconds())
+		}
+		return aiying.SearchResult{
+			Candidates: []aiying.Candidate{{
+				Kind:  "115",
+				Title: q.Title + " 4K",
+				URL:   "https://115cdn.com/s/notrim1",
+			}},
+			Complete: true,
+		}, nil
+	case <-ctx.Done():
+		return aiying.SearchResult{}, ctx.Err()
+	}
+}
+
+func (d *deadlineAwareSearcher) Status() (aiying.Snapshot, bool) { return aiying.Snapshot{}, false }
+
+func TestSearchSingleflightDoesNotTrimTimeoutByShortCallerA(t *testing.T) {
+	ds := &deadlineAwareSearcher{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	svc, _ := newTestService(t, ds)
+	cfg := validConfigMap(nil)
+
+	// Caller A starts with a 7s deadline (which previously would trim tgCfg.Timeout to 4s!).
+	// We cancel A early to simulate TG returning after A's deadline while B (28s) stays live.
+	ctxA, cancelA := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancelA()
+	ctxB, cancelB := context.WithTimeout(context.Background(), 28*time.Second)
+	defer cancelB()
+
+	var resA, resB map[string]any
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		resA = invokeJSONCtx(t, ctxA, svc, fbz.Invocation{Config: cfg}, map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-a"},
+			"payload": map[string]any{"mediaType": "tv", "tmdbId": 93001, "title": "Untrimmed Show"},
+		})
+	}()
+	<-ds.started
+
+	go func() {
+		defer wg.Done()
+		resB = invokeJSONCtx(t, ctxB, svc, fbz.Invocation{Config: cfg}, map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-b"},
+			"payload": map[string]any{"mediaType": "tv", "tmdbId": 93001, "title": "Untrimmed Show"},
+		})
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancelA() // A expires/cancels first while B (28s) remains waiting.
+	time.Sleep(30 * time.Millisecond)
+	close(ds.release)
+	wg.Wait()
+
+	if ds.calls.Load() != 1 {
+		t.Fatalf("expected single TG call without double-charging, got %d", ds.calls.Load())
+	}
+	if time.Duration(ds.seenTimeout.Load()) != 23*time.Second {
+		t.Fatalf("tgCfg.Timeout was trimmed by Caller A: got %v, want 23s", time.Duration(ds.seenTimeout.Load()))
+	}
+	if ds.seenLatestMs.Load() < 20000 {
+		t.Fatalf("LatestDeadline did not reflect surviving Caller B (28s), got %dms", ds.seenLatestMs.Load())
+	}
+	if resA["ok"] != false || resA["errorCode"] != "timeout" {
+		t.Fatalf("Caller A expected timeout, got %+v", resA)
+	}
+	if resB["ok"] != true || resB["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("Caller B expected ok=true, got %+v", resB)
+	}
+}
+
+func TestSearchSingleflightConcurrentRefreshNeverReturnsCachedTrue(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{
+		results: []aiying.Candidate{{
+			Kind:  "115",
+			Title: "Fresh Show 4K",
+			URL:   "https://115cdn.com/s/freshlive1",
+		}},
+	}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+	cfg := validConfigMap(nil)
+
+	cacheKey := buildSearchCacheKey("tv", 94001, "ayclub_bot", true, 3, 50, 0, nil, "Refresh Race")
+
+	// Seed a cached search entry so a non-refresh flight returns fromCache=true.
+	if err := svc.db.PutResources(context.Background(), []store.CachedResource{{
+		Slug:      "slug-cached-94001",
+		Kind:      "115",
+		PanType:   "115",
+		URL:       "https://115cdn.com/s/cached94001",
+		Title:     "Cached Show",
+		MediaType: "tv",
+		TMDBID:    94001,
+		CreatedAt: now,
+		ExpiresAt: now.Add(24 * time.Hour),
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	rawCached, _ := json.Marshal([]SearchItem{{
+		Slug:            "slug-cached-94001",
+		Title:           "Cached Show",
+		PanType:         "115",
+		ValidateStatus:  "pending",
+		CanPreviewFiles: true,
+	}})
+	if err := svc.db.PutSearchCache(context.Background(), store.CachedSearch{
+		CacheKey:  cacheKey,
+		MediaType: "tv",
+		TMDBID:    "94001",
+		ItemsJSON: string(rawCached),
+		Total:     1,
+		CreatedAt: now,
+		ExpiresAt: now.Add(24 * time.Hour),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an active non-refresh flight on cacheKey that is about to finish with fromCache=true.
+	nonRefreshStarted := make(chan struct{})
+	releaseNonRefresh := make(chan struct{})
+	nonRefreshDone := make(chan flightResult, 1)
+	go func() {
+		res, _ := svc.flights.Do(context.Background(), cacheKey, 5*time.Second, func(workCtx context.Context) flightResult {
+			close(nonRefreshStarted)
+			<-releaseNonRefresh
+			cachedResp, ok := svc.lookupSearchCache(workCtx, cacheKey, "tv", 94001, 24*time.Hour, 72*time.Hour)
+			if !ok {
+				return flightResult{resp: errResponse("internal_error", "expected cache hit"), fromCache: false}
+			}
+			return flightResult{resp: cachedResp, fromCache: true}
+		}, nil)
+		nonRefreshDone <- res
+	}()
+	<-nonRefreshStarted
+
+	// Concurrently dispatch a refresh:true search for the same cacheKey!
+	refreshDone := make(chan map[string]any, 1)
+	go func() {
+		refreshDone <- invokeJSON(t, svc, cfg, map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-refresh"},
+			"payload": map[string]any{"mediaType": "tv", "tmdbId": 94001, "title": "Refresh Race", "refresh": true},
+		}, false, false)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	close(releaseNonRefresh)
+
+	nrRes := <-nonRefreshDone
+	rfRes := <-refreshDone
+
+	if !nrRes.fromCache || !nrRes.resp.OK {
+		t.Fatalf("expected non-refresh flight to return fromCache=true, got %+v", nrRes)
+	}
+	if rfRes["ok"] != true {
+		t.Fatalf("refresh search failed: %+v", rfRes)
+	}
+	rfData := rfRes["data"].(map[string]any)
+	if rfData["cached"] == true {
+		t.Fatalf("refresh:true request MUST NEVER return cached:true, got %+v", rfData)
+	}
+	if fs.calls != 1 {
+		t.Fatalf("refresh:true should have executed 1 live TG search on isolated live key, got calls=%d", fs.calls)
+	}
+	items := rfData["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["title"] != "Fresh Show 4K" {
+		t.Fatalf("refresh:true did not return fresh live items: %+v", items)
 	}
 }
 

@@ -538,3 +538,42 @@ func TestSnapshotNonValidShareStateStopsBFSAndReturnsEmptyFiles(t *testing.T) {
 		t.Fatalf("non-valid share_state must return empty files and stop BFS after 1 request, got files=%d hits=%d", len(snap.Files), hits.Load())
 	}
 }
+
+func TestSnapshotSecondPageNonValidShareStateDiscardsFilesAndReturnsInvalid(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offset := r.URL.Query().Get("offset")
+		w.Header().Set("Content-Type", "application/json")
+		if offset == "0" {
+			_, _ = w.Write([]byte(`{
+				"state": true,
+				"data": {
+					"count": 2,
+					"shareinfo": {"share_title": "MultiPage Pack", "share_state": 1},
+					"list": [
+						{"fc": "1", "fid": "1001", "n": "Show.S01E01.mkv", "s": 1000}
+					]
+				}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"state": true,
+			"data": {
+				"count": 2,
+				"shareinfo": {"share_title": "MultiPage Pack", "share_state": 5},
+				"list": []
+			}
+		}`))
+	}))
+	defer ts.Close()
+
+	c := newTestClient(ts)
+	c.pageLimit = 1
+	snap, err := c.Snapshot(context.Background(), "page2exp", "")
+	if !errors.Is(err, ErrShareInvalid) {
+		t.Fatalf("expected ErrShareInvalid when page 2 reports share_state=5, got err=%v snap=%+v", err, snap)
+	}
+	if len(snap.Files) != 0 {
+		t.Fatalf("expected page-1 files to be discarded on page-2 invalid share_state, got %d files", len(snap.Files))
+	}
+}

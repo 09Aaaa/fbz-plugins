@@ -540,34 +540,48 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		s.beforeFlight()
 	}
 
-	resp, completed := s.flights.Do(
-		ctx,
-		cacheKey,
-		defaultSearchFlightBudget,
-		func(workCtx context.Context) ActionResponse {
-			// Double-check search_cache inside the singleflight leader so a caller
-			// that missed the fast-path check right before an earlier leader saved
-			// cache does not burn a duplicate Telegram query.
-			if !payload.Refresh {
-				if cachedResp, ok := s.lookupSearchCache(workCtx, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL); ok {
-					return cachedResp
+	onPanic := func() ActionResponse {
+		if s.logger != nil {
+			s.logger.WarnContext(ctx, "Aiying search flight recovered from panic",
+				"stage", "singleflight_leader",
+				"error_code", "internal_error",
+				"reason", "recovered_panic",
+				"media_type", mediaType,
+				"tmdb_id", tmdbID,
+			)
+		}
+		return errResponse("internal_error", "爱影搜索内部异常，请稍后重试")
+	}
+
+	runFlight := func(flightKey string, bypassCache bool) (flightResult, bool) {
+		return s.flights.Do(
+			ctx,
+			flightKey,
+			defaultSearchFlightBudget,
+			func(workCtx context.Context) flightResult {
+				// Double-check search_cache inside the singleflight leader so a caller
+				// that missed the fast-path check right before an earlier leader saved
+				// cache does not burn a duplicate Telegram query.
+				if !bypassCache {
+					if cachedResp, ok := s.lookupSearchCache(workCtx, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL); ok {
+						return flightResult{resp: cachedResp, fromCache: true}
+					}
 				}
-			}
-			return s.executeLiveSearch(workCtx, cfg, tgCfg, q, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL)
-		},
-		func() ActionResponse {
-			if s.logger != nil {
-				s.logger.WarnContext(ctx, "Aiying search flight recovered from panic",
-					"stage", "singleflight_leader",
-					"error_code", "internal_error",
-					"reason", "recovered_panic",
-					"media_type", mediaType,
-					"tmdb_id", tmdbID,
-				)
-			}
-			return errResponse("internal_error", "爱影搜索内部异常，请稍后重试")
-		},
-	)
+				return flightResult{
+					resp:      s.executeLiveSearch(workCtx, cfg, tgCfg, q, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL),
+					fromCache: false,
+				}
+			},
+			onPanic,
+		)
+	}
+
+	res, completed := runFlight(cacheKey, payload.Refresh)
+	if completed && payload.Refresh && res.fromCache {
+		// Refresh caller joined a non-refresh flight that returned cached data;
+		// re-run on an isolated live key to bypass search_cache.
+		res, completed = runFlight("live|"+cacheKey, true)
+	}
 	if !completed {
 		if s.logger != nil {
 			s.logger.WarnContext(ctx, "Aiying search waiter canceled while coalesced flight in progress",
@@ -580,7 +594,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		}
 		return s.mapSearchError(resources.Timeout)
 	}
-	return resp
+	return res.resp
 }
 
 func (s *Service) executeLiveSearch(
@@ -1103,41 +1117,13 @@ func previewFieldContainsSensitive(field, lowerShareCode, lowerReceiveCode strin
 	if lowerShareCode != "" && strings.Contains(lower, lowerShareCode) {
 		return true
 	}
-	if lowerReceiveCode != "" {
-		if len(lowerReceiveCode) >= 3 {
-			if strings.Contains(lower, lowerReceiveCode) {
-				return true
-			}
-		} else if containsBoundedToken(lower, lowerReceiveCode) {
-			return true
-		}
+	if lowerReceiveCode != "" && strings.Contains(lower, lowerReceiveCode) {
+		return true
 	}
 	for _, marker := range previewSensitiveMarkers {
 		if strings.Contains(lower, marker) {
 			return true
 		}
-	}
-	return false
-}
-
-func containsBoundedToken(s, token string) bool {
-	if token == "" || len(token) > len(s) {
-		return false
-	}
-	offset := 0
-	for offset <= len(s)-len(token) {
-		idx := strings.Index(s[offset:], token)
-		if idx < 0 {
-			return false
-		}
-		start := offset + idx
-		end := start + len(token)
-		leftOK := start == 0 || !isASCIIAlphaNum(s[start-1])
-		rightOK := end == len(s) || !isASCIIAlphaNum(s[end])
-		if leftOK && rightOK {
-			return true
-		}
-		offset = start + 1
 	}
 	return false
 }
