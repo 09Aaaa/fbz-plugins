@@ -408,6 +408,12 @@ func TestErrorClassificationPriority(t *testing.T) {
 			wantErr: ErrRateLimited,
 		},
 		{
+			name:    "merged error and msg fields prioritize rate limit over invalid",
+			status:  200,
+			body:    `{"state":false,"error":"已失效","msg":"操作频繁"}`,
+			wantErr: ErrRateLimited,
+		},
+		{
 			name:    "errno 4100008 rate limited",
 			status:  200,
 			body:    `{"state":false,"errno":4100008,"error":"请完成安全验证"}`,
@@ -498,5 +504,37 @@ func TestSnapshotRespectsContextCancellation(t *testing.T) {
 	defer cancel()
 	if _, err := c.Snapshot(ctx, "slow1234", ""); !errors.Is(err, ErrUpstream) {
 		t.Fatalf("expected ErrUpstream on timeout, got %v", err)
+	}
+}
+
+func TestSnapshotNonValidShareStateStopsBFSAndReturnsEmptyFiles(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"state": true,
+			"data": {
+				"count": 2,
+				"shareinfo": {"share_title": "Expired Pack", "share_state": 5},
+				"list": [
+					{"fc": "0", "cid": "10", "n": "Season 1"},
+					{"fc": "1", "fid": "1001", "n": "01.mkv", "s": 1000}
+				]
+			}
+		}`))
+	}))
+	defer ts.Close()
+
+	c := newTestClient(ts)
+	snap, err := c.Snapshot(context.Background(), "exp12345", "")
+	if err != nil {
+		t.Fatalf("Snapshot returned unexpected error: %v", err)
+	}
+	if snap.ShareState != 5 || IsValidShareState(snap.ShareState) || ShareStateLabel(snap.ShareState) != "已过期" {
+		t.Fatalf("unexpected non-valid share_state metadata: %+v", snap)
+	}
+	if len(snap.Files) != 0 || hits.Load() != 1 {
+		t.Fatalf("non-valid share_state must return empty files and stop BFS after 1 request, got files=%d hits=%d", len(snap.Files), hits.Load())
 	}
 }

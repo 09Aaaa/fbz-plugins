@@ -37,14 +37,15 @@ type share115Snapshotter interface {
 }
 
 type Service struct {
-	db          *store.Store
-	search      searcher
-	engine      *aiying.Engine
-	connections *aiying.GogramConnections
-	share115    share115Snapshotter
-	flights     searchFlightGroup
-	now         func() time.Time
-	logger      *logx.Logger
+	db           *store.Store
+	search       searcher
+	engine       *aiying.Engine
+	connections  *aiying.GogramConnections
+	share115     share115Snapshotter
+	flights      searchFlightGroup
+	beforeFlight func()
+	now          func() time.Time
+	logger       *logx.Logger
 }
 
 func New(ctx context.Context, db *store.Store, logger *logx.Logger) (*Service, error) {
@@ -418,6 +419,56 @@ func normalizeSearchItemPreviewFlags(items []SearchItem) {
 	}
 }
 
+func (s *Service) lookupSearchCache(
+	ctx context.Context,
+	cacheKey string,
+	mediaType string,
+	tmdbID int,
+	hitTTL time.Duration,
+	emptyTTL time.Duration,
+) (ActionResponse, bool) {
+	if hitTTL <= 0 && emptyTTL <= 0 {
+		return ActionResponse{}, false
+	}
+	now := s.now()
+	entry, found, err := s.db.GetSearchCache(ctx, cacheKey, now)
+	if err != nil || !found {
+		return ActionResponse{}, false
+	}
+	var cachedItems []SearchItem
+	if json.Unmarshal([]byte(entry.ItemsJSON), &cachedItems) != nil || cachedItems == nil {
+		return ActionResponse{}, false
+	}
+	cacheAllowed := (len(cachedItems) > 0 && hitTTL > 0) || (len(cachedItems) == 0 && emptyTTL > 0)
+	if !cacheAllowed {
+		return ActionResponse{}, false
+	}
+	if len(cachedItems) > 0 {
+		slugs := make([]string, 0, len(cachedItems))
+		for _, item := range cachedItems {
+			slugs = append(slugs, item.Slug)
+		}
+		ok, err := s.db.HasAllResources(ctx, slugs, now)
+		if err != nil || !ok {
+			return ActionResponse{}, false
+		}
+	}
+	sanitizeSearchItems(cachedItems, tmdbID)
+	normalizeSearchItemPreviewFlags(cachedItems)
+	panCounts := map[string]int{}
+	for _, item := range cachedItems {
+		panCounts[item.PanType]++
+	}
+	return okResponse(map[string]any{
+		"mediaType": mediaType,
+		"tmdbId":    tmdbID,
+		"total":     len(cachedItems),
+		"items":     cachedItems,
+		"panCounts": panCounts,
+		"cached":    true,
+	}), true
+}
+
 func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actionRequest, noNetwork bool) ActionResponse {
 	var payload searchPayload
 	if len(req.Payload) > 0 && json.Unmarshal(req.Payload, &payload) != nil {
@@ -449,46 +500,14 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 
 	limit := aiying.NormalizeSearchLimit(int(payload.Limit), aiying.MaxSearchLimit)
 	maxPages := aiying.NormalizeMaxPages(int(cfg.MaxPages))
-	cacheKey := buildSearchCacheKey(mediaType, int(payload.TMDBID), cfg.botName(), cfg.EnableMagnet, maxPages, limit, int(payload.Season), payload.Episodes, payload.Title)
+	tmdbID := int(payload.TMDBID)
+	cacheKey := buildSearchCacheKey(mediaType, tmdbID, cfg.botName(), cfg.EnableMagnet, maxPages, limit, int(payload.Season), payload.Episodes, payload.Title)
 	hitTTL := time.Duration(cfg.SearchCacheTTLHours) * time.Hour
 	emptyTTL := time.Duration(cfg.EmptyCacheTTLHours) * time.Hour
 
-	if !payload.Refresh && (hitTTL > 0 || emptyTTL > 0) {
-		now := s.now()
-		if entry, found, err := s.db.GetSearchCache(ctx, cacheKey, now); err == nil && found {
-			var cachedItems []SearchItem
-			if json.Unmarshal([]byte(entry.ItemsJSON), &cachedItems) == nil && cachedItems != nil {
-				cacheAllowed := (len(cachedItems) > 0 && hitTTL > 0) || (len(cachedItems) == 0 && emptyTTL > 0)
-				if cacheAllowed {
-					valid := true
-					if len(cachedItems) > 0 {
-						slugs := make([]string, 0, len(cachedItems))
-						for _, item := range cachedItems {
-							slugs = append(slugs, item.Slug)
-						}
-						ok, err := s.db.HasAllResources(ctx, slugs, now)
-						if err != nil || !ok {
-							valid = false
-						}
-					}
-					if valid {
-						sanitizeSearchItems(cachedItems, int(payload.TMDBID))
-						normalizeSearchItemPreviewFlags(cachedItems)
-						panCounts := map[string]int{}
-						for _, item := range cachedItems {
-							panCounts[item.PanType]++
-						}
-						return okResponse(map[string]any{
-							"mediaType": mediaType,
-							"tmdbId":    int(payload.TMDBID),
-							"total":     len(cachedItems),
-							"items":     cachedItems,
-							"panCounts": panCounts,
-							"cached":    true,
-						})
-					}
-				}
-			}
+	if !payload.Refresh {
+		if cachedResp, ok := s.lookupSearchCache(ctx, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL); ok {
+			return cachedResp
 		}
 	}
 
@@ -500,7 +519,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 				"error_code", string(resources.Reason(err)),
 				"reason", "insufficient_request_budget",
 				"media_type", mediaType,
-				"tmdb_id", int(payload.TMDBID),
+				"tmdb_id", tmdbID,
 			)
 		}
 		return s.mapSearchError(resources.Reason(err))
@@ -509,7 +528,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 	q := resources.Query{
 		Title:           strings.TrimSpace(payload.Title),
 		MediaType:       mediaType,
-		TMDBID:          int(payload.TMDBID),
+		TMDBID:          tmdbID,
 		Year:            int(payload.Year),
 		Season:          int(payload.Season),
 		SeasonSpecified: int(payload.Season) > 0,
@@ -517,9 +536,38 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 		Limit:           limit,
 	}
 
-	resp, completed := s.flights.Do(ctx, cacheKey, func(flightCtx context.Context) ActionResponse {
-		return s.executeLiveSearch(flightCtx, cfg, tgCfg, q, cacheKey, mediaType, int(payload.TMDBID), hitTTL, emptyTTL)
-	})
+	if s.beforeFlight != nil {
+		s.beforeFlight()
+	}
+
+	resp, completed := s.flights.Do(
+		ctx,
+		cacheKey,
+		defaultSearchFlightBudget,
+		func(workCtx context.Context) ActionResponse {
+			// Double-check search_cache inside the singleflight leader so a caller
+			// that missed the fast-path check right before an earlier leader saved
+			// cache does not burn a duplicate Telegram query.
+			if !payload.Refresh {
+				if cachedResp, ok := s.lookupSearchCache(workCtx, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL); ok {
+					return cachedResp
+				}
+			}
+			return s.executeLiveSearch(workCtx, cfg, tgCfg, q, cacheKey, mediaType, tmdbID, hitTTL, emptyTTL)
+		},
+		func() ActionResponse {
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "Aiying search flight recovered from panic",
+					"stage", "singleflight_leader",
+					"error_code", "internal_error",
+					"reason", "recovered_panic",
+					"media_type", mediaType,
+					"tmdb_id", tmdbID,
+				)
+			}
+			return errResponse("internal_error", "爱影搜索内部异常，请稍后重试")
+		},
+	)
 	if !completed {
 		if s.logger != nil {
 			s.logger.WarnContext(ctx, "Aiying search waiter canceled while coalesced flight in progress",
@@ -527,7 +575,7 @@ func (s *Service) handleSearch(ctx context.Context, in fbz.Invocation, req actio
 				"error_code", string(resources.Timeout),
 				"reason", "waiter_context_done",
 				"media_type", mediaType,
-				"tmdb_id", int(payload.TMDBID),
+				"tmdb_id", tmdbID,
 			)
 		}
 		return s.mapSearchError(resources.Timeout)
@@ -855,12 +903,25 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 				if strings.TrimSpace(title) == "" {
 					title = fallbackTitle
 				}
+				status := cached.ValidateStatus
+				label := cached.ShareStateLabel
+				msg := cached.ValidateMessage
+				if !share115.IsValidShareState(cached.ShareState) {
+					status = "invalid"
+					if strings.TrimSpace(label) == "" {
+						label = share115.ShareStateLabel(cached.ShareState)
+					}
+					if strings.TrimSpace(msg) == "" {
+						msg = share115.InvalidShareStateMessage(cached.ShareState)
+					}
+					cachedFiles = nil
+				}
 				return okResponse(preview115(
 					title,
 					cached.ShareState,
-					cached.ShareStateLabel,
-					cached.ValidateStatus,
-					cached.ValidateMessage,
+					label,
+					status,
+					msg,
 					cachedFiles,
 					missingSet,
 					defaultSeason,
@@ -897,7 +958,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 			label = "提取码错误"
 			msg = "115 分享提取码格式无效"
 		}
-		s.savePreviewCache(ctx, store.CachedPreview{
+		s.savePreviewCacheIfClean(ctx, store.CachedPreview{
 			Slug:            slug,
 			Provider:        "115",
 			ShareTitle:      fallbackTitle,
@@ -908,7 +969,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 			FilesJSON:       "[]",
 			CreatedAt:       now,
 			ExpiresAt:       now.Add(previewInvalidCacheTTL),
-		}, now)
+		}, "", nil, shareCode, receiveCode, now)
 		return okResponse(preview115(fallbackTitle, 0, label, "invalid", msg, nil, missingSet, defaultSeason))
 	}
 
@@ -928,7 +989,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 				msg = "115 分享提取码错误"
 			}
 			nowAfter := s.now()
-			s.savePreviewCache(ctx, store.CachedPreview{
+			s.savePreviewCacheIfClean(ctx, store.CachedPreview{
 				Slug:            slug,
 				Provider:        "115",
 				ShareTitle:      fallbackTitle,
@@ -939,7 +1000,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 				FilesJSON:       "[]",
 				CreatedAt:       nowAfter,
 				ExpiresAt:       nowAfter.Add(previewInvalidCacheTTL),
-			}, nowAfter)
+			}, "", nil, shareCode, receiveCode, nowAfter)
 			return okResponse(preview115(fallbackTitle, 0, label, "invalid", msg, nil, missingSet, defaultSeason))
 		}
 		if errors.Is(snapErr, share115.ErrRateLimited) {
@@ -971,8 +1032,35 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 	shareState := snap.ShareState
 	shareStateLabel := share115.ShareStateLabel(shareState)
 	nowAfter := s.now()
+
+	if !share115.IsValidShareState(shareState) {
+		msg := share115.InvalidShareStateMessage(shareState)
+		s.savePreviewCacheIfClean(ctx, store.CachedPreview{
+			Slug:            slug,
+			Provider:        "115",
+			ShareTitle:      shareTitle,
+			ShareState:      shareState,
+			ShareStateLabel: shareStateLabel,
+			ValidateStatus:  "invalid",
+			ValidateMessage: msg,
+			FilesJSON:       "[]",
+			CreatedAt:       nowAfter,
+			ExpiresAt:       nowAfter.Add(previewInvalidCacheTTL),
+		}, snap.ShareTitle, nil, shareCode, receiveCode, nowAfter)
+		return okResponse(preview115(
+			shareTitle,
+			shareState,
+			shareStateLabel,
+			"invalid",
+			msg,
+			nil,
+			missingSet,
+			defaultSeason,
+		))
+	}
+
 	if encodedFiles, err := json.Marshal(snap.Files); err == nil {
-		s.savePreviewCache(ctx, store.CachedPreview{
+		s.savePreviewCacheIfClean(ctx, store.CachedPreview{
 			Slug:            slug,
 			Provider:        "115",
 			ShareTitle:      shareTitle,
@@ -983,7 +1071,7 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 			FilesJSON:       string(encodedFiles),
 			CreatedAt:       nowAfter,
 			ExpiresAt:       nowAfter.Add(previewValidCacheTTL),
-		}, nowAfter)
+		}, snap.ShareTitle, snap.Files, shareCode, receiveCode, nowAfter)
 	}
 
 	return okResponse(preview115(
@@ -998,7 +1086,92 @@ func (s *Service) handlePreviewFiles(ctx context.Context, raw json.RawMessage, n
 	))
 }
 
-func (s *Service) savePreviewCache(ctx context.Context, entry store.CachedPreview, now time.Time) {
+var previewSensitiveMarkers = []string{
+	"115.com/s/",
+	"115cdn.com/s/",
+	"anxia.com/s/",
+	"password=",
+	"pwd=",
+	"receive_code=",
+}
+
+func previewFieldContainsSensitive(field, lowerShareCode, lowerReceiveCode string) bool {
+	if field == "" {
+		return false
+	}
+	lower := strings.ToLower(field)
+	if lowerShareCode != "" && strings.Contains(lower, lowerShareCode) {
+		return true
+	}
+	if lowerReceiveCode != "" {
+		if len(lowerReceiveCode) >= 3 {
+			if strings.Contains(lower, lowerReceiveCode) {
+				return true
+			}
+		} else if containsBoundedToken(lower, lowerReceiveCode) {
+			return true
+		}
+	}
+	for _, marker := range previewSensitiveMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsBoundedToken(s, token string) bool {
+	if token == "" || len(token) > len(s) {
+		return false
+	}
+	offset := 0
+	for offset <= len(s)-len(token) {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		leftOK := start == 0 || !isASCIIAlphaNum(s[start-1])
+		rightOK := end == len(s) || !isASCIIAlphaNum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func previewContainsSensitiveMaterial(entry store.CachedPreview, rawShareTitle string, files []share115.File, shareCode, receiveCode string) bool {
+	lowerShareCode := strings.ToLower(strings.TrimSpace(shareCode))
+	lowerReceiveCode := strings.ToLower(strings.TrimSpace(receiveCode))
+	for _, field := range []string{entry.ShareTitle, rawShareTitle, entry.ValidateMessage, entry.ShareStateLabel} {
+		if previewFieldContainsSensitive(field, lowerShareCode, lowerReceiveCode) {
+			return true
+		}
+	}
+	for _, f := range files {
+		for _, field := range []string{f.FileID, f.Name, f.Path, f.Extension, f.SHA1} {
+			if previewFieldContainsSensitive(field, lowerShareCode, lowerReceiveCode) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) savePreviewCacheIfClean(
+	ctx context.Context,
+	entry store.CachedPreview,
+	rawShareTitle string,
+	files []share115.File,
+	shareCode string,
+	receiveCode string,
+	now time.Time,
+) {
+	if previewContainsSensitiveMaterial(entry, rawShareTitle, files, shareCode, receiveCode) {
+		return
+	}
 	if err := s.db.PutPreviewCache(ctx, entry, now); err != nil && s.logger != nil {
 		s.logger.WarnContext(ctx, "Aiying preview cache write failed", "error", err.Error())
 	}

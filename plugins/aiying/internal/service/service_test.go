@@ -2914,3 +2914,439 @@ func TestSearchSingleflightCoalescesConcurrentSameCacheKey(t *testing.T) {
 		t.Fatalf("surviving caller should still succeed, got %+v", r2)
 	}
 }
+
+func TestPreviewCacheSkipsWriteWhenMetadataContainsShareOrPasscode(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	svc, _ := newTestService(t, &fakeSearcher{})
+	svc.now = func() time.Time { return now }
+
+	cases := []struct {
+		name       string
+		slug       string
+		shareCode  string
+		accessCode string
+		snap       share115.Snapshot
+		wantCached bool
+	}{
+		{
+			name:       "filename embeds shareCode and receiveCode",
+			slug:       "slug-leak-file",
+			shareCode:  "shareCode99",
+			accessCode: "pwd9",
+			snap: share115.Snapshot{
+				ShareTitle: "Clean Title",
+				ShareState: 1,
+				Files: []share115.File{
+					{FileID: "1", Name: "shareCode99_pwd9.mkv", Path: "Season 1/shareCode99_pwd9.mkv", Size: 1000, Extension: "mkv"},
+				},
+			},
+			wantCached: false,
+		},
+		{
+			name:       "filename embeds receiveCode only",
+			slug:       "slug-leak-pwd",
+			shareCode:  "shareCode88",
+			accessCode: "pwd8",
+			snap: share115.Snapshot{
+				ShareTitle: "Clean Title",
+				ShareState: 1,
+				Files: []share115.File{
+					{FileID: "2", Name: "Show_PWD8_S01E01.mkv", Path: "Show_PWD8_S01E01.mkv", Size: 1000, Extension: "mkv"},
+				},
+			},
+			wantCached: false,
+		},
+		{
+			name:       "shareTitle embeds 115 share link marker",
+			slug:       "slug-leak-link",
+			shareCode:  "shareCode77",
+			accessCode: "ab12",
+			snap: share115.Snapshot{
+				ShareTitle: "资源 https://115cdn.com/s/othercode",
+				ShareState: 1,
+				Files: []share115.File{
+					{FileID: "3", Name: "S01E01.mkv", Path: "S01E01.mkv", Size: 1000, Extension: "mkv"},
+				},
+			},
+			wantCached: false,
+		},
+		{
+			name:       "file path embeds password query marker",
+			slug:       "slug-leak-query",
+			shareCode:  "shareCode66",
+			accessCode: "xy34",
+			snap: share115.Snapshot{
+				ShareTitle: "Clean",
+				ShareState: 1,
+				Files: []share115.File{
+					{FileID: "4", Name: "01.mkv", Path: "dir_password=9999/01.mkv", Size: 1000, Extension: "mkv"},
+				},
+			},
+			wantCached: false,
+		},
+		{
+			name:       "short 2-char passcode bounded match skips cache",
+			slug:       "slug-leak-short-pwd",
+			shareCode:  "shareCode55",
+			accessCode: "a9",
+			snap: share115.Snapshot{
+				ShareTitle: "Clean",
+				ShareState: 1,
+				Files: []share115.File{
+					{FileID: "5", Name: "ep_a9.mkv", Path: "ep_a9.mkv", Size: 1000, Extension: "mkv"},
+				},
+			},
+			wantCached: false,
+		},
+		{
+			name:       "clean metadata is cached normally",
+			slug:       "slug-clean-ok",
+			shareCode:  "shareCode44",
+			accessCode: "zz99",
+			snap: share115.Snapshot{
+				ShareTitle: "Clean Drama",
+				ShareState: 1,
+				Files: []share115.File{
+					{FileID: "6", Name: "S01E01.mkv", Path: "Season 1/S01E01.mkv", Size: 1000, Extension: "mkv"},
+				},
+			},
+			wantCached: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := svc.db.DeletePreviewCache(context.Background(), tc.slug); err != nil {
+				t.Fatal(err)
+			}
+			svc.share115 = &fakeShare115{snap: tc.snap}
+			if err := svc.db.PutResources(context.Background(), []store.CachedResource{{
+				Slug:       tc.slug,
+				Kind:       "115",
+				PanType:    "115",
+				URL:        "https://115cdn.com/s/" + tc.shareCode,
+				AccessCode: tc.accessCode,
+				FullURL:    "https://115cdn.com/s/" + tc.shareCode + "?password=" + tc.accessCode,
+				Title:      "Test",
+				MediaType:  "tv",
+				TMDBID:     101,
+				CreatedAt:  now,
+				ExpiresAt:  now.Add(24 * time.Hour),
+			}}, now); err != nil {
+				t.Fatal(err)
+			}
+
+			resp := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+				"action":  "preview_files",
+				"actor":   map[string]any{"fbzUserId": "u-1"},
+				"payload": map[string]any{"slug": tc.slug},
+			}, false, false)
+			if resp["ok"] != true || resp["data"].(map[string]any)["fileCount"] != float64(1) {
+				t.Fatalf("live preview should still succeed in memory: %+v", resp)
+			}
+			_, cached, err := svc.db.GetPreviewCache(context.Background(), tc.slug, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cached != tc.wantCached {
+				t.Fatalf("preview_cache presence=%v want %v", cached, tc.wantCached)
+			}
+		})
+	}
+}
+
+func TestPreviewFiles115NonValidShareStateUnifiedInvalidAnd60mTTL(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	svc, _ := newTestService(t, &fakeSearcher{})
+	svc.now = func() time.Time { return now }
+
+	f115 := &fakeShare115{
+		snap: share115.Snapshot{
+			ShareTitle: "Expired Share Title",
+			ShareState: 5, // state==true with explicit share_state=5 (已过期)
+			Files:      []share115.File{},
+		},
+	}
+	svc.share115 = f115
+
+	slug := "slug-state-5"
+	if err := svc.db.PutResources(context.Background(), []store.CachedResource{{
+		Slug:      slug,
+		Kind:      "115",
+		PanType:   "115",
+		URL:       "https://115cdn.com/s/state5code",
+		FullURL:   "https://115cdn.com/s/state5code",
+		Title:     "Expired Show",
+		MediaType: "tv",
+		TMDBID:    202,
+		CreatedAt: now,
+		ExpiresAt: now.Add(24 * time.Hour),
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slug},
+	}, false, false)
+	if resp["ok"] != true {
+		t.Fatalf("expected okResponse for share_state=5, got %+v", resp)
+	}
+	d := resp["data"].(map[string]any)
+	if d["validateStatus"] != "invalid" || d["shareState"] != float64(5) ||
+		d["shareStateLabel"] != "已过期" || d["validateMessage"] != "115 分享已过期" ||
+		d["fileCount"] != float64(0) || d["videoCount"] != float64(0) || len(d["files"].([]any)) != 0 {
+		t.Fatalf("inconsistent non-valid share_state response: %+v", d)
+	}
+
+	// Must use 60m invalid TTL (still cached at +45m, expired at +61m).
+	svc.now = func() time.Time { return now.Add(45 * time.Minute) }
+	respCached := invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slug},
+	}, false, false)
+	if f115.Calls() != 1 || respCached["data"].(map[string]any)["validateStatus"] != "invalid" ||
+		respCached["data"].(map[string]any)["shareStateLabel"] != "已过期" {
+		t.Fatalf("expected 60m invalid cache hit at +45m: calls=%d resp=%+v", f115.Calls(), respCached)
+	}
+
+	svc.now = func() time.Time { return now.Add(61 * time.Minute) }
+	_ = invokeJSON(t, svc, validConfigMap(nil), map[string]any{
+		"action":  "preview_files",
+		"actor":   map[string]any{"fbzUserId": "u-1"},
+		"payload": map[string]any{"slug": slug},
+	}, false, false)
+	if f115.Calls() != 2 {
+		t.Fatalf("expected 60m invalid cache to expire at +61m, calls=%d", f115.Calls())
+	}
+}
+
+type panickingSearcher struct {
+	calls        atomic.Int32
+	shouldPanic  atomic.Bool
+	panicStarted chan struct{}
+	releasePanic chan struct{}
+}
+
+func (p *panickingSearcher) Search(_ context.Context, _ aiying.Config, q resources.Query) (aiying.SearchResult, error) {
+	p.calls.Add(1)
+	if p.shouldPanic.Load() {
+		if p.panicStarted != nil {
+			select {
+			case <-p.panicStarted:
+			default:
+				close(p.panicStarted)
+			}
+		}
+		if p.releasePanic != nil {
+			<-p.releasePanic
+		}
+		panic("sensitive-panic-1BvXSecretSessionToken")
+	}
+	return aiying.SearchResult{
+		Candidates: []aiying.Candidate{{
+			Kind:  "115",
+			Title: q.Title + " 4K",
+			URL:   "https://115cdn.com/s/afterpanic1",
+		}},
+		Complete: true,
+	}, nil
+}
+
+func (p *panickingSearcher) Status() (aiying.Snapshot, bool) { return aiying.Snapshot{}, false }
+
+func TestSearchSingleflightRecoversPanicAndRemainsReusable(t *testing.T) {
+	var logBuf bytes.Buffer
+	ps := &panickingSearcher{
+		panicStarted: make(chan struct{}),
+		releasePanic: make(chan struct{}),
+	}
+	ps.shouldPanic.Store(true)
+	svc, _ := newTestService(t, ps)
+	svc.logger = logx.New(logx.Options{Writer: &logBuf})
+	cfg := validConfigMap(nil)
+
+	const n = 3
+	results := make([]map[string]any, n)
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = invokeJSON(t, svc, cfg, map[string]any{
+				"action":  "search",
+				"actor":   map[string]any{"fbzUserId": fmt.Sprintf("u-%d", idx)},
+				"payload": map[string]any{"mediaType": "tv", "tmdbId": 91001, "title": "Panic Show"},
+			}, false, false)
+		}(i)
+	}
+
+	<-ps.panicStarted
+	time.Sleep(30 * time.Millisecond)
+	close(ps.releasePanic)
+	wg.Wait()
+
+	for i, r := range results {
+		raw, _ := json.Marshal(r)
+		if r["ok"] != false || r["errorCode"] != "internal_error" || strings.Contains(string(raw), "1BvXSecret") {
+			t.Fatalf("caller[%d] unexpected panic recovery response: %s", i, raw)
+		}
+	}
+	if strings.Contains(logBuf.String(), "1BvXSecret") {
+		t.Fatalf("panic recovery log leaked raw panic value: %s", logBuf.String())
+	}
+
+	// Subsequent call for the exact same key must succeed cleanly (group remains reusable).
+	ps.shouldPanic.Store(false)
+	recovered := invokeJSON(t, svc, cfg, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-next"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 91001, "title": "Panic Show"},
+	}, false, false)
+	if recovered["ok"] != true || recovered["data"].(map[string]any)["total"] != float64(1) {
+		t.Fatalf("group was not reusable after panic: %+v", recovered)
+	}
+}
+
+func TestSearchSingleflightDeadlineIsolationAndSoleWaiterEviction(t *testing.T) {
+	// (a) Caller A has a short deadline (40ms) and times out while Caller B stays alive;
+	// workCtx MUST NOT inherit Caller A's deadline so Caller B still gets the result.
+	var g searchFlightGroup
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var runs atomic.Int32
+
+	ctxA, cancelA := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelA()
+
+	var okA, okB bool
+	var respB ActionResponse
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		_, okA = g.Do(ctxA, "k-iso", 5*time.Second, func(workCtx context.Context) ActionResponse {
+			runs.Add(1)
+			close(started)
+			select {
+			case <-release:
+				return okResponse(map[string]any{"value": "ok"})
+			case <-workCtx.Done():
+				return errResponse("timeout", "work canceled")
+			}
+		}, nil)
+	}()
+	<-started
+
+	go func() {
+		defer wg.Done()
+		respB, okB = g.Do(context.Background(), "k-iso", 5*time.Second, func(context.Context) ActionResponse {
+			runs.Add(1)
+			return okResponse(map[string]any{"value": "unexpected"})
+		}, nil)
+	}()
+
+	// Let Caller A's 40ms deadline expire while Caller B is still waiting.
+	time.Sleep(80 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if okA {
+		t.Fatal("expected Caller A with 40ms deadline to exit on ctx.Done()")
+	}
+	if !okB || !respB.OK || runs.Load() != 1 {
+		t.Fatalf("Caller B should succeed with isolated workCtx (runs=%d okB=%v respB=%+v)", runs.Load(), okB, respB)
+	}
+
+	// (b) Sole waiter cancels -> map entry is atomically evicted so Caller C immediately
+	// starts a brand-new execution instead of attaching to the canceled flight.
+	startedSole := make(chan struct{})
+	workCanceled := make(chan struct{})
+	var soleRuns atomic.Int32
+
+	ctxSole, cancelSole := context.WithCancel(context.Background())
+	soleDone := make(chan bool, 1)
+	go func() {
+		_, ok := g.Do(ctxSole, "k-evict", 5*time.Second, func(workCtx context.Context) ActionResponse {
+			soleRuns.Add(1)
+			close(startedSole)
+			<-workCtx.Done()
+			close(workCanceled)
+			// Delay goroutine exit to prove eviction happened atomically on cancel, not in defer!
+			time.Sleep(150 * time.Millisecond)
+			return errResponse("timeout", "stale")
+		}, nil)
+		soleDone <- ok
+	}()
+	<-startedSole
+	cancelSole()
+	if ok := <-soleDone; ok {
+		t.Fatal("expected sole waiter to return false on cancel")
+	}
+	<-workCanceled
+
+	// Immediately start Caller C while the old goroutine is still sleeping in its cleanup.
+	respC, okC := g.Do(context.Background(), "k-evict", 5*time.Second, func(context.Context) ActionResponse {
+		soleRuns.Add(1)
+		return okResponse(map[string]any{"fresh": true})
+	}, nil)
+	if !okC || !respC.OK || soleRuns.Load() != 2 {
+		t.Fatalf("Caller C should launch a fresh execution after sole waiter eviction: okC=%v respC=%+v runs=%d", okC, respC, soleRuns.Load())
+	}
+}
+
+func TestSearchSingleflightLeaderRechecksSearchCacheBeforeTGQuery(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	fs := &fakeSearcher{
+		results: []aiying.Candidate{{
+			Kind:  "115",
+			Title: "Race Show 4K",
+			URL:   "https://115cdn.com/s/raceshow1",
+		}},
+	}
+	svc, _ := newTestService(t, fs)
+	svc.now = func() time.Time { return now }
+	cfg := validConfigMap(nil)
+
+	bPausedBeforeFlight := make(chan struct{})
+	releaseB := make(chan struct{})
+	var pausedFirst atomic.Bool
+	svc.beforeFlight = func() {
+		if pausedFirst.CompareAndSwap(false, true) {
+			close(bPausedBeforeFlight)
+			<-releaseB
+		}
+	}
+
+	// Start Caller B: misses fast-path cache and pauses right before entering singleflight.
+	bDone := make(chan map[string]any, 1)
+	go func() {
+		bDone <- invokeJSON(t, svc, cfg, map[string]any{
+			"action":  "search",
+			"actor":   map[string]any{"fbzUserId": "u-b"},
+			"payload": map[string]any{"mediaType": "tv", "tmdbId": 92002, "title": "Race Show"},
+		}, false, false)
+	}()
+	<-bPausedBeforeFlight
+
+	// Caller A runs completely, writes search_cache, and exits singleflight.
+	resA := invokeJSON(t, svc, cfg, map[string]any{
+		"action":  "search",
+		"actor":   map[string]any{"fbzUserId": "u-a"},
+		"payload": map[string]any{"mediaType": "tv", "tmdbId": 92002, "title": "Race Show"},
+	}, false, false)
+	if resA["ok"] != true || fs.calls != 1 {
+		t.Fatalf("Caller A expected 1 live search, calls=%d resA=%+v", fs.calls, resA)
+	}
+
+	// Resume Caller B: becomes a new singleflight leader and MUST hit the leader's second
+	// search_cache check without calling Telegram a second time!
+	close(releaseB)
+	resB := <-bDone
+	if resB["ok"] != true || resB["data"].(map[string]any)["cached"] != true || fs.calls != 1 {
+		t.Fatalf("Caller B should hit leader second cache check with 0 extra TG calls: calls=%d resB=%+v", fs.calls, resB)
+	}
+}

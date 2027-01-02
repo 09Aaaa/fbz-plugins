@@ -234,6 +234,33 @@ func parse115URL(raw string) (shareCode, receiveCode string, ok bool) {
 	return code, receiveCode, true
 }
 
+// IsValidShareState reports whether a 115 share_state code indicates an active,
+// usable public share (1 = normal).
+func IsValidShareState(state int) bool {
+	return state == 1
+}
+
+// InvalidShareStateMessage returns a concise user-facing message for non-valid
+// 115 share_state values.
+func InvalidShareStateMessage(state int) string {
+	switch state {
+	case 2:
+		return "115 分享待审核，暂不可用"
+	case 3:
+		return "115 分享审核未通过，暂不可用"
+	case 4:
+		return "115 分享因违规已失效"
+	case 5:
+		return "115 分享已过期"
+	case 6:
+		return "115 分享已取消"
+	case 7:
+		return "115 分享已被禁止分享"
+	default:
+		return "115 分享链接已失效或不存在"
+	}
+}
+
 // ShareStateLabel returns a concise human-readable label for a 115 share_state code.
 func ShareStateLabel(state int) string {
 	switch state {
@@ -254,9 +281,6 @@ func ShareStateLabel(state int) string {
 	case 7:
 		return "禁止分享"
 	default:
-		if state > 0 {
-			return "正常"
-		}
 		return "已失效"
 	}
 }
@@ -330,6 +354,13 @@ func (c *Client) Snapshot(ctx context.Context, shareCode, receiveCode string) (S
 				shareTitle = page.shareTitle
 				shareState = page.shareState
 				shareMetaExtracted = true
+				if !IsValidShareState(shareState) {
+					return Snapshot{
+						ShareTitle: shareTitle,
+						ShareState: shareState,
+						Files:      []File{},
+					}, nil
+				}
 			}
 
 			for _, raw := range page.list {
@@ -466,7 +497,12 @@ func (c *Client) fetchSnapPage(ctx context.Context, shareCode, receiveCode, cid 
 		return parsedSnapPage{}, fmt.Errorf("%w: invalid json response", ErrUpstream)
 	}
 	if !envelope.State.Bool() {
-		return parsedSnapPage{}, classifySnapError(envelope.Errno.String(), firstNonEmpty(envelope.Error.String(), envelope.Msg.String(), envelope.Message.String()))
+		return parsedSnapPage{}, classifySnapError(
+			envelope.Errno.String(),
+			envelope.Error.String(),
+			envelope.Msg.String(),
+			envelope.Message.String(),
+		)
 	}
 
 	shareTitle := strings.TrimSpace(firstNonEmpty(envelope.Data.ShareInfo.ShareTitle.String(), envelope.Data.ShareTitle.String()))
@@ -506,13 +542,22 @@ func classifyHTTPStatus(status int) error {
 	return fmt.Errorf("%w: http %d", ErrUpstream, status)
 }
 
-func classifySnapError(errno, msg string) error {
+func classifySnapError(errno string, msgs ...string) error {
 	errno = strings.TrimSpace(errno)
-	lowerMsg := strings.ToLower(strings.TrimSpace(msg))
+	parts := make([]string, 0, len(msgs)+1)
+	if errno != "" {
+		parts = append(parts, errno)
+	}
+	for _, m := range msgs {
+		if trimmed := strings.TrimSpace(m); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	combinedLower := strings.ToLower(strings.Join(parts, " "))
 
 	// 1. Rate limit / transient failure FIRST (priority order must not be reversed).
 	if errno == "990001" || errno == "4100008" ||
-		containsAny(lowerMsg, "频繁", "限流", "繁忙", "验证", "请稍后", "timeout", "990001", "4100008") {
+		containsAny(combinedLower, "频繁", "限流", "繁忙", "验证", "请稍后", "timeout", "990001", "4100008") {
 		return fmt.Errorf("%w: errno=%s", ErrRateLimited, safeErrno(errno))
 	}
 
@@ -521,12 +566,12 @@ func classifySnapError(errno, msg string) error {
 	case "4100012", "4100013", "4100018", "4100024", "4100026":
 		return fmt.Errorf("%w: errno=%s", ErrShareInvalid, safeErrno(errno))
 	}
-	if containsAny(lowerMsg, "已取消", "不存在", "已失效", "已过期", "违规", "已删除") {
+	if containsAny(combinedLower, "已取消", "不存在", "已失效", "已过期", "违规", "已删除") {
 		return fmt.Errorf("%w: errno=%s", ErrShareInvalid, safeErrno(errno))
 	}
 
 	// 3. Invalid passcode THIRD.
-	if containsAny(lowerMsg, "访问码", "提取码", "密码") {
+	if containsAny(combinedLower, "访问码", "提取码", "密码") {
 		return fmt.Errorf("%w: errno=%s", ErrInvalidPasscode, safeErrno(errno))
 	}
 

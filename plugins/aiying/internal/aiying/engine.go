@@ -62,6 +62,13 @@ type Conversation interface {
 	Close()
 }
 
+// idempotentSender is implemented by conversations that support passing a
+// caller-chosen Telegram RandomID so a retry after an ambiguous transport
+// disconnect is deduplicated server-side with zero double quota charge.
+type idempotentSender interface {
+	SendWithRandomID(ctx context.Context, text string, randomID int64) (int32, error)
+}
+
 type OpenConversation func(context.Context, Config) (Conversation, error)
 type FloodWait time.Duration
 
@@ -343,7 +350,11 @@ func (e *Engine) Search(parentCtx context.Context, cfg Config, q resources.Query
 	e.cancel = cancel
 	e.mu.Unlock()
 
-	res, stage, err := e.exchange(ctx, cfg, q, title)
+	res, stage, err := e.exchange(ctx, parentCtx, cfg, q, title)
+	if errors.Is(err, errInsufficientDeadline) {
+		e.logSearchFailure(parentCtx, q, stage, err, startedAt, queueElapsed)
+		return SearchResult{}, context.DeadlineExceeded
+	}
 	var flood FloodWait
 	if errors.As(err, &flood) {
 		e.block(e.now().Add(time.Duration(flood)), resources.RateLimited)
@@ -431,7 +442,16 @@ func safeSearchFailureReason(err error) string {
 	}
 }
 
-func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, title string) (SearchResult, string, error) {
+func checkRemainingDeadline(parentCtx context.Context) error {
+	if deadline, ok := parentCtx.Deadline(); ok {
+		if time.Until(deadline) < MinRemainingSearchDeadline {
+			return errInsufficientDeadline
+		}
+	}
+	return nil
+}
+
+func (e *Engine) exchange(ctx context.Context, parentCtx context.Context, cfg Config, q resources.Query, title string) (SearchResult, string, error) {
 	conv, err := e.open(ctx, cfg)
 	if err != nil {
 		return SearchResult{}, "open", err
@@ -444,6 +464,18 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 	}
 	defer func() { closeConv() }()
 
+	// Re-verify caller HTTP deadline AFTER Open() returns and BEFORE quota
+	// accounting or Send() so a slow dial/handshake never burns Bot quota on a
+	// query with < 6s left.
+	if err := checkRemainingDeadline(parentCtx); err != nil {
+		return SearchResult{}, "open_deadline_guard", err
+	}
+
+	randomID, err := newSendRandomID()
+	if err != nil {
+		return SearchResult{}, "send", resources.Failed
+	}
+
 	e.mu.Lock()
 	e.active = true
 	e.snapshotLocked()
@@ -455,8 +487,22 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 		return SearchResult{}, "quota_persist", resources.Failed
 	}
 
-	sent, err := conv.Send(ctx, title)
-	if err != nil && isTransientTransportError(err) && ctx.Err() == nil {
+	sendOnce := func(c Conversation) (int32, bool, error) {
+		if idem, ok := c.(idempotentSender); ok {
+			id, sendErr := idem.SendWithRandomID(ctx, title, randomID)
+			return id, true, sendErr
+		}
+		id, sendErr := c.Send(ctx, title)
+		return id, false, sendErr
+	}
+
+	sent, usedIdemID, err := sendOnce(conv)
+	// Never retry if msgID > 0 (even if accompanied by an error/EOF).
+	// When msgID == 0 and a transient transport error occurs, ONLY retry once if:
+	// (a) the same Telegram RandomID can be reused for server-side deduplication, OR
+	// (b) the error is proven to be a pre-send disconnect before any bytes left.
+	if err != nil && sent == 0 && isTransientTransportError(err) && ctx.Err() == nil &&
+		(usedIdemID || errors.Is(err, ErrPreSendDisconnected)) {
 		if e.logger != nil {
 			e.logger.WarnContext(ctx, "Aiying Telegram send hit transient transport error; reconnecting for single retry",
 				"stage", "send",
@@ -470,7 +516,15 @@ func (e *Engine) exchange(ctx context.Context, cfg Config, q resources.Query, ti
 		if err != nil {
 			return SearchResult{}, "send_retry_open", err
 		}
-		sent, err = conv.Send(ctx, title)
+		if usedIdemID {
+			if idem, ok := conv.(idempotentSender); ok {
+				sent, err = idem.SendWithRandomID(ctx, title, randomID)
+			} else {
+				return SearchResult{}, "send_retry", resources.Failed
+			}
+		} else {
+			sent, err = conv.Send(ctx, title)
+		}
 		if err != nil {
 			return SearchResult{}, "send_retry", err
 		}

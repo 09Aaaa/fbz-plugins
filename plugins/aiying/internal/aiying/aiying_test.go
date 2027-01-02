@@ -129,21 +129,37 @@ func TestParseTelegramResources(t *testing.T) {
 }
 
 type fakeConversation struct {
-	messages []Message
-	next     int
-	clicks   []string
-	onSend   func(context.Context) error
-	clickErr error
-	closed   func()
-	query    string
+	messages  []Message
+	next      int
+	clicks    []string
+	onSend    func(context.Context) error
+	sendErrID int32
+	clickErr  error
+	closed    func()
+	query     string
 }
 
 func (f *fakeConversation) Send(ctx context.Context, query string) (int32, error) {
 	f.query = query
 	if f.onSend != nil {
-		return 10, f.onSend(ctx)
+		if err := f.onSend(ctx); err != nil {
+			return f.sendErrID, err
+		}
 	}
 	return 10, nil
+}
+
+type fakeIdempotentConversation struct {
+	fakeConversation
+	onSendID func(context.Context, int64) (int32, error)
+}
+
+func (f *fakeIdempotentConversation) SendWithRandomID(ctx context.Context, query string, randomID int64) (int32, error) {
+	f.query = query
+	if f.onSendID != nil {
+		return f.onSendID(ctx, randomID)
+	}
+	return f.Send(ctx, query)
 }
 func (f *fakeConversation) Next(ctx context.Context, _ int32, previous *Message) (Message, error) {
 	if f.next > 0 && previous == nil {
@@ -823,6 +839,7 @@ func TestSearchInsufficientRemainingDeadlineFailsFastWithoutOpen(t *testing.T) {
 }
 
 func TestSearchSendTransientErrorReconnectsAndRetriesOnce(t *testing.T) {
+	// (a) Idempotent conversation (reusing same RandomID) retries once on msgID==0 + transient transport error.
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -831,53 +848,156 @@ func TestSearchSendTransientErrorReconnectsAndRetriesOnce(t *testing.T) {
 		{"econnreset", syscall.ECONNRESET},
 		{"tls_error", errors.New("tls: bad record MAC")},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run("same_random_id_"+tc.name, func(t *testing.T) {
 			var opens, closes atomic.Int32
+			var seenRandomIDs []int64
 			var logs bytes.Buffer
 			e := NewEngine(func(context.Context, Config) (Conversation, error) {
 				n := opens.Add(1)
-				return &fakeConversation{
-					onSend: func(context.Context) error {
-						if n == 1 {
-							return tc.err
-						}
-						return nil
+				return &fakeIdempotentConversation{
+					fakeConversation: fakeConversation{
+						closed:   func() { closes.Add(1) },
+						messages: []Message{{ID: 11, Text: "Show https://115.com/s/retried1"}},
 					},
-					closed:   func() { closes.Add(1) },
-					messages: []Message{{ID: 11, Text: "Show https://115.com/s/retried1"}},
+					onSendID: func(_ context.Context, rid int64) (int32, error) {
+						seenRandomIDs = append(seenRandomIDs, rid)
+						if n == 1 {
+							return 0, tc.err
+						}
+						return 10, nil
+					},
 				}, nil
 			})
 			e.SetLogger(logx.New(logx.Options{Writer: &logs}))
 
 			res, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 123})
 			if err != nil || len(res.Candidates) != 1 {
-				t.Fatalf("expected single reconnect retry to succeed, res=%+v err=%v", res, err)
+				t.Fatalf("expected single idempotent reconnect retry to succeed, res=%+v err=%v", res, err)
 			}
 			state, _ := e.Status()
 			if opens.Load() != 2 || closes.Load() != 2 || state.Queries != 1 {
 				t.Fatalf("opens=%d closes=%d queries=%d (want 2, 2, 1)", opens.Load(), closes.Load(), state.Queries)
 			}
+			if len(seenRandomIDs) != 2 || seenRandomIDs[0] == 0 || seenRandomIDs[0] != seenRandomIDs[1] {
+				t.Fatalf("retry must reuse identical non-zero RandomID, got %v", seenRandomIDs)
+			}
 		})
 	}
 
-	// Persistent transient failure stops after 1 retry (total 2 opens) and logs redacted warning.
-	var opens atomic.Int32
+	// (b) msgID > 0 + EOF MUST NEVER retry (even on an idempotent conversation).
+	t.Run("nonzero_msgid_with_eof_never_retries", func(t *testing.T) {
+		var opens atomic.Int32
+		e := NewEngine(func(context.Context, Config) (Conversation, error) {
+			opens.Add(1)
+			return &fakeIdempotentConversation{
+				onSendID: func(context.Context, int64) (int32, error) {
+					return 10, io.EOF
+				},
+			}, nil
+		})
+		if _, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 124}); err == nil {
+			t.Fatal("expected error when Send returns msgID>0 with EOF")
+		}
+		if opens.Load() != 1 {
+			t.Fatalf("msgID>0 + EOF must never retry, got opens=%d", opens.Load())
+		}
+	})
+
+	// (c) Ambiguous post-write EOF on a conversation that CANNOT reuse RandomID must NOT retry.
+	t.Run("non_idempotent_ambiguous_eof_never_retries", func(t *testing.T) {
+		var opens atomic.Int32
+		e := NewEngine(func(context.Context, Config) (Conversation, error) {
+			opens.Add(1)
+			return &fakeConversation{
+				onSend: func(context.Context) error { return io.EOF },
+			}, nil
+		})
+		if _, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 125}); err == nil {
+			t.Fatal("expected error on ambiguous EOF without RandomID reuse")
+		}
+		if opens.Load() != 1 {
+			t.Fatalf("ambiguous EOF without RandomID reuse must never retry, got opens=%d", opens.Load())
+		}
+	})
+
+	// (d) Proven pre-send disconnect (ErrPreSendDisconnected) on non-idempotent conversation retries once.
+	t.Run("pre_send_disconnected_retries_once", func(t *testing.T) {
+		var opens atomic.Int32
+		e := NewEngine(func(context.Context, Config) (Conversation, error) {
+			n := opens.Add(1)
+			return &fakeConversation{
+				onSend: func(context.Context) error {
+					if n == 1 {
+						return ErrPreSendDisconnected
+					}
+					return nil
+				},
+				messages: []Message{{ID: 11, Text: "Show https://115.com/s/presend1"}},
+			}, nil
+		})
+		res, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 126})
+		if err != nil || len(res.Candidates) != 1 || opens.Load() != 2 {
+			t.Fatalf("expected pre-send disconnect retry to succeed: res=%+v err=%v opens=%d", res, err, opens.Load())
+		}
+	})
+
+	// (e) Persistent transient failure with same RandomID stops after 1 retry (total 2 opens).
+	t.Run("persistent_eof_stops_after_one_retry", func(t *testing.T) {
+		var opens atomic.Int32
+		var logs bytes.Buffer
+		e := NewEngine(func(context.Context, Config) (Conversation, error) {
+			opens.Add(1)
+			return &fakeIdempotentConversation{
+				onSendID: func(context.Context, int64) (int32, error) {
+					return 0, io.EOF
+				},
+			}, nil
+		})
+		e.SetLogger(logx.New(logx.Options{Writer: &logs}))
+		if _, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 456}); err == nil {
+			t.Fatal("expected error when retry Send also fails with EOF")
+		}
+		if opens.Load() != 2 {
+			t.Fatalf("expected at most 1 retry (2 opens), got %d", opens.Load())
+		}
+		if !strings.Contains(logs.String(), `"stage":"send_retry"`) {
+			t.Fatalf("expected send_retry warning log, got %s", logs.String())
+		}
+	})
+}
+
+func TestSearchOpenSlowLeavesInsufficientDeadlineNoQuotaOrSend(t *testing.T) {
+	var sendCalls, closeCalls atomic.Int32
 	var logs bytes.Buffer
 	e := NewEngine(func(context.Context, Config) (Conversation, error) {
-		opens.Add(1)
+		// Consume enough of the 6.2s caller deadline so < 6s remains once Open() returns.
+		time.Sleep(350 * time.Millisecond)
 		return &fakeConversation{
-			onSend: func(context.Context) error { return io.EOF },
+			onSend: func(context.Context) error {
+				sendCalls.Add(1)
+				return nil
+			},
+			closed: func() { closeCalls.Add(1) },
 		}, nil
 	})
 	e.SetLogger(logx.New(logx.Options{Writer: &logs}))
-	if _, err := e.Search(context.Background(), testConfig(), resources.Query{Title: "Show", MediaType: "movie", TMDBID: 456}); err == nil {
-		t.Fatal("expected error when retry Send also fails with EOF")
+
+	parentCtx, cancel := context.WithTimeout(context.Background(), 6200*time.Millisecond)
+	defer cancel()
+
+	cfg := testConfig()
+	cfg.Timeout = 10 * time.Second
+	_, err := e.Search(parentCtx, cfg, resources.Query{Title: "SlowOpen", MediaType: "tv", TMDBID: 901})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded after slow Open left <6s, got %v", err)
 	}
-	if opens.Load() != 2 {
-		t.Fatalf("expected at most 1 retry (2 opens), got %d", opens.Load())
+	state, _ := e.Status()
+	if sendCalls.Load() != 0 || state.Queries != 0 || closeCalls.Load() != 1 {
+		t.Fatalf("expected 0 sends, 0 quota queries, 1 close; got sends=%d queries=%d closes=%d",
+			sendCalls.Load(), state.Queries, closeCalls.Load())
 	}
-	if !strings.Contains(logs.String(), `"stage":"send_retry"`) {
-		t.Fatalf("expected send_retry warning log, got %s", logs.String())
+	if !strings.Contains(logs.String(), `"stage":"open_deadline_guard"`) {
+		t.Fatalf("expected open_deadline_guard warn log, got %s", logs.String())
 	}
 }
 

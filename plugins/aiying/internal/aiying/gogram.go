@@ -29,10 +29,11 @@ var floodWait = regexp.MustCompile(`FLOOD_(?:PREMIUM_)?WAIT_?([0-9]+)`)
 var migration = regexp.MustCompile(`(?:PHONE|NETWORK|USER)_MIGRATE_([1-5])`)
 
 var (
-	ErrPasswordRequired   = errors.New("请输入 Telegram 两步验证密码")
-	ErrLogin              = errors.New("Telegram 登录失败，请检查凭据、验证码和代理")
-	ErrProxy              = errors.New("Telegram 代理须为 HTTP、SOCKS5 或 direct")
-	ErrTransientTransport = errors.New("telegram transient transport error")
+	ErrPasswordRequired    = errors.New("请输入 Telegram 两步验证密码")
+	ErrLogin               = errors.New("Telegram 登录失败，请检查凭据、验证码和代理")
+	ErrProxy               = errors.New("Telegram 代理须为 HTTP、SOCKS5 或 direct")
+	ErrTransientTransport  = errors.New("telegram transient transport error")
+	ErrPreSendDisconnected = errors.New("telegram disconnected before send")
 )
 
 func isTransientTransportError(err error) bool {
@@ -47,6 +48,7 @@ func isTransientTransportError(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrTransientTransport) ||
+		errors.Is(err, ErrPreSendDisconnected) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, net.ErrClosed) ||
@@ -427,15 +429,49 @@ func (c *gogramConversation) Close() {
 	}
 }
 
+func newSendRandomID() (int64, error) {
+	var random [8]byte
+	for i := 0; i < 4; i++ {
+		if _, err := rand.Read(random[:]); err != nil {
+			return 0, resources.Failed
+		}
+		if id := int64(binary.LittleEndian.Uint64(random[:])); id != 0 {
+			return id, nil
+		}
+	}
+	return 0, resources.Failed
+}
+
 func (c *gogramConversation) Send(ctx context.Context, text string) (int32, error) {
+	id, err := newSendRandomID()
+	if err != nil {
+		return 0, err
+	}
+	return c.SendWithRandomID(ctx, text, id)
+}
+
+func (c *gogramConversation) SendWithRandomID(ctx context.Context, text string, id int64) (int32, error) {
 	if unsafeSearch.MatchString(text) || strings.ContainsAny(text, "\r\n\x00") {
 		return 0, resources.NoMatch
 	}
-	var random [8]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return 0, resources.Failed
+	if id == 0 {
+		var err error
+		id, err = newSendRandomID()
+		if err != nil {
+			return 0, err
+		}
 	}
-	id := int64(binary.LittleEndian.Uint64(random[:]))
+	if c.broken.Load() || !c.client.IsConnected() {
+		c.broken.Store(true)
+		return 0, fmt.Errorf("%w: %w", resources.Failed, ErrPreSendDisconnected)
+	}
+	if preErr := c.client.requestError(nil); preErr != nil {
+		c.broken.Store(true)
+		if errors.Is(preErr, resources.Unauthorized) {
+			return 0, preErr
+		}
+		return 0, fmt.Errorf("%w: %w", resources.Failed, ErrPreSendDisconnected)
+	}
 	request, cancel := c.client.requestContext(ctx)
 	defer cancel()
 	value, err := c.client.MakeRequestCtx(request, &tg.MessagesSendMessageParams{
